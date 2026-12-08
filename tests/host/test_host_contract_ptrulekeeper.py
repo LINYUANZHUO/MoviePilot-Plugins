@@ -170,7 +170,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据符合发布要求，图标为可解析的完整 URL。"""
     assert plugin.plugin_name == "PT规则助手"
-    assert plugin_cls.plugin_version == "0.01"
+    assert plugin_cls.plugin_version == "0.02"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert "H&R" in plugin.plugin_desc or "保种" in plugin.plugin_desc

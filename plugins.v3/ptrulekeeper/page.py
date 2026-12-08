@@ -65,6 +65,37 @@ _SOURCE_COLORS = {
     RuleSource.SCRAPED: "teal",
 }
 
+# ---- 风险分组：按「要不要现在动手」分，而不是按类型分 ----
+#
+# 分类依据不是风险类型，而是用户此刻该做什么。这是页面能不能缩短的关键：
+# 「XX 站还没有规则档案」和「XX 站分享率 0.3」在数据模型里都是 Risk，但前者是
+# 资料待补（有空再补，不影响当前账号安全），后者是现在不处理就可能被封。
+# 混在一张表里，用户会以为要处理 50 件事，实际只有 3 件真的紧急。
+# 元组里不再带"默认展开"标记：宿主渲染器只透传静态 props，没有配套的
+# v-model 绑定，写 model-value 不会生效。优先级只由**数组顺序**表达。
+GROUP_ACTION = "action"      # 账号风险：可能直接导致封号
+GROUP_DATA = "data"          # 资料待补：不影响当前账号
+GROUP_OPTIONAL = "optional"  # 可选优化：锦上添花
+
+_RISK_GROUPS = [
+    (GROUP_ACTION, "账号风险", "现在就该处理，可能直接导致封号或限速", "error"),
+    (GROUP_DATA, "规则待补充", "补上档案才能判断风险；不补不影响当前账号", "warning"),
+    (GROUP_OPTIONAL, "可选优化", "不做也不会有事", "info"),
+]
+
+# 每种风险归到哪一组。刻意把「规则缺信息」「规则过时」「无档案」都放进资料组，
+# 因为它们是同一件事的三个程度，分开摆只会让用户重复看到同类提示。
+_RISK_GROUP_OF = {
+    "login_due": GROUP_ACTION,
+    "share_ratio_low": GROUP_ACTION,
+    "credential_invalid": GROUP_ACTION,
+    "hr_active_no_seed": GROUP_ACTION,
+    "login_manual_remind": GROUP_DATA,
+    "rule_incomplete": GROUP_DATA,
+    "rule_stale": GROUP_DATA,
+    "checkin_missing": GROUP_OPTIONAL,
+}
+
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
     "notify": True,
@@ -154,6 +185,102 @@ def _chip(text: str, color: str = "grey", size: str = "x-small", **props: Any) -
 def _muted(text: str, cls: str = "text-caption text-medium-emphasis") -> dict:
     """生成弱化文本。"""
     return {"component": "div", "props": {"class": cls}, "text": text}
+
+
+def _stat(label: str, value: Any, color: str = "grey", hint: str = "") -> dict:
+    """
+    数字条里的一个格子。
+
+    刻意只显示「数字 + 标签」，不配图标。图标会占据视觉权重，把注意力从
+    "这个数字说明了什么"转移到"这个图标真好看"上。本页最重要的信息是
+    「有多少条还没核对」，它必须比装饰更突出。
+    """
+    content: List[dict] = [
+        {"component": "div",
+         "props": {"class": f"text-h6 font-weight-medium text-{color} lh-sm"},
+         "text": str(value)},
+        {"component": "div",
+         "props": {"class": "text-caption text-medium-emphasis"},
+         "text": label},
+    ]
+    if hint:
+        content.append({"component": "div",
+                        "props": {"class": "text-caption text-disabled"},
+                        "text": hint})
+    return _col(content, cols=6, sm=4, md=2)
+
+
+def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
+    """
+    顶部数字条。
+
+    替代原来那张占满屏幕宽度的黄色告警卡。原来那张卡把所有说明都摊开写，
+    用户第一眼看不出"到底有几个站、几条要处理"。改成横排数字后，一屏之内
+    就能判断整体状况，详细说明收进下面的折叠区。
+    """
+    total = stats.get("total", 0)
+    by_conf = stats.get("by_confidence") or {}
+    verified = by_conf.get("verified", 0)
+    unverified = by_conf.get("unverified", 0) + by_conf.get("stale", 0)
+    sites = len(report.views) if report else 0
+
+    risk_total = len(report.risks) if report else 0
+    action_count = 0
+    if report:
+        action_count = sum(
+            1 for r in report.risks
+            if _RISK_GROUP_OF.get(r.kind.value, GROUP_DATA) == GROUP_ACTION
+        )
+
+    cells = [
+        _stat("站点", sites, "grey", "MoviePilot 中的"),
+        _stat("需立即处理", action_count, "error" if action_count else "success",
+              "账号风险" if action_count else "无"),
+        _stat("待留意", max(risk_total - action_count, 0), "warning",
+              "规则/优化"),
+        _stat("规则已核对", verified, "success", f"共 {total} 条"),
+        _stat("规则未核对", unverified, "warning" if unverified else "success",
+              f"共 {total} 条"),
+        _stat("缺档案站点", stats.get("without_rule", 0), "grey", "无规则资料"),
+    ]
+    return {"component": "VRow", "props": {"class": "mb-1"}, "content": cells}
+
+
+def _expansion_panels(panels: List[dict]) -> dict:
+    """把若干折叠面板组装成组。"""
+    return {"component": "VExpansionPanels",
+            "props": {"multiple": True, "flat": True},
+            "content": panels}
+
+
+def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
+    """
+    单个折叠面板：标题带数量，点开才是明细。
+
+    展开状态不通过 ``model-value`` 控制：宿主渲染器只透传静态 props，
+    没有与之配套的 v-model 绑定，写了也不会生效（还会让人误以为能控制）。
+    "默认展开"的意图因此体现在**排序**上——重要的组排在最前面，
+    用户点开的第一组就是最该看的那一组。所有面板初始都是收起状态。
+    """
+    return {
+        "component": "VExpansionPanel",
+        "content": [
+            {
+                "component": "VExpansionPanelTitle",
+                "content": [{
+                    "component": "div",
+                    "props": {"class": "d-flex align-center flex-wrap ga-2"},
+                    "content": [
+                        _chip(str(count), color, size="small"),
+                        {"component": "span",
+                         "props": {"class": "font-weight-medium"},
+                         "text": title},
+                    ],
+                }],
+            },
+            {"component": "VExpansionPanelText", "content": body},
+        ],
+    }
 
 
 # ---------------------------------------------------------------------- 配置表单
@@ -299,7 +426,7 @@ def _action_bar(plugin_id: str) -> dict:
 # ---------------------------------------------------------------------- 表格
 
 
-def _rule_table(views: List[SiteView]) -> dict:
+def _rule_table(views: List[SiteView], limit: int = MAX_ROWS) -> dict:
     """
     规则总表。
 
@@ -307,7 +434,7 @@ def _rule_table(views: List[SiteView]) -> dict:
     因为它决定用户该不该信这些数字。
     """
     rows: List[dict] = []
-    for view in views[:MAX_ROWS]:
+    for view in views[:limit]:
         rule = view.rule
         if rule is None:
             rows.append({
@@ -412,6 +539,41 @@ def _login_summary(rule: SiteRule) -> str:
     return text
 
 
+def _site_panels(views: List[SiteView]) -> List[dict]:
+    """
+    站点总表按状态分组折叠。
+
+    分组不是为了好看，而是回答三个不同的问题：
+    「哪些站我已经配好且查清楚了」→ 可以不用管
+    「哪些站配了但没规则」→ 最该补的，因为风险未知
+    「哪些站有规则但 MP 里没有」→ 要不要加进 MP
+
+    中间那组排在最前面：它才是用户真正需要动手的部分。
+    """
+    ready = [v for v in views if v.in_mp and v.rule is not None]
+    no_rule = [v for v in views if v.in_mp and v.rule is None]
+    not_in_mp = [v for v in views if not v.in_mp]
+
+    spec = [
+        ("已配 MP 但无规则档案", no_rule, "warning",
+         "这些站正在用，但插件不知道它们的规矩——风险未知比规则不完整更麻烦"),
+        ("已配 MP 且有规则", ready, "success",
+         "资料齐全，按规则校核即可"),
+        ("有规则但未加入 MP", not_in_mp, "grey",
+         "资料在库里，MoviePilot 里没配这个站"),
+    ]
+
+    panels: List[dict] = []
+    for title, items, color, hint in spec:
+        if not items:
+            continue
+        body: List[dict] = [_muted(hint), _rule_table(items)]
+        if len(items) > MAX_ROWS:
+            body.append(_muted(f"只显示前 {MAX_ROWS} 个，共 {len(items)} 个。"))
+        panels.append(_panel(title, len(items), color, body))
+    return panels
+
+
 def _risk_table(risks: List[Risk]) -> dict:
     """风险列表。"""
     rows = [{
@@ -459,6 +621,50 @@ def _risk_table(risks: List[Risk]) -> dict:
             {"component": "tbody", "content": rows},
         ],
     }
+
+
+def _group_risks(risks: List[Risk]) -> Dict[str, List[Risk]]:
+    """
+    把风险按「要不要现在动手」分组。
+
+    未知类型归到资料组：新增一种风险时，最坏情况是被当成"稍后再看"，
+    而不是被塞进"立即处理"吓人一跳。
+    """
+    groups: Dict[str, List[Risk]] = {key: [] for key, *_ in _RISK_GROUPS}
+    for risk in risks:
+        key = _RISK_GROUP_OF.get(risk.kind.value, GROUP_DATA)
+        groups.setdefault(key, []).append(risk)
+    return groups
+
+
+def _risk_panels(risks: List[Risk]) -> List[dict]:
+    """
+    风险分组的折叠区。
+
+    每组的标题带数量，展开后才是明细。只有「账号风险」默认展开——如果这一组
+    是空的，标题上会显示 0，用户一眼就知道没有紧急事项，不必展开任何东西。
+    """
+    grouped = _group_risks(risks)
+    panels: List[dict] = []
+    for key, title, hint, color in _RISK_GROUPS:
+        items = grouped.get(key) or []
+        if not items and key != GROUP_ACTION:
+            # 空的次要分组直接不显示，避免页面被一堆「0」占满
+            continue
+        if items:
+            body: List[dict] = [_muted(hint), _risk_table(items)]
+            if len(items) > MAX_ROWS:
+                body.append(_muted(f"只显示前 {MAX_ROWS} 条，共 {len(items)} 条。"))
+        else:
+            body = [{
+                "component": "VAlert",
+                "props": {"type": "success", "variant": "tonal",
+                          "density": "compact", "class": "mb-2",
+                          "text": "没有账号风险。"},
+            }]
+        panels.append(_panel(title, len(items),
+                             color if items else "success", body))
+    return panels
 
 
 # ---------------------------------------------------------------------- 单站详情
@@ -709,7 +915,11 @@ def build_page(
     all_views = views or (report.views if report else [])
     stats = ruleset_stats or {}
 
-    # ---- 顶部：规则库健康度 ----
+    # ---- 顶部：数字条 + 可收起的说明 ----
+    #
+    # 原来这里是整张黄色告警卡，把所有说明摊开写，一屏看不到重点。
+    # 现在先给数字，说明收进折叠区：用户想深究才展开。
+    blocks.append(_stats_row(stats, report))
     blocks.append(_health_card(stats, report))
 
     # ---- 采集错误 ----
@@ -741,10 +951,18 @@ def build_page(
                       "text": f"没有找到站点「{detail_domain}」。"},
         })
 
-    # ---- 风险 ----
+    # ---- 待处理：按「要不要现在动手」分组折叠 ----
     if report is not None:
-        blocks.append(_section(f"需要处理（{len(report.risks)}）"))
-        blocks.append(_risk_table(report.risks))
+        if report.risks:
+            blocks.append(_section(f"待处理（{len(report.risks)}）"))
+            blocks.append(_expansion_panels(_risk_panels(report.risks)))
+        else:
+            # 无风险时不建空的分组：一组「0」既没有信息量，又让人以为页面没加载完
+            blocks.append({
+                "component": "VAlert",
+                "props": {"type": "success", "variant": "tonal", "class": "my-3",
+                          "text": "本次检查未发现需要处理的问题。"},
+            })
     else:
         blocks.append({
             "component": "VAlert",
@@ -754,12 +972,17 @@ def build_page(
             },
         })
 
-    # ---- 规则总表 ----
+    # ---- 站点规则：按状态分组折叠 ----
+    site_panels = _site_panels(all_views)
     blocks.append(_section(f"站点规则（{len(all_views)}）"))
-    blocks.append(_rule_table(all_views))
-
-    if len(all_views) > MAX_ROWS:
-        blocks.append(_muted(f"只显示前 {MAX_ROWS} 个站点，共 {len(all_views)} 个。"))
+    if site_panels:
+        blocks.append(_expansion_panels(site_panels))
+    else:
+        blocks.append({
+            "component": "VAlert",
+            "props": {"type": "info", "variant": "tonal", "density": "compact",
+                      "text": "规则库为空。先在 MoviePilot 添加站点，或点下方「录入规则」。"},
+        })
 
     # ---- 数据来源说明 ----
     blocks.append({
@@ -809,29 +1032,36 @@ def _health_card(stats: Dict[str, Any], report: Optional[Report]) -> dict:
     if incomplete:
         numbers.append(_chip(f"缺关键信息 {incomplete}", "warning"))
 
-    contents: List[dict] = [{
-        "component": "div",
-        "props": {"class": "d-flex flex-wrap align-center mb-2"},
-        "content": [
-            {"component": "span",
-             "props": {"class": f"text-subtitle-1 font-weight-bold me-3 text-{color}"},
-             "text": headline},
-            *numbers,
-        ],
-    }]
-
+    detail: List[dict] = []
     if total and verified / total < 0.6:
-        contents.append(_muted(
+        detail.append(_muted(
             "未核对的规则可能与你账号的适用条款不同。建议逐条对照站点规则页后标为「已核对」。"
         ))
-
     if report is not None:
-        contents.append(_muted(f"上次检查：{report.generated_at}"))
+        detail.append(_muted(f"上次检查：{report.generated_at}"))
 
     return {
-        "component": "VCard",
-        "props": {"variant": "tonal", "color": color, "class": "mb-3"},
-        "content": [{"component": "VCardText", "content": contents}],
+        "component": "VExpansionPanels",
+        "props": {"multiple": True, "flat": True, "class": "mb-3"},
+        "content": [{
+            "component": "VExpansionPanel",
+            "content": [
+                {
+                    "component": "VExpansionPanelTitle",
+                    "content": [{
+                        "component": "div",
+                        "props": {"class": "d-flex align-center flex-wrap ga-2"},
+                        "content": [
+                            {"component": "span",
+                             "props": {"class": f"text-subtitle-2 font-weight-medium text-{color}"},
+                             "text": headline},
+                            *numbers,
+                        ],
+                    }],
+                },
+                {"component": "VExpansionPanelText", "content": detail or [_muted("没有更多说明。")]},
+            ],
+        }],
     }
 
 
