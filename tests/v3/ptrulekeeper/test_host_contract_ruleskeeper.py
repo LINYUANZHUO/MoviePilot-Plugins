@@ -89,14 +89,30 @@ class TestHostContract:
         assert PTRuleKeeper.plugin_version
         assert PTRuleKeeper.plugin_icon
 
-    def test_plugin_icon_case_matches_asset(self):
+    def test_plugin_icon_is_resolvable_url(self):
         """
-        图标文件名大小写必须与宿主资源一致。
+        图标必须是完整 HTTP(S) 地址，不能是裸文件名。
 
-        踩过一次：写成 MoviePilot_A.png（大写 P），实际宿主里是 Moviepilot_A.png，
-        结果页面上图标是破图，而且不报错。
+        踩过两次坑：
+        1. 写成 MoviePilot_A.png（大写 P），宿主图标库实际是 Moviepilot_A.png，
+           页面破图且不报错；
+        2. 写成自定义文件名 PTRuleKeeper.png，但宿主图标库里没有这个文件——
+           裸文件名只会去宿主内置图标库找，不会去插件仓库的 icons/ 目录找，
+           同样静默破图。社区做法是直接给 raw URL。
         """
-        assert PTRuleKeeper.plugin_icon == "Moviepilot_A.png"
+        icon = PTRuleKeeper.plugin_icon
+        assert icon.startswith(("http://", "https://")), f"图标应为完整 URL，实际：{icon}"
+        assert icon.endswith(".png"), f"图标应指向 png，实际：{icon}"
+
+    def test_plugin_icon_matches_market_index(self):
+        """类属性里的图标要与 package.json / package.v3.json 的市场索引一致。"""
+        import json
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[3]
+        for name in ("package.json", "package.v3.json"):
+            index = json.loads((repo_root / name).read_text(encoding="utf-8"))
+            assert index["PTRuleKeeper"]["icon"] == PTRuleKeeper.plugin_icon, name
 
     def test_get_state_returns_bool(self, plugin):
         assert plugin.get_state() is False
