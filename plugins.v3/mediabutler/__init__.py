@@ -1,0 +1,407 @@
+"""
+媒体管家（MediaButler）：家庭影音系统的健康巡检与播报。
+
+三件事：
+
+1. **巡检**：定时读取订阅、下载、整理、服务连通性与磁盘余量，按阈值判定异常。
+2. **播报**：把结果按渠道能力推送（富文本卡片或纯文本），只在异常时推送以降低打扰。
+3. **问答**：注册智能助手工具，用户可以直接问「库里有什么问题」。
+
+明确不做的事：不修改媒体文件、不触发下载、不改动宿主任何业务数据。
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.schemas.types import EventType, MessageType
+from app.sdk.events import Event, eventmanager
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+
+from . import ai as ai_module
+from .alerts import AlertRules, health_label, health_score
+from .collector import build_snapshot
+from .models import Alert, Report, Snapshot
+from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
+from .render import build_query_answer, build_rich_content, build_summary
+
+# 巡检结果在插件数据目录中的文件名
+REPORT_FILE = "report.json"
+# 定时服务 ID
+SERVICE_ID = "MediaButler.Inspect"
+# 状态图标
+_STATUS_EMOJI = {"critical": "❌", "warning": "⚠️", "info": "ℹ️"}
+
+
+def _as_int(value: Any, default: int, minimum: int = 0) -> int:
+    """
+    把表单输入转成整数，并对非法值回落默认。
+
+    Vuetify 的数字输入框提交的是字符串，直接参与比较会抛 TypeError，因此统一在此处转换。
+    低于 minimum 的值视为非法并回落默认——不能简单用 max(minimum, x) 夹住，那会把用户
+    手误填的 -5 静默变成 0，而 0 在这些阈值上往往意味着"任何情况都算异常"，反而更危险。
+
+    :param value: 原始输入
+    :param default: 非法或缺失时的回落值
+    :param minimum: 允许的最小值（含）
+    :return: 归一化后的整数
+    """
+    try:
+        if value is None or value == "":
+            return default
+        parsed = int(float(value))
+    except (TypeError, ValueError):
+        return default
+    if parsed < minimum:
+        return default
+    return parsed
+
+
+def normalize_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    归一化配置：补齐缺省值并转换数值字段类型。
+
+    :param config: 原始配置字典
+    :return: 可直接使用的配置副本
+    """
+    merged = dict(DEFAULT_CONFIG)
+    for key, value in (config or {}).items():
+        if key in DEFAULT_CONFIG:
+            merged[key] = value
+    # 布尔项统一成 bool，避免 "false" 字符串被判为真
+    for key in ("enabled", "notify", "only_when_abnormal", "warn_missing", "warn_service",
+                "warn_storage", "use_ai", "rich_text", "score_emoji"):
+        merged[key] = bool(merged.get(key))
+    # 数值字段：低于 minimum 的输入按非法处理并回落默认，不做静默夹取
+    merged["window_hours"] = _as_int(merged.get("window_hours"), 24, minimum=1)
+    merged["stalled_days"] = _as_int(merged.get("stalled_days"), 7, minimum=1)
+    merged["idle_hours"] = _as_int(merged.get("idle_hours"), 0, minimum=0)
+    merged["repeat_failures"] = _as_int(merged.get("repeat_failures"), 3, minimum=0)
+    merged["storage_warn_percent"] = min(
+        100, _as_int(merged.get("storage_warn_percent"), 90, minimum=1)
+    )
+    cron = str(merged.get("cron") or "").strip()
+    merged["cron"] = cron or DEFAULT_CONFIG["cron"]
+    return merged
+
+
+class MediaButler(_PluginBase):
+    """媒体管家插件主类：管理配置、定时巡检、通知推送、详情页与查询接口。"""
+
+    plugin_name = "媒体管家"
+    plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
+    plugin_icon = "Moviepilot_A.png"
+    plugin_version = "1.0.0"
+    plugin_label = "工具,通知,智能助手"
+    plugin_author = "MoviePilot User"
+    author_url = "https://github.com/jxxghp/MoviePilot"
+    plugin_config_prefix = "mediabutler_"
+    plugin_order = 30
+    auth_level = 1
+
+    _enabled = False
+    _config: Dict[str, Any]
+    _report: Optional[Report] = None
+    _running = False
+    _lock: Optional[threading.Lock] = None
+
+    def __init__(self) -> None:
+        """初始化基类能力，并为每个实例准备独立的配置与锁。"""
+        super().__init__()
+        self._config = normalize_config(None)
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------------
+    # 生命周期
+    # ------------------------------------------------------------------
+
+    def init_plugin(self, config: Optional[dict] = None) -> None:
+        """
+        读取配置并重建运行状态。
+
+        必须允许重复调用：宿主在保存配置、启用、重载时都会调用一次。
+        """
+        self.stop_service()
+        self._config = normalize_config(config)
+        self._enabled = bool(self._config["enabled"])
+        if self._lock is None:
+            self._lock = threading.Lock()
+        self._report = self._load_report()
+        logger.info(
+            f"媒体管家：{'已启用' if self._enabled else '未启用'}"
+            f"，巡检周期 {self._config['cron']}，窗口 {self._config['window_hours']} 小时"
+        )
+
+    def get_state(self) -> bool:
+        """返回插件是否启用。"""
+        return self._enabled
+
+    @staticmethod
+    def get_command() -> List[Dict[str, Any]]:
+        """注册远程命令，便于在聊天中直接触发一次巡检。"""
+        return [{
+            "cmd": "/media_butler",
+            "event": EventType.PluginAction,
+            "desc": "媒体管家巡检",
+            "category": "插件命令",
+            "data": {"action": "media_butler_run"},
+        }]
+
+    @eventmanager.register(EventType.PluginAction)
+    def on_plugin_action(self, event: Event) -> None:
+        """
+        处理远程命令：只响应本插件注册的动作，并把结果回给发起人。
+
+        聊天命令往往期待立即看到结论，因此这里强制推送一次并回传渠道信息。
+        """
+        data = event.event_data or {}
+        if data.get("action") != "media_butler_run":
+            return
+        if not self._enabled:
+            logger.info("媒体管家：插件未启用，忽略远程命令")
+            return
+        report = self.inspect(notify=True)
+        if report is None:
+            self.post_message(
+                channel=data.get("channel"),
+                mtype=MessageType.Plugin,
+                title="媒体管家",
+                text="已有巡检正在进行，请稍后再试。",
+                userid=data.get("user"),
+            )
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        """注册详情页按钮与外部查询使用的接口。"""
+        return [
+            {
+                "path": "/run",
+                "endpoint": self.api_run,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即巡检",
+                "description": "执行一次巡检并刷新详情页，可选择同时推送通知。",
+            },
+            {
+                "path": "/report",
+                "endpoint": self.api_report,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询最近一次巡检结果",
+            },
+        ]
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """插件启用时注册定时巡检。"""
+        if not self._enabled:
+            return []
+        cron = self._config.get("cron")
+        if not cron:
+            return []
+        try:
+            from apscheduler.triggers.cron import CronTrigger
+
+            trigger = CronTrigger.from_crontab(cron)
+        except Exception as err:  # noqa: BLE001 - 表达式非法时不应让插件加载失败
+            logger.error(f"媒体管家：巡检周期表达式无效（{cron}）：{err}")
+            return []
+        return [{
+            "id": f"{self.__class__.__name__}.{SERVICE_ID}",
+            "name": "媒体管家巡检",
+            "trigger": trigger,
+            "func": self.inspect,
+            "kwargs": {},
+        }]
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """返回配置页面与默认配置。"""
+        return build_form(), dict(DEFAULT_CONFIG)
+
+    def get_page(self) -> List[dict]:
+        """返回巡检详情页。"""
+        score = health_score(self._report.snapshot, self._report.alerts) if self._report else 0
+        return build_page(self._report, score, self.__class__.__name__)
+
+    def get_dashboard_meta(self) -> List[Dict[str, str]]:
+        """声明一个仪表盘卡片。"""
+        return [{"key": "main", "name": "媒体管家"}]
+
+    def get_dashboard(self, key: str, **kwargs: Any
+                      ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
+        """返回仪表盘内容。"""
+        score = health_score(self._report.snapshot, self._report.alerts) if self._report else 0
+        return (
+            {"cols": 12, "md": 6},
+            {"refresh": 0, "border": True, "title": "媒体健康", "subtitle": "最近一次巡检"},
+            build_dashboard(self._report, score),
+        )
+
+    def get_agent_tools(self) -> List[type]:
+        """插件启用时为智能助手提供只读查询工具。"""
+        if not self._enabled:
+            return []
+        try:
+            from .agent import build_agent_tools
+
+            return build_agent_tools(self.__class__.__name__)
+        except Exception as err:  # noqa: BLE001 - 宿主未提供智能助手时不注册
+            logger.debug(f"媒体管家：智能助手工具不可用：{err}")
+            return []
+
+    def stop_service(self) -> None:
+        """释放后台资源：定时任务由宿主按 service 注册管理，此处只重置状态。"""
+        self._running = False
+
+    # ------------------------------------------------------------------
+    # 巡检与通知
+    # ------------------------------------------------------------------
+
+    def inspect(self, notify: Optional[bool] = None) -> Optional[Report]:
+        """
+        执行一次巡检：采集 → 判定 → 可选 AI 解读 → 保存 → 推送。
+
+        :param notify: 是否推送通知；None 表示按配置决定。手动触发时传 True 可强制推送。
+        :return: 巡检结果；已有巡检进行中时返回 None
+        """
+        lock = self._lock
+        if lock is None or not lock.acquire(blocking=False):
+            logger.info("媒体管家：已有巡检正在进行，跳过本次触发")
+            return None
+        try:
+            self._running = True
+            logger.info("媒体管家：开始巡检")
+            snapshot = build_snapshot(
+                window_hours=self._config["window_hours"],
+                low_percent=float(self._config["storage_warn_percent"]),
+            )
+            alerts = AlertRules(self._config).evaluate(snapshot)
+            score = health_score(snapshot, alerts)
+            ai_summary: Optional[str] = None
+            if self._config["use_ai"]:
+                ai_summary = ai_module.summarize(snapshot, alerts, score)
+            report = Report(
+                snapshot=snapshot,
+                alerts=alerts,
+                summary=build_summary(snapshot, alerts, score),
+                ai_summary=ai_summary,
+            )
+            self._report = report
+            self._save_report(report)
+            logger.info(f"媒体管家：巡检完成，健康分 {score}，异常 {len(alerts)} 项")
+
+            should_notify = self._config["notify"] if notify is None else bool(notify)
+            if should_notify:
+                # 仅在异常时通知的开关只对定时巡检生效，手动触发时用户期待看到结果
+                if notify is True or not self._config["only_when_abnormal"] or alerts:
+                    self._push(report, score)
+                else:
+                    logger.info("媒体管家：本次巡检无异常，按配置跳过通知")
+            return report
+        except Exception as err:  # noqa: BLE001 - 巡检异常不能让调度器中断
+            logger.error(f"媒体管家：巡检失败：{type(err).__name__}: {err}", exc_info=True)
+            return None
+        finally:
+            self._running = False
+            lock.release()
+
+    def _push(self, report: Report, score: int) -> None:
+        """推送巡检结果；富文本不可用或渠道不支持时自动回退纯文本。"""
+        try:
+            title = "媒体管家巡检"
+            if self._config["score_emoji"]:
+                worst = report.alerts[0].level.value if report.alerts else ""
+                title = f"{_STATUS_EMOJI.get(worst, '✅')} {title}"
+            if report.alerts:
+                title = f"{title}（{len(report.alerts)} 项异常）"
+
+            text = report.summary
+            if report.ai_summary:
+                text = f"{text}\n\n【AI 解读】\n{report.ai_summary}"
+
+            kwargs: Dict[str, Any] = {}
+            if self._config["rich_text"]:
+                rich = build_rich_content(report.snapshot, report.alerts, score)
+                if rich is not None:
+                    kwargs["rich_content"] = rich
+            self.post_message(mtype=MessageType.Plugin, title=title, text=text, **kwargs)
+        except Exception as err:  # noqa: BLE001 - 通知失败不应影响巡检结果保存
+            logger.error(f"媒体管家：通知发送失败：{type(err).__name__}: {err}")
+
+    # ------------------------------------------------------------------
+    # 持久化
+    # ------------------------------------------------------------------
+
+    def _report_path(self) -> Path:
+        """返回巡检结果的保存路径。"""
+        return self.get_data_path() / REPORT_FILE
+
+    def _save_report(self, report: Report) -> None:
+        """把巡检结果写入插件数据目录，不写回源码目录。"""
+        try:
+            self._report_path().write_text(
+                json.dumps(report.model_dump(mode="json"), ensure_ascii=False),
+                encoding="utf-8",
+            )
+        except Exception as err:  # noqa: BLE001 - 持久化失败只影响历史展示
+            logger.warning(f"媒体管家：巡检结果保存失败：{type(err).__name__}: {err}")
+
+    def _load_report(self) -> Optional[Report]:
+        """读取上次巡检结果；文件缺失或格式失效时返回 None。"""
+        path = self._report_path()
+        if not path.exists():
+            return None
+        try:
+            return Report.model_validate(json.loads(path.read_text(encoding="utf-8")))
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"媒体管家：历史巡检结果无法解析，已忽略：{type(err).__name__}: {err}")
+            return None
+
+    # ------------------------------------------------------------------
+    # 接口与问答
+    # ------------------------------------------------------------------
+
+    def api_run(self) -> Dict[str, Any]:
+        """详情页按钮：异步执行一次巡检，立即返回避免请求超时。"""
+        if not self._enabled:
+            return {"success": False, "message": "请先启用插件"}
+        if self._running:
+            return {"success": False, "message": "已有巡检正在进行"}
+        # 巡检包含抓取与可能的模型调用，放在后台线程执行
+        threading.Thread(target=self.inspect, kwargs={"notify": False}, daemon=True).start()
+        return {"success": True, "message": "已开始巡检，稍后刷新查看结果"}
+
+    def api_report(self) -> Dict[str, Any]:
+        """返回最近一次巡检结果。"""
+        if self._report is None:
+            return {"success": False, "message": "尚无巡检记录"}
+        score = health_score(self._report.snapshot, self._report.alerts)
+        return {
+            "success": True,
+            "data": {
+                "score": score,
+                "status": health_label(score),
+                "report": self._report.model_dump(mode="json"),
+            },
+        }
+
+    async def async_query_text(self, scope: str = "overview") -> str:
+        """
+        供智能助手工具调用：用自然语言返回巡检结论。
+
+        :param scope: overview 概览、alert 只看异常、storage 只看存储
+        """
+        if self._report is None:
+            return "媒体管家还没有巡检记录。请先在插件页完成一次巡检，或等待下次定时任务。"
+        score = health_score(self._report.snapshot, self._report.alerts)
+        return build_query_answer(self._report.snapshot, self._report.alerts, score, scope)
+
+    def get_query_hint(self) -> str:
+        """返回最近一次巡检的一句话状态，供需要摘要的场景使用。"""
+        if self._report is None:
+            return "尚无巡检记录"
+        score = health_score(self._report.snapshot, self._report.alerts)
+        return f"健康分 {score}（{health_label(score)}），异常 {len(self._report.alerts)} 项"

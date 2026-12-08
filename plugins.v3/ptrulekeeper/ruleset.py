@@ -1,0 +1,449 @@
+"""
+规则库的合并与检索。
+
+## 三层优先级
+
+规则数据有三个来路，可信度从高到低：
+
+1. **用户手动录入**（``RuleSource.USER``）——用户自己对着站点规则页填的，最可信
+2. **导入包**（``RuleSource.IMPORTED``）——别人分享的，可能准可能过时
+3. **内置预置**（``RuleSource.BUILTIN``）——本插件附带的起点数据
+
+合并规则：**同一字段，高层覆盖低层；高层没填的字段，保留低层的值。**
+
+## 为什么逐字段合并而不是整条覆盖
+
+如果用户只补了一条"保种 24 小时"，整条覆盖会把内置预置里的"150 天不登录封号"
+一起抹掉，用户反而丢失信息。逐字段合并才能做到"用户改哪项就是哪项"。
+
+代价是必须记录每个字段的来源（``SiteRule.field_sources``），否则合并后
+无法说清"这个 24 小时是用户填的，那个 150 天是预置里抄的"——而这正是
+本插件要解决的问题：让用户知道哪些信息可以信。
+
+## 整条 confidence 由用户显式控制，不自动推导
+
+一个容易被做错的地方：试图从"字段来源"自动推断整条规则是否可信。
+
+这条路走不通。用户补了一个字段，不代表其余字段被核对过；反过来，用户没动任何字段，
+也可能已经逐条比对过预置原文、只是懒得改。**"已核对"是人的判断，不是能算出来的属性。**
+任何自动推导都会给出用户没做过的承诺。
+
+所以这里的规则很简单：
+
+- 用户保存规则时自己选 ``confidence``，选了「已核对」就是已核对。
+- 用户没选（默认未核对），整条就是未核对——即使字段值全对。
+- 单纯的内置预置沿用预置自己的标记。
+
+``field_sources`` 只用于展示"这个数字是谁填的"，不参与 confidence 计算。
+``infer_confidence()`` 提供一个推断结果，但那只是给页面提示用的建议
+（"你有 3 个字段自己填了，可以核对后标为已核对"），绝不自动写入。
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.sdk.logging import logger
+
+from .builtin import BUILTIN_RULES, DATA_UPDATED_AT, DATA_VERSION
+from .models import Confidence, HrMode, RuleSource, SiteRule
+
+# 合并时不参与"值覆盖"的元字段：它们是描述而非规则内容
+_META_FIELDS = frozenset({
+    "domain",
+    "source",
+    "confidence",
+    "rule_text",
+    "source_url",
+    "updated_at",
+    "field_sources",
+})
+
+# 判断"有没有填"时视为空的默认值。
+# 注意：None 是"未知"，"" 是"没写"，两者都不算有值；但 0 和 False 是**有值**，
+# 它们表达"确实是 0"和"确实不允许"，绝不能当空值处理。
+_EMPTY_VALUES = (None, "")
+
+# 各来源的可信度排序，用于 confidence 收缩计算（数字越小越可信）
+_SOURCE_TRUST = {
+    RuleSource.USER: 0,
+    RuleSource.IMPORTED: 1,
+    RuleSource.SCRAPED: 2,
+    RuleSource.BUILTIN: 3,
+}
+
+
+def _is_filled(value: Any) -> bool:
+    """判断一个字段是否有值。0 和 False 算有值。"""
+    if isinstance(value, bool):
+        return True
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return True
+    return value not in _EMPTY_VALUES
+
+
+def normalize_domain(domain: str) -> str:
+    """
+    域名归一化：去空白、转小写、去协议与路径、去 www 前缀。
+
+    用户从浏览器地址栏复制过来的常带 ``https://`` 和尾部斜杠，
+    MoviePilot 站点表里却只有裸域名。不归一化就匹配不上。
+    """
+    text = (domain or "").strip().lower()
+    for prefix in ("https://", "http://", "//"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    text = text.split("/")[0].split("?")[0].split("#")[0]
+    text = text.split(":")[0]
+    if text.startswith("www."):
+        text = text[4:]
+    return text.strip(".")
+
+
+def merge_rule(
+    base: Optional[SiteRule],
+    override: Optional[SiteRule],
+) -> Optional[SiteRule]:
+    """
+    把两层规则合并成一条。
+
+    :param base: 低优先级规则（如内置预置）
+    :param override: 高优先级规则（如用户录入）
+    :return: 合并结果；两者都为空时返回 None
+    """
+    if base is None and override is None:
+        return None
+    if base is None:
+        return override.model_copy(deep=True) if override else None
+    if override is None:
+        return base.model_copy(deep=True)
+
+    merged_data = base.model_dump()
+    field_sources: Dict[str, str] = dict(base.field_sources or {})
+
+    # base 里凡是"有值"的字段，先记上它自己的来源
+    for field_name, value in base.model_dump(exclude=_META_FIELDS).items():
+        if _is_filled(value):
+            field_sources.setdefault(field_name, base.source.value)
+
+    for field_name, value in override.model_dump(exclude=_META_FIELDS).items():
+        if not _is_filled(value):
+            # 高层没填，保留低层的值，来源也不动
+            continue
+        merged_data[field_name] = value
+        field_sources[field_name] = override.source.value
+
+    # 域名以规范形式为准，其余元字段偏向高优先级（它有更新的核对状态）
+    merged_data["domain"] = normalize_domain(override.domain or base.domain)
+    merged_data["name"] = override.name or base.name
+    merged_data["rule_text"] = _merge_text(base.rule_text, override.rule_text)
+    merged_data["source_url"] = override.source_url or base.source_url
+    merged_data["updated_at"] = _later_date(base.updated_at, override.updated_at)
+    merged_data["field_sources"] = field_sources
+
+    # 来源取"贡献了最多字段的那一方"，让用户一眼看出这条主要来自哪里
+    merged_data["source"] = _dominant_source(field_sources, override.source)
+
+    # confidence 直接采用高优先级那层的值：那是人的判断，不推导。
+    # 用户改过就是用户选过的状态；用户没改过就沿用预置的标记。
+    merged_data["confidence"] = override.confidence.value
+
+    try:
+        merged = SiteRule(**merged_data)
+    except Exception as err:  # noqa: BLE001 - 合并出脏数据时回落到高优先级那条
+        logger.warning(f"PT 规则助手：合并规则 {override.domain} 失败，使用高优先级原始值：{err}")
+        return override.model_copy(deep=True)
+
+    return merged
+
+
+def _merge_text(base_text: str, override_text: str) -> str:
+    """
+    合并规则原文。
+
+    两边都有内容且不同时全部保留——本插件的原则是让用户自己判断，
+    丢掉任何一方的原文都可能删掉关键条文。
+    """
+    base_text = (base_text or "").strip()
+    override_text = (override_text or "").strip()
+    if not base_text:
+        return override_text
+    if not override_text:
+        return base_text
+    if override_text in base_text:
+        return base_text
+    if base_text in override_text:
+        return override_text
+    return f"{override_text}\n\n[内置预置原文]\n{base_text}"
+
+
+def _later_date(left: str, right: str) -> str:
+    """取两个日期字符串里较晚的一个。格式不合法的一律忽略。"""
+    candidates = [x for x in (left, right) if x and _parse_date(x)]
+    if not candidates:
+        return left or right or datetime.now().strftime("%Y-%m-%d")
+    return max(candidates, key=lambda x: _parse_date(x) or datetime.min)
+
+
+def _parse_date(text: str) -> Optional[datetime]:
+    """宽容地解析日期，失败返回 None。"""
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d", "%Y-%m-%d %H:%M:%S", "%Y/%m/%d", "%Y-%m-%dT%H:%M:%S"):
+        try:
+            return datetime.strptime(text.strip()[:19], fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _dominant_source(field_sources: Dict[str, str], fallback: RuleSource) -> str:
+    """
+    判断这条规则主要由谁提供。
+
+    按字段数投票，票数相同时取更可信的一方。用途是展示"这条规则主要来自 X"，
+    不参与 confidence 计算。
+    """
+    if not field_sources:
+        return fallback.value
+    tally: Dict[str, int] = {}
+    for raw in field_sources.values():
+        tally[raw] = tally.get(raw, 0) + 1
+    if not tally:
+        return fallback.value
+
+    def sort_key(item: Tuple[str, int]) -> Tuple[int, int]:
+        raw, count = item
+        try:
+            trust = _SOURCE_TRUST[RuleSource(raw)]
+        except ValueError:
+            trust = 99
+        # 票数多的优先；票数相同则更可信的优先
+        return (-count, trust)
+
+    return sorted(tally.items(), key=sort_key)[0][0]
+
+
+def infer_confidence(rule: SiteRule) -> Confidence:
+    """
+    推断"建议"的置信度。
+
+    **本函数的结果只用于页面提示，绝不自动写入规则。** 详见模块文档：
+    是否核对过站点规则原文是人的判断，不能从字段来源算出来。
+
+    用途：告诉用户"这条规则已经有 N 个关键字段是你自己填的，可以去站点核对后
+    标为已核对"。是个提醒，不是判决。
+
+    :param rule: 待分析规则
+    :return: 建议的置信度
+    """
+    key_fields = (
+        "hr_mode", "hr_seed_hours", "login_ban_days",
+        "login_ban_days_sealed", "checkin",
+    )
+    filled = [f for f in key_fields if _is_filled(getattr(rule, f, None))]
+    if not filled:
+        return Confidence.UNVERIFIED
+
+    user_filled = [f for f in filled if rule.source_of(f) is RuleSource.USER]
+    # 关键字段全部由用户自己填写，才有资格建议标为已核对
+    if len(user_filled) == len(filled) and len(filled) >= 2:
+        return Confidence.VERIFIED
+    return Confidence.UNVERIFIED
+
+
+def apply_staleness(rule: SiteRule, months: int = 12) -> SiteRule:
+    """
+    按更新时间判断规则是否可能过时。
+
+    "过时"不是凭感觉，而是看 ``updated_at`` 距今多久。站点规则是会变的：
+    保种要求从 24h 提到 48h、H&R 从部分改全站，都是常见变更。
+
+    :param rule: 待检查规则
+    :param months: 超过多少个月视为可能过时
+    :return: 可能已改动 confidence 的副本
+    """
+    if rule.confidence is Confidence.STALE:
+        return rule
+    updated = _parse_date(rule.updated_at)
+    if updated is None:
+        return rule
+    threshold = datetime.now() - timedelta(days=int(months * 30.5))
+    if updated < threshold:
+        clone = rule.model_copy(deep=True)
+        clone.confidence = Confidence.STALE
+        return clone
+    return rule
+
+
+def build_ruleset(
+    user_rules: Dict[str, SiteRule],
+    include_builtin: bool = True,
+    include_imported: bool = True,
+    stale_months: int = 12,
+) -> Dict[str, SiteRule]:
+    """
+    组装完整规则库：内置预置 + 用户录入，逐字段合并。
+
+    :param user_rules: 用户录入与导入的规则（来自 storage）
+    :param include_builtin: 是否合并内置预置
+    :param include_imported: 是否纳入导入包来源的规则
+    :param stale_months: 超过多少个月视为可能过时
+    :return: 域名 → 合并后的规则
+    """
+    result: Dict[str, SiteRule] = {}
+
+    if include_builtin:
+        for rule in BUILTIN_RULES:
+            domain = normalize_domain(rule.domain)
+            if domain:
+                result[domain] = rule.model_copy(deep=True)
+
+    for raw_domain, rule in user_rules.items():
+        if rule.source is RuleSource.IMPORTED and not include_imported:
+            continue
+        domain = normalize_domain(rule.domain or raw_domain)
+        if not domain:
+            continue
+        base = result.get(domain)
+        if base is None:
+            base = _find_suffix(result, domain)
+        merged = merge_rule(base, rule)
+        if merged is None:
+            continue
+        # 后缀匹配命中的低优先级规则要从旧 key 下移除，否则会重复展示
+        if base is not None and base.domain != merged.domain:
+            result.pop(normalize_domain(base.domain), None)
+        result[domain] = merged
+
+    # 统一做一次时效性判定
+    for domain, rule in list(result.items()):
+        result[domain] = apply_staleness(rule, months=stale_months)
+
+    return result
+
+
+def _find_suffix(rules: Dict[str, SiteRule], domain: str) -> Optional[SiteRule]:
+    """
+    在已有规则里找域名后缀匹配的那条。
+
+    用于处理 ``example.com`` 与 ``pt.example.com`` 这类差异。
+    只做整段后缀匹配（要求点号分隔），避免 ``myteam.io`` 被 ``team.io`` 误匹配。
+    """
+    for known, rule in rules.items():
+        if domain == known:
+            return rule
+        if domain.endswith("." + known) or known.endswith("." + domain):
+            return rule
+    return None
+
+
+def find_rule(rules: Dict[str, SiteRule], domain: str, site_name: str = "") -> Optional[SiteRule]:
+    """
+    在规则库里找一条规则。
+
+    匹配顺序：全等 → 后缀 → 中文名。越靠后越可能是巧合，所以放最后。
+
+    :param rules: 规则库
+    :param domain: 站点域名
+    :param site_name: 站点名，用于兜底
+    :return: 匹配到的规则；没有则 None
+    """
+    target = normalize_domain(domain)
+    if target:
+        exact = rules.get(target)
+        if exact is not None:
+            return exact
+        suffix = _find_suffix(rules, target)
+        if suffix is not None:
+            return suffix
+
+    name = (site_name or "").strip()
+    if name:
+        for rule in rules.values():
+            if rule.name and rule.name == name:
+                return rule
+    return None
+
+
+def search_rules(
+    rules: Dict[str, SiteRule],
+    keyword: str,
+    search_text: bool = True,
+) -> List[SiteRule]:
+    """
+    按关键词搜索规则。
+
+    搜索范围包括域名、中文名、补充说明，可选包含规则原文——用户常记得
+    "那个说要保种两天的站"，但不记得域名。
+
+    :param rules: 规则库
+    :param keyword: 关键词
+    :param search_text: 是否搜索 rule_text 原文
+    :return: 匹配的规则列表
+    """
+    text = (keyword or "").strip().lower()
+    if not text:
+        return list(rules.values())
+
+    matched: List[SiteRule] = []
+    for rule in rules.values():
+        haystack = [
+            rule.domain.lower(),
+            rule.name.lower(),
+            rule.special_note.lower(),
+            rule.box_note.lower(),
+            rule.multi_ip_note.lower(),
+            rule.checkin_note.lower(),
+            rule.upload_limit_note.lower(),
+        ]
+        if search_text:
+            haystack.append(rule.rule_text.lower())
+        if any(text in field for field in haystack if field):
+            matched.append(rule)
+    return matched
+
+
+def ruleset_stats(rules: Dict[str, SiteRule]) -> Dict[str, Any]:
+    """
+    统计规则库状况，用于页面顶部概览和通知摘要。
+
+    ``incomplete`` 与 ``stale`` 是重点：这两个数字直接告诉用户
+    "你的规则库有多少地方靠不住"。
+    """
+    total = len(rules)
+    by_source: Dict[str, int] = {}
+    by_confidence: Dict[str, int] = {}
+    incomplete: List[str] = []
+    hr_partial = hr_full = 0
+    checkin_available = 0
+    force_manual: List[str] = []
+
+    for domain, rule in rules.items():
+        by_source[rule.source.value] = by_source.get(rule.source.value, 0) + 1
+        by_confidence[rule.confidence.value] = by_confidence.get(rule.confidence.value, 0) + 1
+        if not rule.is_complete():
+            incomplete.append(domain)
+        if rule.hr_mode is HrMode.PARTIAL:
+            hr_partial += 1
+        elif rule.hr_mode is HrMode.FULL:
+            hr_full += 1
+        if rule.checkin is not None and rule.checkin.value != "none":
+            checkin_available += 1
+        if rule.force_manual_login:
+            force_manual.append(domain)
+
+    return {
+        "total": total,
+        "by_source": by_source,
+        "by_confidence": by_confidence,
+        "incomplete": incomplete,
+        "incomplete_count": len(incomplete),
+        "hr_partial": hr_partial,
+        "hr_full": hr_full,
+        "checkin_available": checkin_available,
+        "force_manual_login": force_manual,
+        "data_version": DATA_VERSION,
+        "data_updated_at": DATA_UPDATED_AT,
+    }

@@ -1,0 +1,453 @@
+"""
+媒体管家单元测试：用假数据验证判定逻辑与渲染输出。
+
+测试不依赖真实 MoviePilot 运行时，通过注入伪造的快照对象覆盖：
+- 阈值判定与去重键
+- 健康分计算
+- 摘要与查询回答的文本输出
+- 配置归一化对非法输入的容错
+"""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from plugins.v3.mediabutler.alerts import AlertRules, health_label, health_score
+from plugins.v3.mediabutler.models import AlertLevel, Snapshot
+from plugins.v3.mediabutler.page import DEFAULT_CONFIG, build_form, build_page
+from plugins.v3.mediabutler.render import build_query_answer, build_summary
+
+
+def make_snapshot(**kwargs) -> Snapshot:
+    """构造一个默认全正常的快照，用关键字覆盖需要测试的字段。"""
+    base = dict(
+        collected_at="2026-12-08 09:00:00",
+        subscribe_total=10,
+        subscribe_active=4,
+        subscribe_missing=0,
+        missing_episodes=0,
+        download_recent=5,
+        transfer_recent=10,
+        transfer_success_rate=100.0,
+        latest_transfer_at="2026-12-08 08:00:00",
+        idle_hours=1.0,
+    )
+    base.update(kwargs)
+    return Snapshot(**base)
+
+
+def default_options(**kwargs):
+    """基于默认配置构造判定选项。"""
+    opts = dict(DEFAULT_CONFIG)
+    opts.update(kwargs)
+    return opts
+
+
+class TestAlertRules:
+    """异常判定规则。"""
+
+    def test_no_alerts_when_healthy(self):
+        """全正常时不应产生任何告警。"""
+        snapshot = make_snapshot()
+        assert AlertRules(default_options()).evaluate(snapshot) == []
+
+    def test_zero_idle_hours_actually_disables(self):
+        """idle_hours=0 必须真的关闭入库间隔告警。
+
+        旧实现用 `options.get(k) or default`，0 会被当成"未配置"而替换成别的值，
+        用户明确填 0 反而失效。
+        """
+        options = default_options()
+        options["idle_hours"] = 0
+        rules = AlertRules(options)
+        assert rules.idle_hours == 0
+        # 构造一个很久没入库的快照，也不应报入库间隔告警
+        snapshot = make_snapshot(idle_hours=999.0)
+        alerts = rules.evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "library_idle"]
+
+    def test_zero_repeat_failures_actually_disables(self):
+        """repeat_failures=0 必须真的关闭反复失败升级。"""
+        options = default_options()
+        options["repeat_failures"] = 0
+        rules = AlertRules(options)
+        assert rules.repeat_failures == 0
+
+    def test_stalled_days_zero_not_allowed(self):
+        """stalled_days 没有"关闭"语义，0 应被抬到最低 1 天而不是保持 0。"""
+        options = default_options()
+        options["stalled_days"] = 0
+        assert AlertRules(options).stalled_days >= 1.0
+
+    def test_storage_low_triggers_critical(self):
+        """磁盘使用率超过 95% 应为严重级别。"""
+        snapshot = make_snapshot(storages=[
+            {"name": "仓库", "percent": 96.5, "free": 30.0, "total": 900.0, "low": True},
+        ])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        storage = [a for a in alerts if a.kind.value == "storage_low"]
+        assert len(storage) == 1
+        assert storage[0].level is AlertLevel.CRITICAL
+
+    def test_storage_warning_between_thresholds(self):
+        """介于告警阈值与 95% 之间应是警告而非严重。"""
+        snapshot = make_snapshot(storages=[
+            {"name": "仓库", "percent": 91.0, "free": 90.0, "total": 1000.0, "low": True},
+        ])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        storage = [a for a in alerts if a.kind.value == "storage_low"]
+        assert storage and storage[0].level is AlertLevel.WARNING
+
+    def test_storage_disabled(self):
+        """关闭磁盘检查后不应产生该告警。"""
+        snapshot = make_snapshot(storages=[
+            {"name": "仓库", "percent": 99.0, "free": 1.0, "total": 1000.0, "low": True},
+        ])
+        alerts = AlertRules(default_options(warn_storage=False)).evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "storage_low"]
+
+    def test_downloader_down_is_critical(self):
+        """下载器不可用会让整条链路停摆，应为严重级别。"""
+        snapshot = make_snapshot(downloaders=[
+            {"name": "QB", "type": "qbittorrent", "ok": False, "detail": "连接已断开"},
+        ])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        down = [a for a in alerts if a.kind.value == "downloader_down"]
+        assert len(down) == 1
+        assert down[0].level is AlertLevel.CRITICAL
+        assert "QB" in down[0].detail
+
+    def test_service_check_disabled(self):
+        """关闭服务检查后不应产生连通性告警。"""
+        snapshot = make_snapshot(mediaservers=[{"name": "Emby", "ok": False, "detail": "x"}])
+        alerts = AlertRules(default_options(warn_service=False)).evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "mediaserver_down"]
+
+    def test_transfer_failed_lists_reason(self):
+        """整理失败应带上失败原因，便于直接定位。"""
+        snapshot = make_snapshot(transfer_success_rate=60.0, transfer_failed=[
+            {"title": "沙丘2", "error": "硬链接跨磁盘失败", "path": "/x", "date": "2026-12-08 07:00:00"},
+        ])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        failed = [a for a in alerts if a.kind.value == "transfer_failed"]
+        assert len(failed) == 1
+        assert "硬链接跨磁盘失败" in failed[0].detail
+        assert "沙丘2" in failed[0].detail
+
+    def test_repeated_failure_escalates(self):
+        """同一媒体反复失败应单独升级为严重。"""
+        snapshot = make_snapshot(transfer_failed=[
+            {"title": "沙丘2", "error": "e1", "path": "", "date": "2026-12-08 07:00:00"},
+            {"title": "沙丘2", "error": "e2", "path": "", "date": "2026-12-08 07:10:00"},
+            {"title": "沙丘2", "error": "e3", "path": "", "date": "2026-12-08 07:20:00"},
+        ])
+        alerts = AlertRules(default_options(repeat_failures=3)).evaluate(snapshot)
+        repeated = [a for a in alerts if a.kind.value == "transfer_repeated"]
+        assert len(repeated) == 1
+        assert repeated[0].level is AlertLevel.CRITICAL
+        assert "3 次" in repeated[0].detail
+
+    def test_repeated_failure_disabled(self):
+        """反复失败阈值为 0 时不产生该告警。"""
+        snapshot = make_snapshot(transfer_failed=[
+            {"title": "A", "error": "e", "path": "", "date": "2026-12-08 07:00:00"},
+            {"title": "A", "error": "e", "path": "", "date": "2026-12-08 07:10:00"},
+        ])
+        alerts = AlertRules(default_options(repeat_failures=0)).evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "transfer_repeated"]
+
+    def test_stalled_subscription_respects_threshold(self):
+        """停滞天数未达阈值时不应告警。"""
+        snapshot = make_snapshot(subscribe_stalled=[{"name": "某剧", "state": "R", "days": 3.0, "lack": 2}])
+        alerts = AlertRules(default_options(stalled_days=7)).evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "subscribe_stalled"]
+
+        alerts = AlertRules(default_options(stalled_days=2)).evaluate(snapshot)
+        stalled = [a for a in alerts if a.kind.value == "subscribe_stalled"]
+        assert len(stalled) == 1
+        assert stalled[0].level is AlertLevel.WARNING
+
+    def test_idle_library_respects_threshold(self):
+        """入库停滞达到阈值才告警，阈值为 0 时关闭。"""
+        snapshot = make_snapshot(idle_hours=30.0)
+        alerts = AlertRules(default_options(idle_hours=24)).evaluate(snapshot)
+        assert [a for a in alerts if a.kind.value == "library_idle"]
+
+        alerts = AlertRules(default_options(idle_hours=0)).evaluate(snapshot)
+        assert not [a for a in alerts if a.kind.value == "library_idle"]
+
+    def test_alerts_sorted_by_severity(self):
+        """严重级别应排在前面，便于正文先读到最要紧的问题。"""
+        snapshot = make_snapshot(
+            storages=[{"name": "盘", "percent": 99.0, "free": 1.0, "total": 100.0, "low": True}],
+            subscribe_missing=3,
+            missing_episodes=12,
+        )
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        levels = [a.level for a in alerts]
+        assert levels == sorted(levels, key=lambda x: {AlertLevel.CRITICAL: 0, AlertLevel.WARNING: 1, AlertLevel.INFO: 2}[x])
+
+    def test_dedupe_keys_unique(self):
+        """同类告警的 dedupe_key 一致，不同类型必须不同，否则会互相压掉。"""
+        snapshot = make_snapshot(
+            storages=[{"name": "盘", "percent": 99.0, "free": 1.0, "total": 100.0, "low": True}],
+            downloaders=[{"name": "QB", "ok": False, "detail": "x"}],
+            subscribe_missing=1,
+            missing_episodes=2,
+        )
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        keys = [a.dedupe_key for a in alerts]
+        assert len(keys) == len(set(keys))
+
+
+class TestHealthScore:
+    """健康分计算。"""
+
+    def test_perfect_when_healthy(self):
+        """无异常且无采集错误时满分。"""
+        assert health_score(make_snapshot(), []) == 100
+
+    def test_critical_penalty_larger(self):
+        """严重告警扣分应明显大于提示。"""
+        snapshot = make_snapshot()
+        rules = AlertRules(default_options())
+        critical = rules.evaluate(make_snapshot(
+            downloaders=[{"name": "QB", "ok": False, "detail": "x"}],
+        ))
+        info = rules.evaluate(make_snapshot(subscribe_missing=1, missing_episodes=1))
+        assert health_score(snapshot, critical) < health_score(snapshot, info)
+
+    def test_collect_errors_reduce_score(self):
+        """采集错误说明数据不完整，应降低可信度。"""
+        clean = health_score(make_snapshot(), [])
+        dirty = health_score(make_snapshot(errors=["订阅读取失败", "整理读取失败"]), [])
+        assert dirty < clean
+
+    def test_score_bounded(self):
+        """大量异常时不得出现负分。"""
+        snapshot = make_snapshot(
+            storages=[{"name": "盘", "percent": 99.0, "free": 1.0, "total": 100.0, "low": True}],
+            downloaders=[{"name": "QB", "ok": False, "detail": "x"}],
+            mediaservers=[{"name": "Emby", "ok": False, "detail": "x"}],
+            transfer_failed=[{"title": "A", "error": "e", "path": "", "date": "2026-12-08 07:00:00"}],
+            idle_hours=100.0,
+            subscribe_missing=5,
+            missing_episodes=20,
+            errors=["e1", "e2", "e3", "e4", "e5"],
+        )
+        alerts = AlertRules(default_options(idle_hours=24)).evaluate(snapshot)
+        score = health_score(snapshot, alerts)
+        assert 0 <= score <= 100
+
+    @pytest.mark.parametrize("score,expected", [
+        (100, "运行良好"), (95, "运行良好"), (80, "基本正常，有需关注项"),
+        (70, "基本正常，有需关注项"), (60, "存在明显问题"), (30, "需要立即处理"),
+    ])
+    def test_health_label_boundaries(self, score, expected):
+        """状态文案在边界值上必须与分数一致。"""
+        assert health_label(score) == expected
+
+
+class TestRender:
+    """文本渲染。"""
+
+    def test_summary_contains_key_numbers(self):
+        """摘要必须包含订阅、整理与健康分，用户才能一眼判断状况。"""
+        snapshot = make_snapshot(subscribe_total=42, transfer_recent=7, transfer_success_rate=85.7)
+        text = build_summary(snapshot, [], 100)
+        assert "42" in text and "7" in text and "85.7" in text
+        assert "100/100" in text
+
+    def test_summary_lists_alerts(self):
+        """有异常时摘要必须列出异常及数量。"""
+        snapshot = make_snapshot(downloaders=[{"name": "QB", "ok": False, "detail": "连接已断开"}])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        text = build_summary(snapshot, alerts, 75)
+        assert "异常 1 项" in text
+        assert "下载器" in text
+
+    def test_summary_truncates_long_alert_list(self):
+        """告警过多时截断并说明剩余数量，避免正文无限增长。"""
+        snapshot = make_snapshot(
+            storages=[{"name": "盘", "percent": 99.0, "free": 1.0, "total": 100.0, "low": True}],
+            downloaders=[{"name": "QB", "ok": False, "detail": "x"}],
+            mediaservers=[{"name": "Emby", "ok": False, "detail": "x"}],
+            transfer_failed=[{"title": "A", "error": "e", "path": "", "date": "d"}],
+            idle_hours=100.0,
+            subscribe_missing=1,
+            missing_episodes=2,
+        )
+        alerts = AlertRules(default_options(idle_hours=24)).evaluate(snapshot)
+        text = build_summary(snapshot, alerts, 40, max_alerts=2)
+        assert "另有" in text
+
+    def test_summary_reports_collect_errors(self):
+        """采集不完整必须显式告知，否则用户会误以为数据可信。"""
+        snapshot = make_snapshot(errors=["媒体服务器探测失败：TimeoutError"])
+        text = build_summary(snapshot, [], 91)
+        assert "采集提示" in text and "TimeoutError" in text
+
+    def test_query_alert_scope(self):
+        """alert 范围只回答异常，不输出完整概览。"""
+        snapshot = make_snapshot()
+        text = build_query_answer(snapshot, [], 100, "alert")
+        assert "没有发现异常" in text
+
+    def test_query_storage_scope(self):
+        """storage 范围只回答磁盘余量。"""
+        snapshot = make_snapshot(storages=[
+            {"name": "仓库", "percent": 88.0, "free": 120.0, "total": 1000.0, "low": False},
+        ])
+        text = build_query_answer(snapshot, [], 100, "storage")
+        assert "仓库" in text and "88.0" in text and "120.0" in text
+
+    def test_query_storage_empty(self):
+        """没有本地目录时应给出明确说明而非空白。"""
+        text = build_query_answer(make_snapshot(), [], 100, "storage")
+        assert "网盘" in text
+
+
+class TestPage:
+    """页面 JSON 结构。"""
+
+    def test_form_is_valid_shape(self):
+        """配置页必须是 VForm 且包含启用开关。"""
+        form = build_form()
+        assert form and form[0]["component"] == "VForm"
+        models = _collect_models(form)
+        assert "enabled" in models
+        assert "cron" in models
+
+    def test_form_models_exist_in_defaults(self):
+        """表单绑定的每个 model 都必须在默认配置中存在，否则保存会丢字段。"""
+        models = _collect_models(build_form())
+        missing = [m for m in models if m not in DEFAULT_CONFIG]
+        assert not missing, f"表单字段未在默认配置中定义：{missing}"
+
+    def test_default_config_has_all_keys(self):
+        """默认配置必须覆盖所有判定相关的开关。"""
+        for key in ("enabled", "notify", "cron", "use_ai", "warn_storage", "storage_warn_percent"):
+            assert key in DEFAULT_CONFIG
+
+    def test_page_without_report_shows_hint(self):
+        """没有巡检记录时应提示如何开始，而不是空白页。"""
+        page = build_page(None, 0)
+        assert page and page[0]["component"] == "VAlert"
+
+    def test_page_button_calls_instance_api(self):
+        """按钮必须打到运行实例的接口上，否则虚拟分身的按钮会失效。"""
+        page = build_page(None, 0, plugin_id="MediaButler_Clone1")
+        buttons = [b for b in page if b.get("component") == "VBtn"]
+        assert buttons
+        api = buttons[0]["events"]["click"]["api"]
+        assert "MediaButler_Clone1" in api
+
+
+def _collect_models(nodes) -> list[str]:
+    """递归收集页面 JSON 中所有 props.model 的值。"""
+    found: list[str] = []
+
+    def walk(node):
+        if isinstance(node, dict):
+            props = node.get("props")
+            if isinstance(props, dict) and isinstance(props.get("model"), str):
+                found.append(props["model"])
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(nodes)
+    return found
+
+
+class TestConfigNormalization:
+    """配置归一化。"""
+
+    def test_string_numbers_converted(self):
+        """表单提交的数字是字符串，必须转成 int 才能比较。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({
+            "enabled": True, "window_hours": "48", "stalled_days": "3",
+            "repeat_failures": "5", "storage_warn_percent": "85",
+        })
+        assert cfg["window_hours"] == 48
+        assert cfg["stalled_days"] == 3
+        assert cfg["repeat_failures"] == 5
+        assert cfg["storage_warn_percent"] == 85
+
+    def test_invalid_numbers_fallback(self):
+        """非法数字不能抛异常，应回落默认值。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({"window_hours": "abc", "storage_warn_percent": None})
+        assert cfg["window_hours"] == 24
+        assert cfg["storage_warn_percent"] == 90
+
+    def test_thresholds_clamped(self):
+        """越界的阈值必须夹紧，防止出现负数窗口或 200% 阈值。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({"window_hours": 0, "storage_warn_percent": 500})
+        assert cfg["window_hours"] >= 1
+        assert cfg["storage_warn_percent"] <= 100
+
+    def test_negative_threshold_falls_back_not_zero(self):
+        """负数阈值必须回落默认值，不能静默变成 0。
+
+        0 在这些阈值上意味着"任何情况都算异常"（例如 stalled_days=0 会让所有
+        一天没动的订阅都报警），比回落默认值危险得多。
+        """
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({
+            "window_hours": "-5", "stalled_days": "-3", "repeat_failures": "-1",
+        })
+        assert cfg["window_hours"] == 24
+        assert cfg["stalled_days"] == 7
+        assert cfg["repeat_failures"] == 3
+
+    def test_zero_means_disabled_where_supported(self):
+        """idle_hours / repeat_failures 的 0 是合法值，表示不检测，必须保留。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({"idle_hours": "0", "repeat_failures": 0})
+        assert cfg["idle_hours"] == 0
+        assert cfg["repeat_failures"] == 0
+
+    def test_empty_cron_falls_back(self):
+        """空 cron 会取默认值，否则宿主无法注册定时任务。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        assert normalize_config({"cron": "  "})["cron"] == DEFAULT_CONFIG["cron"]
+
+    def test_unknown_keys_ignored(self):
+        """未知字段不应污染配置，避免旧版本残留配置带进来。"""
+        from plugins.v3.mediabutler import normalize_config
+
+        cfg = normalize_config({"enabled": True, "obsolete_key": "x"})
+        assert "obsolete_key" not in cfg
+
+
+class TestReportRoundTrip:
+    """结果序列化。"""
+
+    def test_report_serializes_and_restores(self):
+        """巡检结果写入磁盘再读出必须一致，否则重启后详情页会丢数据。"""
+        from plugins.v3.mediabutler import Report
+
+        snapshot = make_snapshot(storages=[
+            {"name": "仓库", "percent": 91.5, "free": 85.0, "total": 1000.0, "low": True},
+        ])
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        report = Report(snapshot=snapshot, alerts=alerts, summary=build_summary(snapshot, alerts, 88))
+
+        restored = Report.model_validate(report.model_dump(mode="json"))
+        assert restored.snapshot.subscribe_total == snapshot.subscribe_total
+        assert len(restored.alerts) == len(alerts)
+        assert restored.alerts[0].level is alerts[0].level
+        assert restored.summary == report.summary

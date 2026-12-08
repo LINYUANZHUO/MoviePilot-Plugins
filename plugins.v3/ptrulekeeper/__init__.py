@@ -1,0 +1,735 @@
+"""
+PT 规则助手（PTRuleKeeper）。
+
+整理 PT 站点规则、判断保号风险、到期提醒。
+
+## 这个插件做什么、不做什么
+
+**做**：
+- 维护一份带来源与可信度的站点规则档案（H&R、保种、签到、登录保号、刷流盒子限制）
+- 把规则与 MoviePilot 已有的站点、账号数据对照，指出风险
+- 到期提醒：登录将超期、分享率偏低、有 H&R 却没在做种、凭据失效
+- 通过 MoviePilot 的通知渠道（微信/企业微信/飞书/Telegram/邮件等）推送
+
+**不做**：
+- 不访问任何 PT 站点页面（不抓规则、不抓种子、不模拟登录）
+- 不签到、不刷流、不下种
+- 不维护自己的 HTTP 会话或 Cookie
+
+不碰站点页面是本插件最重要的设计决定。PT 站点对自动化访问普遍敏感，
+而本插件的目的是**降低**封号风险——它不能自己成为风险源。另外页面解析一旦失效
+（站点改版、Cloudflare），得到的是错误数据而不是空数据，比不采集更危险。
+
+## 数据可信度是核心，不是附属功能
+
+规则数据有三个来路：内置预置、用户手动录入、他人分享的导入包。三者可信度不同。
+把"预置里抄来的数字"和"用户对着规则页核对过的数字"混在一起展示，会让用户
+做出错误决策。所以每条规则都带 ``source``/``confidence``，页面上必须显示出来，
+未核对的规则会持续提醒。
+
+## 与其他插件的关系
+
+MoviePilot 生态里已有几个功能相邻的插件，本插件刻意避开重叠：
+
+- ``AutoSignIn`` 负责签到 → 本插件只提示"该站有签到、你还没配"，不代签
+- ``BrushFlow`` 负责刷流 → 本插件只记录站点是否允许刷流与盒子限制
+- ``HRBlocker`` 负责屏蔽 H&R 种子 → 本插件只提示"有 H&R 但你没在做种"
+- ``SeedStats`` 负责保种统计 → 本插件读它的结论，不重复统计
+"""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Any, Dict, List, Optional, Tuple
+
+from app.sdk.logging import logger
+from app.sdk.plugin import _PluginBase
+
+from .agent import PLUGIN_AGENT_TOOLS
+from .alerts import evaluate
+from .collector import collect
+from .models import Report, SiteRule, SiteView
+from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
+from .render import build_title, render_alerts, render_digest, render_reply_card
+from .ruleset import build_ruleset, ruleset_stats
+from .storage import RuleStore, export_bundle, import_bundle
+
+# 定时服务 ID
+SERVICE_CHECK = "check"
+SERVICE_DIGEST = "digest"
+
+# 通知去重状态里保留多少天。太短会导致重复提醒，太长会让状态文件膨胀。
+DEDUPE_KEEP_DAYS = 30
+
+
+# ---------------------------------------------------------------------- 智能助手取数
+
+
+_PROVIDER: Optional[Any] = None
+
+
+def set_rule_provider(provider: Optional[Any]) -> None:
+    """
+    注入规则库提供器，供 ``agent.py`` 的工具取数。
+
+    为什么不直接把插件实例传给工具：宿主的 ``MoviePilotTool.__init__`` 只接受
+    ``session_id``/``user_id``，插件实例无法注入。所以用模块级提供器，
+    插件在 ``init_plugin`` 时把自己注册进来。
+
+    :param provider: 无参可调用对象，返回 ``(views, risks)``；None 表示注销
+    """
+    global _PROVIDER
+    _PROVIDER = provider
+
+
+def get_rule_provider() -> Optional[Any]:
+    """取规则库提供器。未注册时返回 None。"""
+    return _PROVIDER
+
+
+# ---------------------------------------------------------------------- 插件主体
+
+
+class PTRuleKeeper(_PluginBase):
+    """PT 规则助手。"""
+
+    # 插件市场展示信息
+    plugin_name = "PT规则助手"
+    plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
+    plugin_icon = "Moviepilot_A.png"
+    plugin_version = "1.0.0"
+    plugin_author = "PTRuleKeeper"
+    author_url = "https://github.com/"
+    plugin_config_prefix = "ptrulekeeper_"
+    plugin_order = 30
+    auth_level = 1
+
+    def __init__(self) -> None:
+        """初始化运行时状态。"""
+        super().__init__()
+        self._enabled: bool = False
+        self._config: Dict[str, Any] = dict(DEFAULT_CONFIG)
+        self._report: Optional[Report] = None
+        self._views: List[SiteView] = []
+        self._errors: List[str] = []
+        self._rules_store: Optional[RuleStore] = None
+
+    # ------------------------------------------------------------------ 生命周期
+
+    def init_plugin(self, config: Optional[Dict[str, Any]] = None) -> None:
+        """
+        生效配置。
+
+        只改内存状态，不写库——写库由 ``update_config`` 负责，两者职责分开，
+        否则每次插件加载都会触发一次写操作。
+
+        :param config: 新的配置；为空时沿用当前配置
+        """
+        if config:
+            self._config = {**DEFAULT_CONFIG, **config}
+        self._enabled = bool(self._config.get("enabled"))
+
+        # 建立存储句柄。用宿主提供的 get_data/save_data，数据以 JSON 落盘。
+        self._rules_store = RuleStore(
+            getter=lambda key: self.get_data(key),
+            setter=lambda key, value: self.save_data(key, value),
+        )
+
+        # 注册给智能助手工具
+        set_rule_provider(self._agent_snapshot)
+
+        # 启动时先算一次，让页面一打开就有内容
+        try:
+            self._refresh()
+        except Exception as err:  # noqa: BLE001 - 初始化失败不能让插件加载失败
+            logger.error(f"PT 规则助手：初始化检查失败：{type(err).__name__}: {err}")
+            self._errors = [f"初始化检查失败：{err}"]
+
+        logger.info(
+            f"PT 规则助手：{'已启用' if self._enabled else '已停用'}，"
+            f"规则库 {len(self._views)} 个站点"
+        )
+
+    def stop_service(self) -> None:
+        """停止插件。定时任务由宿主按 service 注册管理，这里只注销提供器。"""
+        set_rule_provider(None)
+
+    # ------------------------------------------------------------------ 状态与页面
+
+    def get_state(self) -> bool:
+        """返回插件是否启用。"""
+        return self._enabled
+
+    def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
+        """返回配置页面与默认配置。"""
+        return build_form(), dict(DEFAULT_CONFIG)
+
+    def get_page(self) -> List[dict]:
+        """返回规则详情页。"""
+        try:
+            return build_page(
+                self._report,
+                self._current_stats(),
+                self._views,
+                plugin_id=self.__class__.__name__,
+                errors=self._errors,
+            )
+        except Exception as err:  # noqa: BLE001 - 页面渲染异常也要给出可读页面
+            logger.error(f"PT 规则助手：渲染页面失败：{type(err).__name__}: {err}")
+            return [{
+                "component": "VAlert",
+                "props": {"type": "error", "variant": "tonal",
+                          "text": f"页面渲染失败：{err}。请检查配置后重试。"},
+            }]
+
+    def get_dashboard_meta(self) -> List[Dict[str, str]]:
+        """声明一个仪表盘卡片。"""
+        return [{"key": "main", "name": "PT 规则助手"}]
+
+    def get_dashboard(
+        self, key: str, **kwargs: Any
+    ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
+        """返回仪表盘内容。"""
+        return (
+            {"cols": 12, "md": 6},
+            {"refresh": 0, "border": True, "title": "PT 保号风险", "subtitle": "登录、分享率、H&R"},
+            build_dashboard(self._report, self._current_stats()),
+        )
+
+    def get_agent_tools(self) -> List[type]:
+        """插件启用时向智能助手提供只读查询工具。"""
+        if not self._enabled:
+            return []
+        return list(PLUGIN_AGENT_TOOLS)
+
+    def get_service(self) -> List[Dict[str, Any]]:
+        """
+        注册定时任务。
+
+        两个独立任务：检查（默认每天）与摘要（默认每周）。分开是因为它们的
+        合理频率不同——风险要每天看，规则库数据质量的提醒每周一次就够。
+        """
+        if not self._enabled:
+            return []
+
+        services: List[Dict[str, Any]] = []
+        check_trigger = self._make_trigger(self._config.get("cron"), "检查")
+        if check_trigger is not None:
+            services.append({
+                "id": f"{self.__class__.__name__}.{SERVICE_CHECK}",
+                "name": "PT 规则提醒",
+                "trigger": check_trigger,
+                "func": self.check_and_notify,
+                "kwargs": {},
+            })
+
+        if self._config.get("notify_digest"):
+            digest_trigger = self._make_trigger(self._config.get("digest_cron"), "摘要")
+            if digest_trigger is not None:
+                services.append({
+                    "id": f"{self.__class__.__name__}.{SERVICE_DIGEST}",
+                    "name": "PT 规则库摘要",
+                    "trigger": digest_trigger,
+                    "func": self.send_digest,
+                    "kwargs": {},
+                })
+        return services
+
+    @staticmethod
+    def _make_trigger(expression: Any, label: str) -> Optional[Any]:
+        """
+        把 cron 表达式转成触发器。
+
+        表达式非法时返回 None 并记日志，不抛异常——一个写错的 cron 不应该
+        让整个插件加载失败，用户还有页面可以用。
+
+        :param expression: cron 表达式
+        :param label: 用途，仅用于日志
+        """
+        text = str(expression or "").strip()
+        if not text:
+            logger.warning(f"PT 规则助手：{label}周期未配置，跳过该定时任务")
+            return None
+        try:
+            from apscheduler.triggers.cron import CronTrigger
+
+            return CronTrigger.from_crontab(text)
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：{label}周期表达式无效（{text}）：{err}")
+            return None
+
+    # ------------------------------------------------------------------ API
+
+    def get_api(self) -> List[Dict[str, Any]]:
+        """声明插件 API。"""
+        return [
+            {
+                "path": "/check",
+                "endpoint": self.api_check,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "立即检查并返回结果摘要",
+            },
+            {
+                "path": "/digest",
+                "endpoint": self.api_digest,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "发送规则库摘要到通知渠道",
+            },
+            {
+                "path": "/export",
+                "endpoint": self.api_export,
+                "methods": ["POST", "GET"],
+                "auth": "bear",
+                "summary": "导出用户录入的规则库",
+            },
+            {
+                "path": "/import",
+                "endpoint": self.api_import,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "导入规则包",
+            },
+            {
+                "path": "/report",
+                "endpoint": self.api_report,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询最近一次检查结果",
+            },
+        ]
+
+    def api_check(self) -> Dict[str, Any]:
+        """立即检查并返回摘要文本。"""
+        try:
+            report = self._refresh()
+            return {
+                "success": True,
+                "summary": render_reply_card(report),
+                "critical": report.critical_count(),
+                "warning": report.warning_count(),
+                "generated_at": report.generated_at,
+            }
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：检查失败：{type(err).__name__}: {err}")
+            return {"success": False, "message": f"检查失败：{err}"}
+
+    def api_digest(self) -> Dict[str, Any]:
+        """手动发送摘要。"""
+        sent = self.send_digest()
+        return {
+            "success": sent,
+            "message": "摘要已发送" if sent else "摘要未发送（插件未启用或通知未开启）",
+        }
+
+    def api_export(self) -> Dict[str, Any]:
+        """导出规则库。"""
+        rules, warnings = self._user_rules()
+        if not rules:
+            return {"success": False, "message": "还没有可导出的规则。内置预置不需要导出。"}
+        text = export_bundle(rules, {"data_version": self._current_stats().get("data_version", "")})
+        return {
+            "success": True,
+            "count": len(rules),
+            "content": text,
+            "warnings": warnings,
+        }
+
+    def api_import(self, content: str = "", overwrite: bool = True) -> Dict[str, Any]:
+        """
+        导入规则包。
+
+        :param content: JSON 文本
+        :param overwrite: 同域名规则是否覆盖
+        """
+        if not content:
+            return {"success": False, "message": "导入内容为空。"}
+
+        incoming, problems = import_bundle(content)
+        if not incoming:
+            return {"success": False, "message": "导入包里没有可用的规则。", "problems": problems}
+
+        if self._rules_store is None:
+            return {"success": False, "message": "插件未初始化，无法保存。"}
+
+        existing, warnings = self._user_rules()
+        added = updated = skipped = 0
+        for domain, rule in incoming.items():
+            if domain in existing:
+                if not overwrite:
+                    skipped += 1
+                    continue
+                updated += 1
+            else:
+                added += 1
+            existing[domain] = rule
+
+        try:
+            self._rules_store.save_rules(existing)
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：保存导入规则失败：{err}")
+            return {"success": False, "message": f"保存失败：{err}"}
+
+        # 导入后立刻重算，页面上马上能看到
+        self._refresh()
+        return {
+            "success": True,
+            "added": added,
+            "updated": updated,
+            "skipped": skipped,
+            "problems": problems + warnings,
+            "message": (
+                f"导入完成：新增 {added}，更新 {updated}"
+                + (f"，跳过 {skipped}" if skipped else "")
+                + "。导入的规则标为「未核对」，请对照站点原文确认。"
+            ),
+        }
+
+    def api_report(self) -> Dict[str, Any]:
+        """返回最近一次检查的结构化结果。"""
+        if self._report is None:
+            return {"success": False, "message": "还没有检查过。"}
+        report = self._report
+        return {
+            "success": True,
+            "generated_at": report.generated_at,
+            "summary": report.summary,
+            "stats": report.stats,
+            "risks": [
+                {
+                    "level": r.level.value,
+                    "kind": r.kind.value,
+                    "site": r.site_name or r.site_domain,
+                    "domain": r.site_domain,
+                    "title": r.title,
+                    "detail": r.detail,
+                    "suggestion": r.suggestion,
+                }
+                for r in report.risks
+            ],
+            "ruleset": self._current_stats(),
+        }
+
+    # ------------------------------------------------------------------ 核心流程
+
+    def check_and_notify(self) -> None:
+        """
+        定时任务：检查并（按配置）发送通知。
+
+        这是插件的主流程。失败只记日志不抛——定时任务抛异常会被宿主记成
+        任务失败并可能停用，而一次读取失败不该导致插件整个停摆。
+        """
+        if not self._enabled:
+            return
+        try:
+            report = self._refresh()
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：定时检查失败：{type(err).__name__}: {err}")
+            return
+
+        if not self._config.get("notify"):
+            return
+
+        # 只在有关注级别以上问题时通知
+        actionable = [r for r in report.risks if r.level.value in ("critical", "warning")]
+        if self._config.get("only_when_risky", True) and not actionable:
+            logger.info("PT 规则助手：本次检查无需处理的问题，不发送通知")
+            return
+
+        # 去重：同样的风险不重复轰炸
+        pending = self._undeduped(actionable)
+        if not pending:
+            logger.info("PT 规则助手：风险项与上次通知相同，跳过重复通知")
+            return
+
+        text = render_alerts(report)
+        if not text:
+            return
+
+        title = build_title(report)
+        try:
+            self.post_message(mtype=self._message_type(), title=title, text=text)
+            logger.info(f"PT 规则助手：已发送提醒，{len(pending)} 项")
+            self._remember_notified(pending)
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：发送通知失败：{type(err).__name__}: {err}")
+
+    def send_digest(self) -> bool:
+        """
+        发送规则库摘要。
+
+        :return: 是否成功发送
+        """
+        if not self._enabled:
+            return False
+        if not self._config.get("notify"):
+            logger.info("PT 规则助手：通知未开启，跳过摘要")
+            return False
+        try:
+            if self._report is None:
+                self._refresh()
+            report = self._report
+            if report is None:
+                return False
+            text = render_digest(report, self._current_stats())
+            self.post_message(
+                mtype=self._message_type(),
+                title=f"PT 规则助手｜规则库摘要（{self._current_stats().get('total', 0)} 条）",
+                text=text,
+            )
+            return True
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：发送摘要失败：{type(err).__name__}: {err}")
+            return False
+
+    def _refresh(self) -> Report:
+        """
+        重新读规则库、采集 MP 数据、判定风险，并更新内存状态。
+
+        :return: 新的报告
+        """
+        rules = self._current_rules()
+        views, errors = collect(
+            rules,
+            include_mp_only=bool(self._config.get("include_mp_only", True)),
+        )
+        self._views = views
+        self._errors = errors
+
+        last_logins, hr_hours = self._load_site_extras()
+
+        report = evaluate(
+            views,
+            last_manual_logins=last_logins,
+            hr_seed_hours=hr_hours,
+        )
+        self._report = report
+
+        # 记录检查时间
+        if self._rules_store is not None:
+            try:
+                meta = self._rules_store.load_meta()
+                meta["last_check_at"] = report.generated_at
+                self._rules_store.save_meta(meta)
+            except Exception as err:  # noqa: BLE001 - 元信息写失败不影响检查结果
+                logger.debug(f"PT 规则助手：保存检查时间失败：{err}")
+        return report
+
+    def _current_rules(self) -> Dict[str, SiteRule]:
+        """组装当前完整规则库（内置预置 + 用户录入）。"""
+        user_rules, warnings = self._user_rules()
+        for warning in warnings:
+            logger.warning(f"PT 规则助手：{warning}")
+        return build_ruleset(
+            user_rules,
+            include_builtin=True,
+            include_imported=bool(self._config.get("include_imported", True)),
+            stale_months=self._as_int(self._config.get("stale_months"), 12, 1),
+        )
+
+    def _user_rules(self) -> Tuple[Dict[str, SiteRule], List[str]]:
+        """读用户录入的规则。存储不可用时返回空库。"""
+        if self._rules_store is None:
+            return {}, ["存储未初始化"]
+        return self._rules_store.load_rules()
+
+    def _current_stats(self) -> Dict[str, Any]:
+        """当前规则库统计。读失败时返回空统计而不是抛异常。"""
+        try:
+            return ruleset_stats(self._current_rules())
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"PT 规则助手：统计规则库失败：{err}")
+            return {}
+
+    def _agent_snapshot(self) -> Tuple[List[SiteView], List[Any]]:
+        """
+        供智能助手工具取数。
+
+        工具被调用时可能插件还没检查过，所以这里按需触发一次。
+        """
+        if self._report is None:
+            try:
+                self._refresh()
+            except Exception as err:  # noqa: BLE001
+                logger.debug(f"PT 规则助手：智能助手取数时刷新失败：{err}")
+                return self._views, []
+        return self._views, (self._report.risks if self._report else [])
+
+    # ------------------------------------------------------------------ 站点附加信息
+
+    def _load_site_extras(self) -> Tuple[Dict[str, str], Dict[str, float]]:
+        """
+        读取用户在规则里填的「上次手动登录日期」与本地保种配置。
+
+        登录日期存在两条路径：
+        1. 用户录入的规则里（``SiteRule`` 没有这个字段，因为它不是站点规则而是我的状态）
+        2. 页面上单独填的补充数据
+
+        这里读补充数据。之所以不塞进 ``SiteRule``：那是"站点的规则"，
+        登录日期是"我的行为"，混在一起会让规则库导出时带出个人隐私。
+
+        :return: (域名 → 上次登录日期, 域名 → 本地保种小时数)
+        """
+        logins: Dict[str, str] = {}
+        hr_hours: Dict[str, float] = {}
+        if self._rules_store is None:
+            return logins, hr_hours
+        try:
+            extras = self._rules_store.load_meta().get("site_extras") or {}
+        except Exception:  # noqa: BLE001
+            return logins, hr_hours
+        if not isinstance(extras, dict):
+            return logins, hr_hours
+
+        for domain, item in extras.items():
+            if not isinstance(item, dict):
+                continue
+            key = str(domain).strip().lower()
+            login_day = str(item.get("last_manual_login") or "").strip()
+            if login_day:
+                logins[key] = login_day
+            seed_hours = item.get("hr_seed_hours")
+            if isinstance(seed_hours, (int, float)):
+                hr_hours[key] = float(seed_hours)
+        return logins, hr_hours
+
+    def save_site_extra(
+        self,
+        domain: str,
+        last_manual_login: str = "",
+        hr_seed_hours: Optional[float] = None,
+    ) -> bool:
+        """
+        保存单个站点的补充信息。
+
+        :param domain: 站点域名
+        :param last_manual_login: 上次手动登录日期（YYYY-MM-DD）
+        :param hr_seed_hours: 本地保种小时数配置
+        :return: 是否保存成功
+        """
+        key = (domain or "").strip().lower()
+        if not key or self._rules_store is None:
+            return False
+        try:
+            meta = self._rules_store.load_meta()
+            extras = meta.get("site_extras")
+            if not isinstance(extras, dict):
+                extras = {}
+            item: Dict[str, Any] = {}
+            if last_manual_login:
+                item["last_manual_login"] = last_manual_login
+            if hr_seed_hours is not None:
+                item["hr_seed_hours"] = float(hr_seed_hours)
+            if item:
+                extras[key] = item
+            else:
+                extras.pop(key, None)
+            meta["site_extras"] = extras
+            self._rules_store.save_meta(meta)
+            return True
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：保存站点补充信息失败：{err}")
+            return False
+
+    # ------------------------------------------------------------------ 通知去重
+
+    def _undeduped(self, risks: List[Any]) -> List[Any]:
+        """
+        滤掉上次已经通知过的风险。
+
+        去重键由 ``alerts`` 生成，包含风险类型、站点和"档位"（如剩余周数）。
+        所以登录剩余 8 天和 1 天是两个不同的键，会各提醒一次——
+        这符合预期：快到期时应该再提醒一遍。
+        """
+        if self._rules_store is None:
+            return list(risks)
+        try:
+            state = self._rules_store.load_notify_state()
+        except Exception:  # noqa: BLE001
+            return list(risks)
+
+        seen = state.get("keys") or {}
+        now = datetime.now()
+        pending = []
+        for risk in risks:
+            key = risk.dedupe_key or f"{risk.kind.value}:{risk.site_domain}"
+            stamp = seen.get(key)
+            if not stamp:
+                pending.append(risk)
+                continue
+            try:
+                last = datetime.strptime(str(stamp)[:19], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                pending.append(risk)
+                continue
+            # 超过保留期的旧记录视为新风险
+            if (now - last).days >= DEDUPE_KEEP_DAYS:
+                pending.append(risk)
+        return pending
+
+    def _remember_notified(self, risks: List[Any]) -> None:
+        """记录已通知的风险键。"""
+        if self._rules_store is None:
+            return
+        try:
+            state = self._rules_store.load_notify_state()
+            keys = state.get("keys")
+            if not isinstance(keys, dict):
+                keys = {}
+            stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            for risk in risks:
+                key = risk.dedupe_key or f"{risk.kind.value}:{risk.site_domain}"
+                keys[key] = stamp
+
+            # 清理过期记录，避免状态文件无限增长
+            cutoff = datetime.now().timestamp() - DEDUPE_KEEP_DAYS * 86400
+            cleaned: Dict[str, str] = {}
+            for key, value in keys.items():
+                try:
+                    when = datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                if when.timestamp() >= cutoff:
+                    cleaned[key] = str(value)
+
+            self._rules_store.save_notify_state({
+                "keys": cleaned,
+                "last_notify_at": stamp,
+            })
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"PT 规则助手：记录通知状态失败：{err}")
+
+    # ------------------------------------------------------------------ 工具方法
+
+    @staticmethod
+    def _message_type() -> Any:
+        """
+        取插件消息类型。
+
+        宿主在 ``app.schemas.types.MessageType`` 里定义，导入失败时返回 None
+        让宿主用默认类型——消息类型不影响投递，不值得为它抛异常。
+        """
+        try:
+            from app.schemas.types import MessageType
+
+            return MessageType.Plugin
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _as_int(value: Any, default: int, minimum: int) -> int:
+        """
+        安全转整数。
+
+        低于 ``minimum`` 的值回落默认，而不是夹取到 minimum——
+        ``stale_months=0`` 意味着"所有规则立即过时"，这不是用户想要的，
+        多半是输入错误，回落默认比执行一个荒谬配置更合理。
+        """
+        if value is None or value == "":
+            return default
+        try:
+            number = int(float(value))
+        except (TypeError, ValueError):
+            return default
+        return default if number < minimum else number

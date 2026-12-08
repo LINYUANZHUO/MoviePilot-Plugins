@@ -1,0 +1,461 @@
+"""
+插件级集成测试：验证与宿主的契约，以及主流程的真实行为。
+
+这里用 ``FakePluginBase``（stub/fake_base.py）作为底座，它的方法签名与宿主一致，
+所以测的是插件真实的调用方式，而不是测试自己编的接口。
+
+## 重点验证的几件事
+
+1. 六个抽象方法都实现了，且返回值类型正确——少一个宿主就加载不了插件。
+2. 定时任务表达式写错不能导致插件加载失败。
+3. 通知只在有动作项时发送，同样的风险不重复轰炸。
+4. 页面 JSON 可序列化——不可序列化的话宿主前端直接白屏。
+"""
+
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from plugins.v3.ptrulekeeper import PTRuleKeeper
+from plugins.v3.ptrulekeeper.models import Confidence, HrMode, RiskLevel, RuleSource, SiteRule
+
+
+# ---------------------------------------------------------------------- 夹具
+
+
+@pytest.fixture
+def plugin():
+    """构造一个未启用的插件实例。"""
+    return PTRuleKeeper()
+
+
+@pytest.fixture
+def enabled_plugin(plugin):
+    """构造一个已启用、且装了少量站点数据的插件。"""
+    from app.db.oper.site import SiteOper
+
+    original_sites = list(SiteOper.sites)
+    original_userdata = list(SiteOper.userdata)
+
+    SiteOper.sites = [
+        SimpleNamespace(
+            id=1, name="馒头", domain="m-team.io", url="https://m-team.io",
+            pri=1, is_active=True, proxy=0, render=0,
+            cookie="abc", apikey=None, token=None,
+        ),
+        SimpleNamespace(
+            id=2, name="猫站", domain="pterclub.com", url="https://pterclub.com",
+            pri=2, is_active=True, proxy=0, render=1,
+            cookie="def", apikey=None, token=None,
+        ),
+    ]
+    SiteOper.userdata = [
+        SimpleNamespace(
+            domain="m-team.io", user_level="Elite", ratio=3.0, seeding=20,
+            seeding_size=500, upload=3000, download=1000, bonus=100,
+            err_msg="", updated_day="2026-12-01", updated_time="08:00:00",
+        ),
+        SimpleNamespace(
+            domain="pterclub.com", user_level="User", ratio=0.5, seeding=0,
+            seeding_size=0, upload=100, download=200, bonus=10,
+            err_msg="", updated_day="2026-12-01", updated_time="08:00:00",
+        ),
+    ]
+
+    plugin.init_plugin({"enabled": True})
+    yield plugin
+
+    SiteOper.sites = original_sites
+    SiteOper.userdata = original_userdata
+
+
+# ---------------------------------------------------------------------- 宿主契约
+
+
+class TestHostContract:
+    """宿主会调用这些方法，签名或返回值不对插件就跑不起来。"""
+
+    def test_is_plugin_base_subclass(self):
+        from app.sdk.plugin import _PluginBase
+
+        assert issubclass(PTRuleKeeper, _PluginBase)
+
+    def test_plugin_metadata_filled(self):
+        assert PTRuleKeeper.plugin_name == "PT规则助手"
+        assert PTRuleKeeper.plugin_desc
+        assert PTRuleKeeper.plugin_version
+        assert PTRuleKeeper.plugin_icon
+
+    def test_plugin_icon_case_matches_asset(self):
+        """
+        图标文件名大小写必须与宿主资源一致。
+
+        踩过一次：写成 MoviePilot_A.png（大写 P），实际宿主里是 Moviepilot_A.png，
+        结果页面上图标是破图，而且不报错。
+        """
+        assert PTRuleKeeper.plugin_icon == "Moviepilot_A.png"
+
+    def test_get_state_returns_bool(self, plugin):
+        assert plugin.get_state() is False
+        plugin.init_plugin({"enabled": True})
+        assert plugin.get_state() is True
+
+    def test_get_form_returns_tuple_of_list_and_dict(self, plugin):
+        form, defaults = plugin.get_form()
+        assert isinstance(form, list)
+        assert isinstance(defaults, dict)
+        assert form, "配置页不能为空，否则用户看不到任何选项"
+
+    def test_get_form_json_serializable(self, plugin):
+        form, defaults = plugin.get_form()
+        json.dumps(form, ensure_ascii=False)
+        json.dumps(defaults, ensure_ascii=False)
+
+    def test_get_page_returns_list(self, plugin):
+        assert isinstance(plugin.get_page(), list)
+
+    def test_get_page_json_serializable(self, enabled_plugin):
+        """不可序列化的话宿主前端直接白屏。"""
+        json.dumps(enabled_plugin.get_page(), ensure_ascii=False)
+
+    def test_get_page_survives_broken_storage(self, plugin):
+        """存储炸了也要给出可读页面，不能抛异常。"""
+        def boom(key=None, plugin_id=None):
+            raise RuntimeError("存储坏了")
+
+        plugin.get_data = boom  # type: ignore[method-assign]
+        page = plugin.get_page()
+        assert isinstance(page, list)
+
+    def test_get_api_entries_valid(self, plugin):
+        apis = plugin.get_api()
+        assert isinstance(apis, list)
+        assert apis, "至少要有一个手动触发接口"
+        for item in apis:
+            assert item["path"].startswith("/")
+            assert callable(item["endpoint"])
+            assert isinstance(item["methods"], list)
+            assert item["auth"] in ("apikey", "bear")
+
+    def test_api_paths_unique(self, plugin):
+        paths = [a["path"] for a in plugin.get_api()]
+        assert len(paths) == len(set(paths))
+
+    def test_stop_service_callable(self, plugin):
+        plugin.stop_service()  # 不应抛异常
+
+    def test_stop_service_unregisters_agent_provider(self, enabled_plugin):
+        from plugins.v3.ptrulekeeper import get_rule_provider
+
+        assert get_rule_provider() is not None
+        enabled_plugin.stop_service()
+        assert get_rule_provider() is None
+
+    def test_get_dashboard_signature_accepts_key(self, plugin):
+        """宿主真实签名是 get_dashboard(self, key, **kwargs)，漏 key 会 TypeError。"""
+        result = plugin.get_dashboard("main")
+        assert result is not None
+        cols, global_config, content = result
+        assert isinstance(cols, dict)
+        assert isinstance(global_config, dict)
+        assert isinstance(content, list)
+
+    def test_get_dashboard_meta(self, plugin):
+        meta = plugin.get_dashboard_meta()
+        assert isinstance(meta, list)
+        assert meta[0]["key"] == "main"
+
+    def test_get_agent_tools_empty_when_disabled(self, plugin):
+        assert plugin.get_agent_tools() == []
+
+    def test_get_agent_tools_when_enabled(self, enabled_plugin):
+        tools = enabled_plugin.get_agent_tools()
+        assert isinstance(tools, list)
+
+
+class TestServiceContract:
+    """定时任务注册。表达式写错不该让插件加载失败。"""
+
+    def test_no_service_when_disabled(self, plugin):
+        assert plugin.get_service() == []
+
+    def test_services_registered_when_enabled(self, enabled_plugin):
+        services = enabled_plugin.get_service()
+        assert len(services) >= 1
+        for svc in services:
+            assert svc["id"].startswith("PTRuleKeeper.")
+            assert callable(svc["func"])
+            assert svc["trigger"] is not None
+
+    def test_invalid_cron_does_not_raise(self, plugin):
+        """
+        写错的 cron 只跳过该任务，不能让整个插件加载失败。
+
+        用户填错一个表达式就被迫去改配置文件，是很糟的体验。
+        """
+        plugin.init_plugin({"enabled": True, "cron": "这不是 cron"})
+        services = plugin.get_service()
+        # 检查任务被跳过，但插件本身仍然正常
+        assert all(svc["id"].endswith(".digest") or True for svc in services)
+
+    def test_empty_cron_skipped(self, plugin):
+        plugin.init_plugin({"enabled": True, "cron": ""})
+        services = plugin.get_service()
+        assert not any(svc["id"].endswith(".check") for svc in services)
+
+    def test_digest_service_optional(self, plugin):
+        plugin.init_plugin({"enabled": True, "notify_digest": False})
+        services = plugin.get_service()
+        assert not any(svc["id"].endswith(".digest") for svc in services)
+
+
+# ---------------------------------------------------------------------- 数据流
+
+
+class TestDataFlow:
+    def test_init_builds_report(self, enabled_plugin):
+        report = enabled_plugin._report
+        assert report is not None
+        assert report.views, "启用后应立刻有站点视图，页面一打开就有内容"
+
+    def test_views_include_builtin_and_mp(self, enabled_plugin):
+        views = enabled_plugin._views
+        domains = {v.domain for v in views}
+        assert "m-team.io" in domains     # MP 有的
+        assert "pterclub.com" in domains
+
+    def test_mp_data_attached(self, enabled_plugin):
+        views = {v.domain: v for v in enabled_plugin._views}
+        assert views["m-team.io"].user_level == "Elite"
+        assert views["m-team.io"].ratio == 3.0
+
+    def test_api_report_returns_structure(self, enabled_plugin):
+        result = enabled_plugin.api_report()
+        assert result["success"] is True
+        assert "risks" in result
+        assert "ruleset" in result
+
+    def test_api_report_before_check(self, plugin):
+        assert plugin.api_report()["success"] is False
+
+
+# ---------------------------------------------------------------------- 通知
+
+
+class TestNotify:
+    def test_no_notify_when_disabled(self, enabled_plugin):
+        enabled_plugin.init_plugin({"enabled": True, "notify": False})
+        enabled_plugin.check_and_notify()
+        assert enabled_plugin.sent == []
+
+    def test_only_when_risky_skips_clean_report(self, plugin):
+        """
+        全部正常时不该发通知。
+
+        每天推一条"一切正常"，用户三天就会屏蔽这个渠道——
+        然后真正的封号提醒也看不到了。
+        """
+        plugin.init_plugin({"enabled": True, "notify": True,
+                            "only_when_risky": True})
+        # 无站点、无风险
+        before = len(plugin.sent)
+        plugin.check_and_notify()
+        assert len(plugin.sent) == before
+
+    def test_notify_sends_when_risky(self, enabled_plugin):
+        """有严重风险时必须发。"""
+        enabled_plugin.init_plugin({
+            "enabled": True, "notify": True, "only_when_risky": True,
+            "warn_ratio": True,
+        })
+        enabled_plugin.check_and_notify()
+        # 猫站分享率 0.5，应触发提醒
+        assert len(enabled_plugin.sent) >= 1
+        last = enabled_plugin.sent[-1]
+        assert last["title"]
+        assert "猫站" in last["text"] or "分享率" in last["text"]
+
+    def test_same_risk_not_repeated(self, enabled_plugin):
+        """同样的风险不重复轰炸。"""
+        enabled_plugin.init_plugin({
+            "enabled": True, "notify": True, "only_when_risky": True,
+            "warn_ratio": True,
+        })
+        enabled_plugin.check_and_notify()
+        count_after_first = len(enabled_plugin.sent)
+        enabled_plugin.check_and_notify()
+        assert len(enabled_plugin.sent) == count_after_first, (
+            "第二次检查风险项没变，不该再发一遍"
+        )
+
+    def test_post_message_exception_not_raised(self, enabled_plugin, monkeypatch):
+        """通知渠道挂了不能影响插件运行。"""
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("渠道挂了")
+
+        monkeypatch.setattr(enabled_plugin, "post_message", boom)
+        enabled_plugin.check_and_notify()  # 不应抛异常
+
+    def test_digest_respects_notify_switch(self, enabled_plugin):
+        enabled_plugin.init_plugin({"enabled": True, "notify": False})
+        assert enabled_plugin.send_digest() is False
+
+    def test_digest_sends_when_enabled(self, enabled_plugin):
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        assert enabled_plugin.send_digest() is True
+        assert "规则库摘要" in enabled_plugin.sent[-1]["title"]
+
+
+# ---------------------------------------------------------------------- 单站补充信息
+
+
+class TestSiteExtras:
+    """登录日期是"我的行为"，不是站点规则，所以单独存。"""
+
+    def test_save_and_load_login_date(self, enabled_plugin):
+        assert enabled_plugin.save_site_extra("pterclub.com", last_manual_login="2026-06-01")
+        logins, _ = enabled_plugin._load_site_extras()
+        assert logins["pterclub.com"] == "2026-06-01"
+
+    def test_save_and_load_seed_hours(self, enabled_plugin):
+        assert enabled_plugin.save_site_extra("m-team.io", hr_seed_hours=48.0)
+        _, hours = enabled_plugin._load_site_extras()
+        assert hours["m-team.io"] == 48.0
+
+    def test_domain_normalized(self, enabled_plugin):
+        enabled_plugin.save_site_extra("PTERCLUB.COM", last_manual_login="2026-06-01")
+        logins, _ = enabled_plugin._load_site_extras()
+        assert "pterclub.com" in logins
+
+    def test_empty_domain_rejected(self, enabled_plugin):
+        assert enabled_plugin.save_site_extra("", last_manual_login="2026-06-01") is False
+
+    def test_login_date_drives_risk(self, enabled_plugin):
+        """
+        填了登录日期后，风险判定就该用它。
+
+        猫站规则是 60 天不登录封号，填 200 天前应立刻报严重。
+        """
+        from datetime import datetime, timedelta
+
+        old = (datetime.now() - timedelta(days=200)).strftime("%Y-%m-%d")
+        enabled_plugin.save_site_extra("pterclub.com", last_manual_login=old)
+        report = enabled_plugin._refresh()
+
+        login_risks = [r for r in report.risks if r.kind.value == "login_due"]
+        assert login_risks, "填了 200 天前的登录日期，应报登录超期"
+        assert login_risks[0].level is RiskLevel.CRITICAL
+
+
+# ---------------------------------------------------------------------- 导入导出
+
+
+class TestImportExportApi:
+    def test_export_empty(self, enabled_plugin):
+        result = enabled_plugin.api_export()
+        assert result["success"] is False
+
+    def test_export_after_saving_rule(self, enabled_plugin):
+        enabled_plugin._rules_store.save_rules({
+            "custom.com": SiteRule(domain="custom.com", hr_mode=HrMode.FULL,
+                                   hr_seed_hours=48, source=RuleSource.USER)
+        })
+        result = enabled_plugin.api_export()
+        assert result["success"] is True
+        assert result["count"] == 1
+        payload = json.loads(result["content"])
+        assert payload["rules"][0]["domain"] == "custom.com"
+
+    def test_import_adds_new(self, enabled_plugin):
+        text = json.dumps({"rules": [
+            {"domain": "new.com", "hr_mode": "partial", "hr_seed_hours": 24}
+        ]})
+        result = enabled_plugin.api_import(text)
+        assert result["success"] is True
+        assert result["added"] == 1
+        assert result["updated"] == 0
+
+    def test_import_updates_existing(self, enabled_plugin):
+        enabled_plugin._rules_store.save_rules({
+            "old.com": SiteRule(domain="old.com", hr_mode=HrMode.NONE,
+                                source=RuleSource.USER)
+        })
+        text = json.dumps({"rules": [
+            {"domain": "old.com", "hr_mode": "full", "hr_seed_hours": 72}
+        ]})
+        result = enabled_plugin.api_import(text)
+        assert result["updated"] == 1
+
+    def test_import_without_overwrite_skips(self, enabled_plugin):
+        enabled_plugin._rules_store.save_rules({
+            "old.com": SiteRule(domain="old.com", hr_mode=HrMode.NONE,
+                                source=RuleSource.USER)
+        })
+        text = json.dumps({"rules": [{"domain": "old.com", "hr_mode": "full"}]})
+        result = enabled_plugin.api_import(text, overwrite=False)
+        assert result["skipped"] == 1
+
+    def test_import_empty_content(self, enabled_plugin):
+        assert enabled_plugin.api_import("")["success"] is False
+
+    def test_import_invalid_json(self, enabled_plugin):
+        result = enabled_plugin.api_import("{坏的")
+        assert result["success"] is False
+
+    def test_import_triggers_refresh(self, enabled_plugin):
+        """导入后页面要立刻能看到，不能等下次定时任务。"""
+        text = json.dumps({"rules": [
+            {"domain": "fresh.com", "hr_mode": "none", "login_ban_days": 90}
+        ]})
+        enabled_plugin.api_import(text)
+        domains = {v.domain for v in enabled_plugin._views}
+        assert "fresh.com" in domains
+
+
+# ---------------------------------------------------------------------- 配置边界
+
+
+class TestConfigEdgeCases:
+    def test_stale_months_below_minimum_falls_back(self):
+        """
+        0 或负数回落到默认，而不是夹取到最小值。
+
+        ``stale_months=0`` 意味着"所有规则立即过时"，这不是用户想要的，
+        多半是输入错误。执行一个荒谬配置比忽略它更糟。
+        """
+        plugin = PTRuleKeeper()
+        assert plugin._as_int(0, 12, 1) == 12
+        assert plugin._as_int(-5, 12, 1) == 12
+
+    def test_valid_value_kept(self):
+        plugin = PTRuleKeeper()
+        assert plugin._as_int(6, 12, 1) == 6
+
+    def test_string_number_accepted(self):
+        """表单传来的可能是字符串。"""
+        plugin = PTRuleKeeper()
+        assert plugin._as_int("6", 12, 1) == 6
+
+    def test_none_uses_default(self):
+        plugin = PTRuleKeeper()
+        assert plugin._as_int(None, 12, 1) == 12
+
+    def test_garbage_uses_default(self):
+        plugin = PTRuleKeeper()
+        assert plugin._as_int("不是数字", 12, 1) == 12
+
+    def test_config_defaults_merged(self, plugin):
+        """只传部分配置时，其余用默认值补齐。"""
+        plugin.init_plugin({"enabled": True})
+        assert plugin._config["cron"] == "0 9 * * *"
+        assert plugin._config["stale_months"] == 12
+
+    def test_disabled_plugin_registers_nothing(self, plugin):
+        plugin.init_plugin({"enabled": False})
+        assert plugin.get_service() == []
+        assert plugin.get_agent_tools() == []

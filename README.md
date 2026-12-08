@@ -1,0 +1,57 @@
+# MoviePilot 插件仓库
+
+个人维护的 [MoviePilot](https://github.com/jxxghp/MoviePilot) V3 插件集合。
+
+## 插件列表
+
+| 插件 | ID | 版本 | 说明 |
+|---|---|---|---|
+| [PT 规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 1.0.0 | 整理 PT 站点规则档案，提醒保号风险 |
+
+---
+
+## 安装方式
+
+### 方式一：作为插件市场添加（推荐）
+
+1. MoviePilot → **设置** → **插件** → 插件市场仓库地址（`PLUGIN_MARKET`）
+2. 追加本仓库地址，多个地址用英文逗号分隔：
+
+```
+https://github.com/LINYUANZHUO/moviepilot-plugins
+```
+
+3. 保存后回到插件页刷新，即可在市场中看到本仓库的插件
+
+### 方式二：本地仓库安装
+
+若网络无法访问 GitHub，可把本仓库下载解压到本地，在 `PLUGIN_LOCAL_REPO_PATHS` 中指向该目录。详见各插件 README。
+
+---
+
+## 仓库结构
+
+```
+.
+├── package.json          # 基础索引（兼容 V1/V2/V3 读取）
+├── package.v3.json       # V3 索件，V3 宿主优先读取
+├── icons/                # 插件图标
+└── plugins.v3/           # V3 插件源码，目录名为插件 ID 小写
+    └── ptrulekeeper/
+```
+
+**目录命名约定**：`plugins.v3/<插件ID小写>/`。宿主按 `插件ID.lower()` 定位目录，大小写或拼写不符会被静默跳过。
+
+---
+
+## 许可
+
+[MIT](LICENSE)
+
+---
+
+## 相关链接
+
+- [MoviePilot 主程序](https://github.com/jxxghp/MoviePilot)
+- [官方插件市场](https://github.com/jxxghp/MoviePilot-Plugins)
+- [插件开发文档](https://github.com/jxxghp/MoviePilot/blob/v3/docs/PLUGIN_DEV.md)
