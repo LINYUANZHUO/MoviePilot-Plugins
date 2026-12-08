@@ -99,7 +99,7 @@ class MediaButler(_PluginBase):
     plugin_version = "0.01"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "LINYUANZHUO"
-    author_url = "https://github.com/LINYUANZHUO/moviepilot-plugins"
+    author_url = "https://github.com/LINYUANZHUO/MoviePilot-Plugins"
     plugin_config_prefix = "mediabutler_"
     plugin_order = 30
     auth_level = 1

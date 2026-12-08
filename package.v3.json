@@ -4,11 +4,11 @@
     "description": "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按严重程度推送日报，并支持智能助手自然语言查询。只读取宿主数据，不改动任何媒体文件。",
     "labels": "工具,通知,智能助手",
     "version": "0.01",
-    "icon": "https://raw.githubusercontent.com/LINYUANZHUO/moviepilot-plugins/main/icons/MoviePilot_A.png",
+    "icon": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/MoviePilot_A.png",
     "author": "LINYUANZHUO",
     "level": 1,
     "system_version": ">=3.0.0",
-    "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/moviepilot-plugins/main/plugins.v3/mediabutler/README.md",
+    "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/plugins.v3/mediabutler/README.md",
     "history": {
       "v0.01": "首个版本：定时巡检订阅停滞与缺集、整理失败与反复失败、媒体服务器与下载器连通性、本地磁盘余量；输出 0-100 健康分；可选 AI 解读并支持富文本通知；提供详情页、仪表盘与本插件远程命令；注册智能助手只读查询工具，支持按概览、异常、存储三种范围回答。"
     }
@@ -18,11 +18,11 @@
     "description": "整理 PT 站点规则档案：H&R 范围与保种时长、签到方式、多久不登录封号、刷流与盒子限制。结合 MoviePilot 已有站点与账号数据提醒保号风险。不访问任何 PT 站点页面，不签到、不刷流、不下种。",
     "labels": "工具,站点,通知,智能助手",
     "version": "0.01",
-    "icon": "https://raw.githubusercontent.com/LINYUANZHUO/moviepilot-plugins/main/icons/MoviePilot_A.png",
+    "icon": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/MoviePilot_A.png",
     "author": "LINYUANZHUO",
     "level": 1,
     "system_version": ">=3.0.0",
-    "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/moviepilot-plugins/main/plugins.v3/ptrulekeeper/README.md",
+    "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/plugins.v3/ptrulekeeper/README.md",
     "history": {
       "v0.01": "首个版本：内置 10 个常见站点的规则预置（每条带原文出处与可信度标注），支持手动录入与规则包导入导出；逐字段三层合并（用户录入 > 导入包 > 内置预置），每个字段可追溯来源；提醒登录超期、分享率偏低、有 H&R 却未做种、凭据失效、规则缺信息或可能过时；区分「访问即算活跃」与「只认手动登录」两类站点；支持详情页、仪表盘与智能助手只读查询。"
     }

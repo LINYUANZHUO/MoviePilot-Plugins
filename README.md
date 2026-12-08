@@ -18,7 +18,7 @@
 2. 追加本仓库地址，多个地址用英文逗号分隔：
 
 ```
-https://github.com/LINYUANZHUO/moviepilot-plugins
+https://github.com/LINYUANZHUO/MoviePilot-Plugins
 ```
 
 3. 保存后回到插件页刷新，即可在市场中看到本仓库的插件
