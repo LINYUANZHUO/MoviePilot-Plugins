@@ -6,7 +6,7 @@
 
 | 插件 | ID | 版本 | 说明 |
 |---|---|---|---|
-| [PT 规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 1.0.0 | 整理 PT 站点规则档案，提醒保号风险 |
+| [PT 规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.01 | 整理 PT 站点规则档案，提醒保号风险 |
 
 ---
 

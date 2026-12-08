@@ -97,9 +97,9 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
-    plugin_author = "PTRuleKeeper"
-    author_url = "https://github.com/"
+    plugin_version = "0.01"
+    plugin_author = "LINYUANZHUO"
+    author_url = "https://github.com/LINYUANZHUO/moviepilot-plugins"
     plugin_config_prefix = "ptrulekeeper_"
     plugin_order = 30
     auth_level = 1
