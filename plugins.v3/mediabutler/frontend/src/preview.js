@@ -8,11 +8,11 @@
  * URL 参数：?state=ready|empty|error|loading  &theme=light|dark
  * 两个参数都支持，方便直接用 headless 浏览器截图。
  */
-import { createApp, h, ref } from 'vue'
-import { createVuetify } from 'vuetify'
+import { createApp, h, ref, watchEffect } from 'vue'
+import { createVuetify, useTheme } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
-import { VCard, VCardItem } from 'vuetify/components'
+import { VApp, VCard, VCardItem } from 'vuetify/components'
 import 'vuetify/styles'
 import Page from './components/Page.vue'
 import Config from './components/Config.vue'
@@ -28,7 +28,22 @@ import Dashboard from './components/Dashboard.vue'
 const vuetify = createVuetify({
   components,
   directives,
-  theme: { defaultTheme: 'light' },
+  theme: {
+    defaultTheme: 'light',
+    /*
+     * 明暗两套都要显式声明。
+     *
+     * 宿主用 `app.use(vuetify)` 全局切主题，`useTheme().global.name.value`
+     * 一变，Vuetify 就给 VApp 换主题类，并让所有 useTheme() 的消费者跟着变。
+     * 预览只给 document.body 加个 dark 类是不够的——那不会改 Vuetify 的主题
+     * 状态，组件里 useTheme() 读到的永远是 light，暗色下自己挂的主题类
+     * 就不会出现，看起来像「组件没跟随主题」。
+     */
+    themes: {
+      light: { dark: false },
+      dark: { dark: true },
+    },
+  },
 })
 
 const params = new URLSearchParams(location.search)
@@ -177,18 +192,26 @@ const apiFor = (s) => ({
 
 const Root = {
   setup() {
+    /*
+     * 用真正的 VApp 而不是手搓一个带主题类的 div。
+     *
+     * VApp 会读 Vuetify 的主题状态自己挂 `v-theme--dark`，和宿主完全一致；
+     * 手搓的容器只是在外观上像，useTheme() 拿到的仍是 light。
+     */
+    const vt = useTheme()
+    watchEffect(() => {
+      vt.global.name.value = theme.value
+    })
     return () =>
       h(
-        'div',
+        VApp,
         {
-          // Vuetify 的主题类挂在 VApp 上，这里用一个带类的容器模拟宿主
-          class: theme.value === 'dark' ? 'v-theme--dark v-application' : 'v-application',
           style: {
             background: theme.value === 'dark' ? '#14130f' : '#f7f5f2',
             minHeight: '100vh',
           },
         },
-        [
+        () => [
           view.value === 'config'
             ? h(Config, {
                 key: `cfg-${theme.value}`,
@@ -233,14 +256,14 @@ const Root = {
       )
   },
 }
-
 createApp(Root).use(vuetify).mount('#stage')
 
 // ---- 验收工具条 ----
-function syncTheme() {
-  document.body.classList.toggle('dark', theme.value === 'dark')
-}
-syncTheme()
+/*
+ * 主题切换只改 `theme` 这个 ref。VApp 里挂了 watchEffect 把它写进
+ * Vuetify 的 `global.name`，主题类由 Vuetify 自己挂。
+ * 不要再往 body 上手动加 dark 类：那是两套并行状态，容易不一致。
+ */
 
 for (const btn of document.querySelectorAll('#bar button')) {
   btn.addEventListener('click', () => {
@@ -257,7 +280,6 @@ for (const btn of document.querySelectorAll('#bar button')) {
       }
     } else {
       theme.value = value
-      syncTheme()
       for (const b of document.querySelectorAll('#bar button[data-theme]')) {
         b.classList.toggle('on', b.dataset.theme === value)
       }

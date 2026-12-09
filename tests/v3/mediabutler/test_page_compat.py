@@ -485,3 +485,108 @@ class TestConfigComponentCoversAllFields:
         assert "VCronField" not in config_vue, (
             "不要依赖宿主私有的 VCronField，改用 VTextField + 预设"
         )
+
+
+class TestThemeFollowing:
+    """
+    三个组件都必须跟随宿主明暗主题。
+
+    这里出过一次真实事故，两个坑叠在一起，而且都**不报错**：
+
+    坑一：`Config.vue` 的 scoped 样式里把颜色写死成 `#1a1917` / `#6b655c` /
+    `#948d82`（都是浅色主题的取值）。暗色宿主里根节点取了暗底，文字仍是近黑色，
+    整页「黑底上糊着更黑的黑」。布局、间距、边框、开关全都正常，只有那几行
+    自己写的文字不变色，看上去像「主题没生效」而不是「颜色写错了」。
+
+    坑二：写死颜色的**原因**是 `Config.vue` 没有 import `tokens.css`。
+    组件用 `var(--mb-*)` 却拿不到变量定义时，Vite 不会把 tokens 算进它的
+    样式依赖，产物里 `./Config` 的 CSS 映射就只有自己那份（不含 tokens），
+    变量取空、颜色全部失效。所以「不导入 tokens」和「写死颜色」是同一个 bug
+    的两面——修掉一面必须同时修另一面。
+
+    这组测试锁住三件事：不许写死颜色、每个用变量的组件必须导入 tokens、
+    产物里每个 expose 的 CSS 映射必须包含 tokens。
+    """
+
+    def test_no_hardcoded_colors_in_components(self):
+        """
+        组件的 scoped 样式里不能写死颜色值。
+
+        写死就等于放弃了明暗切换：这些值只对当前主题有效，换个主题就是错的。
+        颜色一律走 tokens.css 的 CSS 变量。
+        """
+        import re as _re
+
+        hard = []
+        for path in (FRONTEND / "src" / "components").glob("*.vue"):
+            text = path.read_text(encoding="utf-8")
+            style = _re.search(r"<style[^>]*>(.*?)</style>", text, _re.DOTALL)
+            if not style:
+                continue
+            block = style.group(1)
+            for line in block.splitlines():
+                stripped = line.strip()
+                if stripped.startswith(("/*", "*", "//")) or stripped.startswith("*/"):
+                    continue
+                # 只关心颜色属性，且值必须是十六进制或 rgb，var() / inherit / none 放行
+                if not _re.match(r"^(color|background|border[a-z-]*|fill|stroke)\s*:", stripped):
+                    continue
+                if _re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", stripped):
+                    hard.append(f"{path.name}: {stripped}")
+        assert not hard, (
+            "组件样式里写死了颜色，暗色主题下不会跟随（会变成黑底黑字）：\n  "
+            + "\n  ".join(hard)
+            + "\n应改用 tokens.css 的 var(--mb-*)"
+        )
+
+    def test_components_using_vars_import_tokens(self):
+        """
+        用到 `var(--mb-*)` 的组件必须自己 import tokens.css。
+
+        不导入的话 Vite 不会把 tokens 算作该组件的样式依赖，产物里的 CSS
+        映射就缺这一项，变量取空 → 颜色全部失效。这个失败在开发时看不见
+        （dev server 会加载全部样式），只在联邦产物里出现。
+        """
+        for path in (FRONTEND / "src" / "components").glob("*.vue"):
+            text = path.read_text(encoding="utf-8")
+            if "var(--mb-" not in text:
+                continue
+            assert "styles/tokens.css" in text, (
+                f"{path.name} 用了 var(--mb-*) 但没有 import tokens.css；"
+                "联邦产物里该组件的 CSS 映射不会包含 tokens，变量会取空"
+            )
+
+    def test_every_expose_css_mapping_includes_tokens(self):
+        """
+        产物里每个 expose 的 CSS 映射都必须包含 tokens 那一项。
+
+        这是上一条的产物级验证。`remoteEntry.js` 里形如
+        `__vite__mapDeps([0,2])`，数字是映射表下标。tokens 必须在每个
+        expose 的列表里，否则那个组件加载后拿不到 CSS 变量。
+
+        源码写得对不代表产物对（比如组件通过别的文件间接引用时，
+        Vite 可能把 tokens 归到共享 chunk 而漏掉某个 expose），所以查产物。
+        """
+        import re as _re
+
+        entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
+
+        table = _re.search(r"m\.f=\[([^\]]*)\]", entry)
+        assert table, "remoteEntry.js 里没找到 CSS 映射表"
+        files = [s.strip().strip('"') for s in table.group(1).split(",")]
+        token_idx = [i for i, f in enumerate(files) if "tokens" in f]
+        assert token_idx, (
+            f"CSS 映射表里没有 tokens：{files}；"
+            "说明没有任何组件被正确关联到 tokens.css"
+        )
+        tokens = token_idx[0]
+
+        for match in _re.finditer(
+            r'"\./(\w+)":async\(\)=>\{[^}]*?__vite__mapDeps\(\[([0-9,]*)\]\)', entry
+        ):
+            name, deps = match.group(1), match.group(2)
+            idx = [int(x) for x in deps.split(",") if x]
+            assert tokens in idx, (
+                f"./{name} 的 CSS 映射是 {idx}（{files}），"
+                f"不含 tokens 下标 {tokens}；该组件加载后 CSS 变量会是空的"
+            )

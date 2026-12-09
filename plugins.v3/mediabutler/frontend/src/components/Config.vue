@@ -12,6 +12,22 @@
  * 详情页的工业风 tokens，让两个界面看起来是同一个插件。
  */
 import { computed, onMounted, ref, watch } from 'vue'
+import { useTheme } from 'vuetify'
+/*
+ * 必须显式导入 tokens。
+ *
+ * 组件用的是 `var(--mb-*)`，而变量的定义在 tokens.css 的 `.mb-root` 上。
+ * 不导入它，Vite 不会把 tokens 算作本组件的样式依赖，产物里 Config 的
+ * remoteEntry 映射就只有自己那份 CSS（`__vite__mapDeps([1])`，不含 [0]），
+ * 变量取空 → 颜色全部失效、文字变黑。
+ *
+ * 这正是上一版把颜色写死成 #1a1917 的原因：那时的作者知道变量可能取不到，
+ * 索性写死。但写死的代价是不跟主题走，暗色宿主里就是黑底黑字。
+ * 正解是导入 tokens，让映射带上 [0]。
+ *
+ * 对比 Page / Dashboard：它们本来就 import 了，所以映射里都有 [0]。
+ */
+import '../styles/tokens.css'
 
 const DEFAULTS = {
   enabled: false,
@@ -38,6 +54,22 @@ const props = defineProps({
 })
 
 const emit = defineEmits(['save', 'close', 'switch'])
+
+/**
+ * 主题。
+ *
+ * 不能只靠 `.v-theme--dark .mb-config` 这种祖先选择器：设置弹窗在宿主里是
+ * `VDialog`，Vuetify 默认把它 teleport 到 body 下，祖先链上是否带主题类取决于
+ * 宿主把 `v-theme--dark` 挂在 VOverlay 内容元素还是更外层。实测宿主
+ * `VOverlay.mjs:264` 会把 themeClasses 加到内容元素上，所以祖先链通常是有的；
+ * 但这条路依赖 Vuetify 内部实现，换个版本就可能断。
+ *
+ * 读主题上下文是稳的：`useTheme()` 拿的是 Vuetify 的 provide，与 DOM 位置无关。
+ * 拿到后自己在根节点挂 `mb-root`（取 tokens.css 的变量）与 `v-theme--dark`
+ * （命中 `.mb-root.v-theme--dark` 这条同元素选择器），两条路都留着。
+ */
+const theme = useTheme()
+const isDark = computed(() => theme?.global?.current?.value?.dark === true)
 
 const local = ref({ ...DEFAULTS })
 const saving = ref(false)
@@ -155,7 +187,7 @@ onMounted(loadConfig)
 </script>
 
 <template>
-  <div class="mb-config">
+  <div class="mb-root mb-config" :class="{ 'v-theme--dark': isDark }">
     <div class="mb-config__title">影库体检设置</div>
 
     <VAlert v-if="message.text" :type="message.type || 'info'" variant="tonal" density="compact" class="mb-config__alert">
@@ -341,15 +373,25 @@ onMounted(loadConfig)
 
 <style scoped>
 /*
- * 与详情页共用同一套工业风 tokens。颜色写死在这里而不跨文件引用，
- * 是因为联邦构建时各组件独立成 chunk，依赖顺序不保证；
- * 这三个值必须与 tokens.css 的明色版保持一致。
+ * 颜色一律走 tokens.css 的 CSS 变量，不写死。
+ *
+ * 这里踩过一次真实的坑：这三个颜色原本分别写死成 #1a1917 / #6b655c / #948d82，
+ * 都是浅色主题下的取值。暗色宿主里根节点取了暗底（--mb-bg: #14130f），
+ * 而文字仍是 #1a1917 这种近黑色，结果整页几乎全黑——不是完全看不见，
+ * 是「黑底上糊着更黑的黑」，截图里要盯着看才发现有字。
+ *
+ * 只写死颜色的后果比想象中隐蔽：布局、间距、字号全都正常，边框、开关、
+ * 按钮这些 Vuetify 控件也会正常跟随主题，唯独这几行自己写的文字不变色。
+ * 一眼看过去像是「没生效」而不是「写错了」。
+ *
+ * 根节点同时挂 `mb-root` 才有变量可用（tokens.css 把变量定义在 .mb-root 上），
+ * 并叠 `v-theme--dark` 命中 `.mb-root.v-theme--dark`，不依赖祖先链。
  */
 .mb-config {
   min-width: 0;
   padding: 4px 0 12px;
-  font-family: 'Noto Sans SC', -apple-system, 'Microsoft YaHei', sans-serif;
-  color: #1a1917;
+  font-family: var(--mb-sans);
+  color: var(--mb-ink);
 }
 
 .mb-config__title {
@@ -360,7 +402,13 @@ onMounted(loadConfig)
   font-size: 15px;
   font-weight: 700;
   letter-spacing: 0.02em;
-  background: inherit;
+  color: var(--mb-ink);
+  /*
+   * 不能用 `background: inherit`：宿主把组件放进 VCardText 后，
+   * 继承到的是透明。吸顶时下方内容会从标题底下透出来。
+   * 用 surface 兜住，明暗两套都有对应值。
+   */
+  background: var(--mb-surface);
 }
 
 .mb-config__alert {
@@ -375,16 +423,16 @@ onMounted(loadConfig)
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.14em;
-  color: #6b655c;
+  color: var(--mb-muted);
   margin-bottom: 10px;
 }
 
 .mb-config__hint {
   font-size: 11.5px;
   line-height: 1.6;
-  color: #948d82;
+  color: var(--mb-muted);
   padding-left: 10px;
-  border-left: 1px solid rgba(26, 25, 23, 0.12);
+  border-left: 1px solid var(--mb-line-strong);
 }
 
 .mb-config__presets {
@@ -403,7 +451,7 @@ onMounted(loadConfig)
   justify-content: flex-end;
   gap: 8px;
   padding: 8px 16px 0;
-  border-top: 1px solid rgba(26, 25, 23, 0.1);
+  border-top: 1px solid var(--mb-line);
   margin-top: 6px;
   padding-top: 14px;
 }
