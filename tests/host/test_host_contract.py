@@ -176,8 +176,9 @@ def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
     assert plugin.plugin_name == "影库体检"
     assert plugin_cls.plugin_version == "0.0.4"
-    # 宿主图标库实际文件名是小写 p 的 Moviepilot_A.png，Linux 下大小写敏感
-    assert plugin_cls.plugin_icon == "Moviepilot_A.png"
+    # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
+    assert plugin_cls.plugin_icon.startswith("https://")
+    assert plugin_cls.plugin_icon.endswith(".png")
     assert plugin_cls.plugin_config_prefix == "mediabutler_"
     assert plugin_cls.auth_level in (0, 1, 2)
 
