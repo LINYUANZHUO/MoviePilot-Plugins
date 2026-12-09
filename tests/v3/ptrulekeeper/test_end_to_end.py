@@ -73,3 +73,104 @@ def test_end_to_end_user_scenario(monkeypatch):
 
     print("\n页面组件数:", len(page))
     print("通知文本长度:", len(text))
+
+
+def test_zero_download_sites_do_not_produce_false_alarms(monkeypatch):
+    """
+    回归测试：下载量为 0 的站不能被报成「分享率 0.00，可能限流封号」。
+
+    这里复刻的是用户实际提交的三站数据（好学 hxpt.org、ITZMX itzmx.com、
+    音乐乌托邦 musopia.vip）。三个站的共同特征：等级、做种数都有值，看起来
+    数据完全可信，唯独 ``download`` 是 0——MoviePilot 的采集器把这种情况的
+    分享率写成了 ``0.0``（见 ``gazelle.py:76`` 等），于是被误判成危急。
+
+    修复前这三站每天推三条「可能封号」；修复后一条都不该有。
+    """
+    from app.db.oper.site import SiteOper
+
+    monkeypatch.setattr(SiteOper, "sites", [
+        SimpleNamespace(id=1, name="好学", domain="hxpt.org", url="https://hxpt.org",
+                        pri=1, is_active=True, proxy=0, render=0,
+                        cookie="c1", apikey=None, token=None),
+        SimpleNamespace(id=2, name="ITZMX", domain="itzmx.com", url="https://itzmx.com",
+                        pri=2, is_active=True, proxy=0, render=0,
+                        cookie="c2", apikey=None, token=None),
+        SimpleNamespace(id=3, name="音乐乌托邦", domain="musopia.vip", url="https://musopia.vip",
+                        pri=3, is_active=True, proxy=0, render=0,
+                        cookie="c3", apikey=None, token=None),
+    ])
+    # upload / download 单位是字节，与 MoviePilot 存储一致
+    monkeypatch.setattr(SiteOper, "userdata", [
+        SimpleNamespace(domain="hxpt.org", user_level="Power User", ratio=0.0,
+                        seeding=12, seeding_size=800, upload=43 * 1024 ** 3,
+                        download=0, bonus=100, err_msg="",
+                        updated_day="2026-12-09", updated_time="12:44:00"),
+        SimpleNamespace(domain="itzmx.com", user_level="User", ratio=0.0,
+                        seeding=5, seeding_size=300, upload=12 * 1024 ** 3,
+                        download=0, bonus=50, err_msg="",
+                        updated_day="2026-12-09", updated_time="12:44:00"),
+        SimpleNamespace(domain="musopia.vip", user_level="Elite", ratio=0.0,
+                        seeding=3, seeding_size=120, upload=5 * 1024 ** 3,
+                        download=0, bonus=20, err_msg="",
+                        updated_day="2026-12-09", updated_time="12:44:00"),
+    ])
+
+    plugin = PTRuleKeeper()
+    plugin.init_plugin({"enabled": True, "notify": True})
+    report = plugin._refresh()
+
+    ratio_risks = [r for r in report.risks if r.kind.value == "share_ratio_low"]
+    assert not ratio_risks, (
+        "下载量为 0 的站分享率是 ∞，不该报分享率风险；"
+        f"误报了 {[r.title for r in ratio_risks]}"
+    )
+
+    # 展示层也要正确：不能显示 0.00
+    for domain, expected in (("hxpt.org", "∞"), ("itzmx.com", "∞"), ("musopia.vip", "∞")):
+        view = next(v for v in report.views if v.domain == domain)
+        assert view.ratio_display() == expected, f"{domain} 应显示 ∞"
+
+    # 整理成通知也不该出现"可能封号"这种字样
+    from plugins.v3.ptrulekeeper.render import render_alerts
+
+    text = render_alerts(report)
+    for domain in ("hxpt.org", "itzmx.com", "musopia.vip"):
+        assert domain not in text, f"{domain} 不该出现在告警通知里"
+
+
+def test_true_low_ratio_still_alarmed_alongside_zero_download_site(monkeypatch):
+    """
+    修复不能过度：真有低分享率的站必须照常报警。
+
+    这条和上一条配对存在——只有"零下载不报"和"真低报"同时成立，
+    才说明判断依据是下载量而不是别的东西。
+    """
+    from app.db.oper.site import SiteOper
+
+    monkeypatch.setattr(SiteOper, "sites", [
+        SimpleNamespace(id=1, name="零下载站", domain="nodl.org", url="https://nodl.org",
+                        pri=1, is_active=True, proxy=0, render=0,
+                        cookie="c1", apikey=None, token=None),
+        SimpleNamespace(id=2, name="真低站", domain="lowratio.org", url="https://lowratio.org",
+                        pri=2, is_active=True, proxy=0, render=0,
+                        cookie="c2", apikey=None, token=None),
+    ])
+    monkeypatch.setattr(SiteOper, "userdata", [
+        SimpleNamespace(domain="nodl.org", user_level="Power User", ratio=0.0,
+                        seeding=10, seeding_size=500, upload=20 * 1024 ** 3,
+                        download=0, bonus=10, err_msg="",
+                        updated_day="2026-12-09", updated_time="12:00:00"),
+        SimpleNamespace(domain="lowratio.org", user_level="User", ratio=0.3,
+                        seeding=1, seeding_size=10, upload=1 * 1024 ** 3,
+                        download=3 * 1024 ** 3, bonus=5, err_msg="",
+                        updated_day="2026-12-09", updated_time="12:00:00"),
+    ])
+
+    plugin = PTRuleKeeper()
+    plugin.init_plugin({"enabled": True, "notify": True})
+    report = plugin._refresh()
+
+    ratio_risks = [r for r in report.risks if r.kind.value == "share_ratio_low"]
+    assert len(ratio_risks) == 1, f"应只有真低站报一条，实际 {len(ratio_risks)} 条"
+    assert ratio_risks[0].site_domain == "lowratio.org"
+    assert ratio_risks[0].level is RiskLevel.CRITICAL
