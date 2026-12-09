@@ -174,7 +174,9 @@ def test_empty_action_group_still_rendered_with_success():
     panels = page._risk_panels(risks)
     titles = {t: n for n, t in _panel_titles(panels)}
 
-    assert titles.get("账号风险") == "0"
+    # 空组的徽标显示对勾而不是数字 0：0 是个需要解读的数字，
+    # 而对勾一眼就知道"这里没事"。组本身仍然渲染，不能被隐藏。
+    assert titles.get("账号风险") == "✓"
     texts = _texts(panels)
     assert any("没有账号风险" in t for t in texts)
 
@@ -187,6 +189,9 @@ def test_panel_count_matches_actual_risks():
     )
     panels = page._risk_panels(risks)
     for count_text, title in _panel_titles(panels):
+        # 空组用对勾代替数字，跳过；非空组必须是真实条数
+        if count_text == "✓":
+            continue
         n = int(count_text)
         # 组内 table 的 tbody 行数应等于 n
         bodies = _components([p for p in panels if title in str(p)])
@@ -320,3 +325,96 @@ def test_no_component_outside_host_whitelist():
                              report.views)
     used = {n["component"] for n in _components(blocks)}
     assert used <= allowed, f"使用了未验证组件：{sorted(used - allowed)}"
+
+
+# ---------------------------------------------------------------- 数字一致性
+
+
+def _stat_values(blocks: list) -> dict:
+    """
+    从顶部数字条里取出「标签 -> 数值」。
+
+    数字条的结构是 VCol 内 [数值 div, 标签 div, 可选 hint div]，
+    所以按 VCol 切块再按顺序取前两个文本即可。
+    """
+    result = {}
+    for node in _components(blocks):
+        if node.get("component") != "VCol":
+            continue
+        texts = [c.get("text") for c in (node.get("content") or [])
+                 if isinstance(c, dict) and c.get("text")]
+        if len(texts) >= 2:
+            result[texts[1]] = texts[0]
+    return result
+
+
+def test_header_missing_rule_matches_site_group():
+    """
+    顶部「缺档案站点」必须等于站点分组里的「已配 MP 但无规则档案」。
+
+    这里挡的是一个真实出现过的 bug：数字条从 ``ruleset_stats()`` 取
+    ``without_rule``，但那个函数只统计规则库，根本没有这个键，
+    于是永远显示 0——而下面分组里明明列着 32 个站。
+    两处数字打架比都不显示更糟，用户会开始怀疑整页数据。
+    """
+    views = (
+        [_view(f"norule{i}.com", in_mp=True, with_rule=False) for i in range(4)]
+        + [_view(f"ready{i}.com", in_mp=True, with_rule=True) for i in range(2)]
+        + [_view(f"only{i}.com", in_mp=False, with_rule=True) for i in range(3)]
+    )
+    report = Report(generated_at="2026-12-09 11:00:00", views=views, risks=[])
+    stats = {"total": 5, "by_confidence": {"verified": 2, "unverified": 3}}
+    blocks = page.build_page(report, stats, views)
+
+    header = _stat_values(blocks)
+    assert header["缺档案站点"] == "4"
+
+    # 分组标题里的数字也必须一致
+    titles = {t: n for n, t in _panel_titles(page._site_panels(views))}
+    assert titles["已配 MP 但无规则档案"] == "4"
+
+
+def test_header_site_count_splits_mp_and_library():
+    """
+    「站点」这一格要交代清楚有多少在 MP、多少只在规则库。
+
+    原来 hint 写死"MoviePilot 中的"，但这个数其实把"有规则但未入 MP"
+    也算进去了。用户去 MP 里数会对不上，然后开始不信这一页。
+    """
+    views = (
+        [_view("inmp.com", in_mp=True, with_rule=True)]
+        + [_view("notinmp.com", in_mp=False, with_rule=True)]
+    )
+    report = Report(generated_at="2026-12-09 11:00:00", views=views, risks=[])
+    blocks = page.build_page(report, {"total": 2}, views)
+
+    texts = _texts(blocks)
+    assert any("MP 内 1" in t and "仅规则库 1" in t for t in texts)
+
+
+def test_hero_cell_is_action_count():
+    """
+    主锚点必须是「需立即处理」，且它排在第一格。
+
+    六个数字一样大等于六个都不重要。原来 42 和 3 字号相同，
+    用户扫一眼不知道该看哪个；现在只有一个被放大。
+    """
+    risks = [_risk(RiskKind.LOGIN_DUE, RiskLevel.CRITICAL, f"a{i}.com") for i in range(3)]
+    report = Report(generated_at="2026-12-09 11:00:00",
+                    views=[_view("a.com")], risks=risks)
+    blocks = page.build_page(report, {"total": 1}, report.views)
+
+    first_col = next(n for n in _components(blocks) if n.get("component") == "VCol")
+    head = first_col["content"][0]
+    assert head["text"] == "3"
+    # 主锚点用 h4，其余格子用 h6——层级差就是靠这个体现的
+    assert "text-h4" in head["props"]["class"]
+    assert any(c.get("text") == "需立即处理" for c in first_col["content"])
+
+
+def test_empty_group_badge_is_check_not_zero():
+    """空组的徽标是对勾，不是 0。0 需要解读，对勾不需要。"""
+    views = [_view("allgood.com", in_mp=True, with_rule=True)]
+    report = Report(generated_at="2026-12-09 11:00:00", views=views, risks=[])
+    titles = {t: n for n, t in _panel_titles(page._risk_panels([]))}
+    assert titles.get("账号风险") == "✓"

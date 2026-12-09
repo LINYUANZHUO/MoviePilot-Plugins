@@ -3,21 +3,22 @@
     "name": "媒体管家",
     "description": "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按严重程度推送日报，并支持智能助手自然语言查询。只读取宿主数据，不改动任何媒体文件。",
     "labels": "工具,通知,智能助手",
-    "version": "0.01",
+    "version": "0.02",
     "icon": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/MoviePilot_A.png",
     "author": "LINYUANZHUO",
     "level": 1,
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/plugins.v3/mediabutler/README.md",
     "history": {
-      "v0.01": "首个版本：定时巡检订阅停滞与缺集、整理失败与反复失败、媒体服务器与下载器连通性、本地磁盘余量；输出 0-100 健康分；可选 AI 解读并支持富文本通知；提供详情页、仪表盘与本插件远程命令；注册智能助手只读查询工具，支持按概览、异常、存储三种范围回答。"
+      "v0.01": "首个版本：定时巡检订阅停滞与缺集、整理失败与反复失败、媒体服务器与下载器连通性、本地磁盘余量；输出 0-100 健康分；可选 AI 解读并支持富文本通知；提供详情页、仪表盘与本插件远程命令；注册智能助手只读查询工具，支持按概览、异常、存储三种范围回答。",
+      "v0.02": "修复详情页按钮报「服务器返回了无效响应」：接口返回缺少 data 键，不符合宿主统一的 success / message / data 三键约定，前端判为无效响应。「立即巡检」与「查看报告」两个按钮恢复可用。"
     }
   },
   "PTRuleKeeper": {
     "name": "PT规则助手",
     "description": "整理 PT 站点规则档案：H&R 范围与保种时长、签到方式、多久不登录封号、刷流与盒子限制。结合 MoviePilot 已有站点与账号数据提醒保号风险。不访问任何 PT 站点页面，不签到、不刷流、不下种。",
     "labels": "工具,站点,通知,智能助手",
-    "version": "0.02",
+    "version": "0.03",
     "icon": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/PTRuleKeeper.png",
     "author": "LINYUANZHUO",
     "level": 1,
@@ -25,7 +26,8 @@
     "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/plugins.v3/ptrulekeeper/README.md",
     "history": {
       "v0.01": "首个版本：内置 10 个常见站点的规则预置（每条带原文出处与可信度标注），支持手动录入与规则包导入导出；逐字段三层合并（用户录入 > 导入包 > 内置预置），每个字段可追溯来源；提醒登录超期、分享率偏低、有 H&R 却未做种、凭据失效、规则缺信息或可能过时；区分「访问即算活跃」与「只认手动登录」两类站点；支持详情页、仪表盘与智能助手只读查询。",
-      "v0.02": "详情页重构：顶部改为 6 格数字条，风险按「要不要现在动手」分为账号风险 / 规则待补充 / 可选优化三组折叠展示，站点表按「已配 MP 但无规则」「已配 MP 且有规则」「有规则但未加入 MP」分组折叠；首屏不再平铺全部待办，50 条风险压缩为 8 个区块。"
+      "v0.02": "详情页重构：顶部改为 6 格数字条，风险按「要不要现在动手」分为账号风险 / 规则待补充 / 可选优化三组折叠展示，站点表按「已配 MP 但无规则」「已配 MP 且有规则」「有规则但未加入 MP」分组折叠；首屏不再平铺全部待办，50 条风险压缩为 8 个区块。",
+      "v0.03": "修复按钮全部报「服务器返回了无效响应」：三个按钮点击后均失效，原因是接口返回的自定义结构不符合宿主约定——前端要求响应恰好是 success / message / data 三个键，业务数据必须在 data 里，否则被判为无效响应。同时修正顶部「缺档案站点」恒为 0 的统计口径错误，数字条改为单一主锚点（需立即处理）+ 参考值布局，空分组徽标改为对勾。"
     }
   }
 }

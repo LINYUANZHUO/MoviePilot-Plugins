@@ -6,7 +6,8 @@
 
 | 插件 | ID | 版本 | 说明 |
 |---|---|---|---|
-| [PT 规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.02 | 整理 PT 站点规则档案，提醒保号风险 |
+| [媒体管家](plugins.v3/mediabutler/README.md) | `MediaButler` | 0.02 | 巡检订阅进度、整理失败、服务连通性与磁盘余量 |
+| [PT 规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.03 | 整理 PT 站点规则档案，提醒保号风险 |
 
 ---
 

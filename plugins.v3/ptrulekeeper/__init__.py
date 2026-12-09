@@ -58,6 +58,29 @@ from .storage import RuleStore, export_bundle, import_bundle
 SERVICE_CHECK = "check"
 SERVICE_DIGEST = "digest"
 
+
+# ---------------------------------------------------------------------- API 响应格式
+
+
+def _ok(message: str = "", data: Any = None) -> Dict[str, Any]:
+    """
+    构造宿主统一响应信封。
+
+    前端 ``PageRender.vue`` 里的按钮走的是 ``@/api`` 的 ``api.post``——那个客户端
+    会先做 ``isApiResponse()`` 校验：**键必须恰好是 success / message / data 三个**，
+    少一个或多一个都会被判成 ``invalid-envelope``，界面上就是
+    「服务器返回了无效响应」，哪怕 HTTP 200 且 JSON 合法。
+
+    所以这里不能用 ``{success: True, summary: ...}`` 这种自定义结构，
+    业务数据一律塞进 ``data``。
+    """
+    return {"success": True, "message": message, "data": data}
+
+
+def _fail(message: str = "", data: Any = None) -> Dict[str, Any]:
+    """构造失败响应信封。"""
+    return {"success": False, "message": message, "data": data}
+
 # 通知去重状态里保留多少天。太短会导致重复提醒，太长会让状态文件膨胀。
 DEDUPE_KEEP_DAYS = 30
 
@@ -97,7 +120,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.02"
+    plugin_version = "0.03"
     plugin_author = "LINYUANZHUO"
     author_url = "https://github.com/LINYUANZHUO/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -304,37 +327,43 @@ class PTRuleKeeper(_PluginBase):
         """立即检查并返回摘要文本。"""
         try:
             report = self._refresh()
-            return {
-                "success": True,
-                "summary": render_reply_card(report),
-                "critical": report.critical_count(),
-                "warning": report.warning_count(),
-                "generated_at": report.generated_at,
-            }
         except Exception as err:  # noqa: BLE001
             logger.error(f"PT 规则助手：检查失败：{type(err).__name__}: {err}")
-            return {"success": False, "message": f"检查失败：{err}"}
+            return _fail(f"检查失败：{err}")
+
+        critical = report.critical_count()
+        warning = report.warning_count()
+        if critical:
+            message = f"检查完成：{critical} 项需要立即处理"
+        elif warning:
+            message = f"检查完成：{warning} 项需要留意"
+        else:
+            message = "检查完成：没有需要处理的问题"
+        return _ok(message, {
+            "summary": render_reply_card(report),
+            "critical": critical,
+            "warning": warning,
+            "generated_at": report.generated_at,
+        })
 
     def api_digest(self) -> Dict[str, Any]:
         """手动发送摘要。"""
         sent = self.send_digest()
-        return {
-            "success": sent,
-            "message": "摘要已发送" if sent else "摘要未发送（插件未启用或通知未开启）",
-        }
+        if sent:
+            return _ok("摘要已发送")
+        return _fail("摘要未发送：插件未启用或通知未开启")
 
     def api_export(self) -> Dict[str, Any]:
         """导出规则库。"""
         rules, warnings = self._user_rules()
         if not rules:
-            return {"success": False, "message": "还没有可导出的规则。内置预置不需要导出。"}
+            return _fail("还没有可导出的规则：内置预置不需要导出，只有你自己录入或导入的规则才在导出范围内。")
         text = export_bundle(rules, {"data_version": self._current_stats().get("data_version", "")})
-        return {
-            "success": True,
+        return _ok(f"已导出 {len(rules)} 条规则", {
             "count": len(rules),
             "content": text,
             "warnings": warnings,
-        }
+        })
 
     def api_import(self, content: str = "", overwrite: bool = True) -> Dict[str, Any]:
         """
@@ -344,14 +373,14 @@ class PTRuleKeeper(_PluginBase):
         :param overwrite: 同域名规则是否覆盖
         """
         if not content:
-            return {"success": False, "message": "导入内容为空。"}
+            return _fail("导入内容为空。")
 
         incoming, problems = import_bundle(content)
         if not incoming:
-            return {"success": False, "message": "导入包里没有可用的规则。", "problems": problems}
+            return _fail("导入包里没有可用的规则。", {"problems": problems})
 
         if self._rules_store is None:
-            return {"success": False, "message": "插件未初始化，无法保存。"}
+            return _fail("插件未初始化，无法保存。")
 
         existing, warnings = self._user_rules()
         added = updated = skipped = 0
@@ -369,30 +398,30 @@ class PTRuleKeeper(_PluginBase):
             self._rules_store.save_rules(existing)
         except Exception as err:  # noqa: BLE001
             logger.error(f"PT 规则助手：保存导入规则失败：{err}")
-            return {"success": False, "message": f"保存失败：{err}"}
+            return _fail(f"保存失败：{err}")
 
         # 导入后立刻重算，页面上马上能看到
         self._refresh()
-        return {
-            "success": True,
-            "added": added,
-            "updated": updated,
-            "skipped": skipped,
-            "problems": problems + warnings,
-            "message": (
+        return _ok(
+            (
                 f"导入完成：新增 {added}，更新 {updated}"
                 + (f"，跳过 {skipped}" if skipped else "")
                 + "。导入的规则标为「未核对」，请对照站点原文确认。"
             ),
-        }
+            {
+                "added": added,
+                "updated": updated,
+                "skipped": skipped,
+                "problems": problems + warnings,
+            },
+        )
 
     def api_report(self) -> Dict[str, Any]:
         """返回最近一次检查的结构化结果。"""
         if self._report is None:
-            return {"success": False, "message": "还没有检查过。"}
+            return _fail("还没有检查过。")
         report = self._report
-        return {
-            "success": True,
+        return _ok("", {
             "generated_at": report.generated_at,
             "summary": report.summary,
             "stats": report.stats,
@@ -409,7 +438,7 @@ class PTRuleKeeper(_PluginBase):
                 for r in report.risks
             ],
             "ruleset": self._current_stats(),
-        }
+        })
 
     # ------------------------------------------------------------------ 核心流程
 

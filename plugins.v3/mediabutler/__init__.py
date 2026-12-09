@@ -96,7 +96,7 @@ class MediaButler(_PluginBase):
     plugin_name = "媒体管家"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.01"
+    plugin_version = "0.02"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "LINYUANZHUO"
     author_url = "https://github.com/LINYUANZHUO/MoviePilot-Plugins"
@@ -364,23 +364,29 @@ class MediaButler(_PluginBase):
     # 接口与问答
     # ------------------------------------------------------------------
 
+    # 前端页面按钮走的是 @/api 客户端，它要求响应键**恰好**是
+    # success / message / data 三个（见 src/api/client.ts::isApiResponse）。
+    # 少一个键就会被判成 invalid-envelope，界面上报「服务器返回了无效响应」，
+    # 哪怕 HTTP 200 且 JSON 合法。所以这里所有返回都必须凑齐三键。
+
     def api_run(self) -> Dict[str, Any]:
         """详情页按钮：异步执行一次巡检，立即返回避免请求超时。"""
         if not self._enabled:
-            return {"success": False, "message": "请先启用插件"}
+            return {"success": False, "message": "请先启用插件", "data": None}
         if self._running:
-            return {"success": False, "message": "已有巡检正在进行"}
+            return {"success": False, "message": "已有巡检正在进行", "data": None}
         # 巡检包含抓取与可能的模型调用，放在后台线程执行
         threading.Thread(target=self.inspect, kwargs={"notify": False}, daemon=True).start()
-        return {"success": True, "message": "已开始巡检，稍后刷新查看结果"}
+        return {"success": True, "message": "已开始巡检，稍后刷新查看结果", "data": None}
 
     def api_report(self) -> Dict[str, Any]:
         """返回最近一次巡检结果。"""
         if self._report is None:
-            return {"success": False, "message": "尚无巡检记录"}
+            return {"success": False, "message": "尚无巡检记录", "data": None}
         score = health_score(self._report.snapshot, self._report.alerts)
         return {
             "success": True,
+            "message": f"健康分 {score}（{health_label(score)}）",
             "data": {
                 "score": score,
                 "status": health_label(score),

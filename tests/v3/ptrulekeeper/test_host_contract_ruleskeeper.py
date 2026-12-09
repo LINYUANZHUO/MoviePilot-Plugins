@@ -251,8 +251,10 @@ class TestDataFlow:
     def test_api_report_returns_structure(self, enabled_plugin):
         result = enabled_plugin.api_report()
         assert result["success"] is True
-        assert "risks" in result
-        assert "ruleset" in result
+        # 业务字段都在 data 里：前端要求顶层恰好三键，否则判 invalid-envelope
+        data = result["data"]
+        assert "risks" in data
+        assert "ruleset" in data
 
     def test_api_report_before_check(self, plugin):
         assert plugin.api_report()["success"] is False
@@ -383,8 +385,8 @@ class TestImportExportApi:
         })
         result = enabled_plugin.api_export()
         assert result["success"] is True
-        assert result["count"] == 1
-        payload = json.loads(result["content"])
+        assert result["data"]["count"] == 1
+        payload = json.loads(result["data"]["content"])
         assert payload["rules"][0]["domain"] == "custom.com"
 
     def test_import_adds_new(self, enabled_plugin):
@@ -393,8 +395,8 @@ class TestImportExportApi:
         ]})
         result = enabled_plugin.api_import(text)
         assert result["success"] is True
-        assert result["added"] == 1
-        assert result["updated"] == 0
+        assert result["data"]["added"] == 1
+        assert result["data"]["updated"] == 0
 
     def test_import_updates_existing(self, enabled_plugin):
         enabled_plugin._rules_store.save_rules({
@@ -405,7 +407,7 @@ class TestImportExportApi:
             {"domain": "old.com", "hr_mode": "full", "hr_seed_hours": 72}
         ]})
         result = enabled_plugin.api_import(text)
-        assert result["updated"] == 1
+        assert result["data"]["updated"] == 1
 
     def test_import_without_overwrite_skips(self, enabled_plugin):
         enabled_plugin._rules_store.save_rules({
@@ -414,7 +416,7 @@ class TestImportExportApi:
         })
         text = json.dumps({"rules": [{"domain": "old.com", "hr_mode": "full"}]})
         result = enabled_plugin.api_import(text, overwrite=False)
-        assert result["skipped"] == 1
+        assert result["data"]["skipped"] == 1
 
     def test_import_empty_content(self, enabled_plugin):
         assert enabled_plugin.api_import("")["success"] is False

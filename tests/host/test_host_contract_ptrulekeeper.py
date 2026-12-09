@@ -170,7 +170,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据符合发布要求，图标为可解析的完整 URL。"""
     assert plugin.plugin_name == "PT规则助手"
-    assert plugin_cls.plugin_version == "0.02"
+    assert plugin_cls.plugin_version == "0.03"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert "H&R" in plugin.plugin_desc or "保种" in plugin.plugin_desc
@@ -197,13 +197,26 @@ def test_api_declaration(plugin: Any) -> None:
 
 
 def test_api_endpoints_execute(plugin: Any) -> None:
-    """端点真的能调通，返回结构里必须有 success 字段。"""
-    report = plugin.api_report()
-    assert "success" in report
+    """
+    端点真的能调通，且返回结构是宿主统一信封。
+
+    **必须是恰好三个键** success / message / data：前端页面按钮走的是
+    ``@/api`` 客户端，它的 ``isApiResponse()`` 对键数量做了严格校验，
+    多一个或少一个都会被判成 invalid-envelope，界面直接报
+    「服务器返回了无效响应」——哪怕这里是 HTTP 200、JSON 也合法。
+    """
+    for name in ("api_report", "api_check", "api_digest", "api_export"):
+        body = getattr(plugin, name)()
+        assert set(body) == {"success", "message", "data"}, (
+            f"{name} 返回的键是 {sorted(body)}，前端会判为无效响应"
+        )
+        assert isinstance(body["success"], bool)
+        assert isinstance(body["message"], str)
 
     checked = plugin.api_check()
     assert checked["success"] is True
-    assert "summary" in checked
+    # 摘要放在 data 里，不能平铺到顶层
+    assert "summary" in checked["data"]
 
 
 # ---------------------------------------------------------------- 配置
@@ -457,7 +470,7 @@ def test_report_persists_and_reads_back(plugin: Any) -> None:
     plugin.api_check()
     result = plugin.api_report()
     assert result["success"] is True
-    assert "generated_at" in result
+    assert "generated_at" in result["data"]
 
     # 插件数据里应留下检查时间
     meta = plugin.get_data("meta")

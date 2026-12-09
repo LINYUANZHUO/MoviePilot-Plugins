@@ -132,11 +132,25 @@ def _row(*cols: dict) -> dict:
 
 
 def _section(title: str) -> dict:
-    """生成小标题。"""
+    """
+    区块小标题。
+
+    原来只是一行灰字，视觉权重比它下面的折叠标题还低，看起来像说明文字
+    而不是分组。加一条左侧竖线（4px 强调色）把"这是一个新区块"这件事
+    说清楚，同时把上间距拉到 mt-6，和上一组明确断开。
+    """
     return {
         "component": "div",
-        "props": {"class": "text-subtitle-2 font-weight-bold mt-4 mb-2"},
-        "text": title,
+        "props": {"class": "d-flex align-center mt-6 mb-2"},
+        "content": [
+            {"component": "div",
+             "props": {"class": "bg-primary rounded",
+                       "style": "width:3px;height:16px;margin-right:8px;flex:none"},
+             "text": ""},
+            {"component": "div",
+             "props": {"class": "text-subtitle-2 font-weight-bold"},
+             "text": title},
+        ],
     }
 
 
@@ -187,17 +201,40 @@ def _muted(text: str, cls: str = "text-caption text-medium-emphasis") -> dict:
     return {"component": "div", "props": {"class": cls}, "text": text}
 
 
-def _stat(label: str, value: Any, color: str = "grey", hint: str = "") -> dict:
+def _stat(label: str, value: Any, color: str = "grey", hint: str = "",
+          hero: bool = False) -> dict:
     """
     数字条里的一个格子。
 
-    刻意只显示「数字 + 标签」，不配图标。图标会占据视觉权重，把注意力从
-    "这个数字说明了什么"转移到"这个图标真好看"上。本页最重要的信息是
-    「有多少条还没核对」，它必须比装饰更突出。
+    刻意不配图标。图标会抢走视觉权重，把注意力从"这个数字说明了什么"
+    转移到"这个图标真好看"上。本页最重要的是「有几件事现在就得动手」，
+    它必须比任何装饰都突出。
+
+    ``hero=True`` 的格子用大一号字重与字号，并且**只有它一个**会被放大。
+    六个数字一样大等于六个都不重要——这是原来那版的毛病：42 和 3 视觉权重
+    相同，用户扫一眼不知道该看哪个。现在「需立即处理」是唯一的锚点，
+    其余五个退成参考值。
     """
-    content: List[dict] = [
+    if hero:
+        content: List[dict] = [
+            {"component": "div",
+             "props": {"class": f"text-h4 font-weight-bold text-{color}",
+                       "style": "line-height:1.1;letter-spacing:-0.02em"},
+             "text": str(value)},
+            {"component": "div",
+             "props": {"class": "text-body-2 font-weight-medium mt-1"},
+             "text": label},
+        ]
+        if hint:
+            content.append({"component": "div",
+                            "props": {"class": "text-caption text-medium-emphasis"},
+                            "text": hint})
+        return _col(content, cols=12, sm=6, md=3)
+
+    content = [
         {"component": "div",
-         "props": {"class": f"text-h6 font-weight-medium text-{color} lh-sm"},
+         "props": {"class": f"text-h6 font-weight-medium text-{color}",
+                   "style": "line-height:1.2"},
          "text": str(value)},
         {"component": "div",
          "props": {"class": "text-caption text-medium-emphasis"},
@@ -207,7 +244,7 @@ def _stat(label: str, value: Any, color: str = "grey", hint: str = "") -> dict:
         content.append({"component": "div",
                         "props": {"class": "text-caption text-disabled"},
                         "text": hint})
-    return _col(content, cols=6, sm=4, md=2)
+    return _col(content, cols=6, sm=4, md=3)
 
 
 def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
@@ -223,6 +260,10 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
     verified = by_conf.get("verified", 0)
     unverified = by_conf.get("unverified", 0) + by_conf.get("stale", 0)
     sites = len(report.views) if report else 0
+    # views 既含 MoviePilot 里的站，也含"只在规则库里"的站。
+    # 标签不能写成"MoviePilot 中的"，否则和 42 这个数对不上——
+    # 用户会去 MP 里数，发现少几个。
+    in_mp_count = sum(1 for v in (report.views if report else []) if v.in_mp)
 
     risk_total = len(report.risks) if report else 0
     action_count = 0
@@ -232,18 +273,38 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
             if _RISK_GROUP_OF.get(r.kind.value, GROUP_DATA) == GROUP_ACTION
         )
 
+    # 与 _site_panels() 同口径：已配进 MP 但规则库里没有这个站
+    no_rule_count = sum(1 for v in (report.views if report else []) if v.in_mp and v.rule is None)
+
+    # 主锚点：这一格回答"我现在要不要动手"，字号与其他格拉开差距
+    hero = _stat(
+        "需立即处理", action_count,
+        "error" if action_count else "success",
+        "账号风险，点开看是哪些" if action_count else "没有需要马上处理的",
+        hero=True,
+    )
     cells = [
-        _stat("站点", sites, "grey", "MoviePilot 中的"),
-        _stat("需立即处理", action_count, "error" if action_count else "success",
-              "账号风险" if action_count else "无"),
+        _stat("站点", sites, "grey", f"MP 内 {in_mp_count} · 仅规则库 {sites - in_mp_count}"),
         _stat("待留意", max(risk_total - action_count, 0), "warning",
-              "规则/优化"),
+              "规则不完整 / 可选优化"),
         _stat("规则已核对", verified, "success", f"共 {total} 条"),
         _stat("规则未核对", unverified, "warning" if unverified else "success",
-              f"共 {total} 条"),
-        _stat("缺档案站点", stats.get("without_rule", 0), "grey", "无规则资料"),
+              "待对照原文确认"),
+        # 「缺档案」不能从 ruleset_stats 取：那个函数只统计**规则库**，
+        # 里面没有"站点有没有配进 MoviePilot"的信息，键名也不存在，
+        # 直接 .get("without_rule", 0) 会永远读到 0，和下面分组里的
+        # 「已配 MP 但无规则档案 32」当场矛盾。改从 report.views 现算，
+        # 与 _site_panels() 用同一个口径，两处数字必然一致。
+        _stat("缺档案站点", no_rule_count,
+              "warning" if no_rule_count else "success",
+              "已配 MP 但没规则" if no_rule_count else "全部有档案"),
     ]
-    return {"component": "VRow", "props": {"class": "mb-1"}, "content": cells}
+
+    # 主锚点排第一、字号最大；其余五个数字跟在后面作为参考值。
+    # 移动端（cols=12）会自然堆叠，主锚点仍在最上面。
+    return {"component": "VRow",
+            "props": {"class": "mb-3 align-end"},
+            "content": [hero] + cells}
 
 
 def _expansion_panels(panels: List[dict]) -> dict:
@@ -262,6 +323,13 @@ def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
     "默认展开"的意图因此体现在**排序**上——重要的组排在最前面，
     用户点开的第一组就是最该看的那一组。所有面板初始都是收起状态。
     """
+    # 数量为 0 时不要显示"0"徽标：0 是个需要解读的数字，而空组本来就要靠
+    # 文案说明（比如"没有账号风险"）。这里给一个对勾替代，扫一眼就知道没事。
+    if count:
+        badge = _chip(str(count), color, size="small")
+    else:
+        badge = _chip("✓", "success", size="small")
+
     return {
         "component": "VExpansionPanel",
         "content": [
@@ -269,11 +337,13 @@ def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
                 "component": "VExpansionPanelTitle",
                 "content": [{
                     "component": "div",
-                    "props": {"class": "d-flex align-center flex-wrap ga-2"},
+                    "props": {"class": "d-flex align-center flex-wrap ga-2 py-1"},
                     "content": [
-                        _chip(str(count), color, size="small"),
+                        badge,
+                        # 标题用 body-1 + medium：比 caption 明确，又不抢
+                        # 上面 section 标题（subtitle-2 bold）的层级
                         {"component": "span",
-                         "props": {"class": "font-weight-medium"},
+                         "props": {"class": "text-body-2 font-weight-medium"},
                          "text": title},
                     ],
                 }],
