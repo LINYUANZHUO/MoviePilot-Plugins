@@ -41,8 +41,9 @@ from .models import (
     SiteView,
 )
 
-# 分享率告警阈值。低于此值给提醒——这是经验值，不是站点硬规则，
-# 所以只作 INFO/WARNING，绝不标 CRITICAL 冒充站点判决。
+# 分享率告警阈值。低于 1.0 给提醒（WARNING）；低于 0.6 判 CRITICAL。
+# 这是经验值而非站点硬规则，但 0.6 以下在多数站确实会触发限流或降级，
+# 值得占「需立即处理」的位置。真实分享率为 0 且账号数据可信时必然命中此档。
 RATIO_WARN = 1.0
 RATIO_CRITICAL = 0.6
 
@@ -234,12 +235,51 @@ def check_hr_risk(view: SiteView, hr_required_seed_hours: Optional[float] = None
     return risks
 
 
+def _account_data_unusable(view: SiteView) -> bool:
+    """
+    判断这个站的账号数字是否可信到能用来下结论。
+
+    两类不可信：
+
+    1. MP 明确报告了采集错误（``credential_error`` 非空）
+    2. 整行账号数据都是空的——等级、做种数、做种体积全无，只有数据库默认的 0。
+       这种情况说明这一行从未被成功采集过，``ratio=0`` 只是建行默认值。
+
+    第 2 条刻意不用 ``ratio`` 本身判断：``ratio=0`` 正是要甄别的疑点，
+    拿它当证据会自相矛盾。用「同行的其他字段有没有值」来判断更可靠——
+    真采集成功过的账号，等级或做种数几乎不可能同时为空。
+    """
+    if view.credential_error:
+        return True
+    has_other_data = bool(view.user_level) or view.seeding is not None or view.seeding_size is not None
+    return not has_other_data
+
+
 def check_ratio_risk(view: SiteView) -> List[Risk]:
     """
     检查分享率。低于阈值给提醒。
 
-    ``ratio`` 来自 MP 采集，可能是 None（未采集到）。None 不判断。
+    ## 为什么 0.0 不能当真实分享率
+
+    MP 的 ``SiteUserData.ratio`` 数据库默认值是 ``0``（见
+    ``app/db/models/siteuserdata.py``：*显式 None 必须写入 NULL；仅省略分享率时
+    使用默认零值*）。也就是说 ``0.0`` 有两种完全不同的含义：
+
+    - 真的一个字节都没上传过（真实风险）
+    - 这一行根本没采集成功过，``0`` 只是建行时的默认值（假警报）
+
+    只有 ``None`` 才明确表示"没数据"，但采集失败时并不会写成 NULL。
+    所以这里必须再排除两类情况，否则会把"没采到"报成"分享率危急、可能封号"：
+
+    - ``credential_error`` 非空：MP 自己都说这次采集失败了，数字不可信
+    - 账号数据一个都没采到（``user_level`` 与 ``seeding`` 皆空）：说明这一行
+      从来没被成功写入过，``ratio`` 只是默认零值
+
+    真正分享率为 0 的账号，等级和做种数通常是有值的，不会被这两条误伤。
     """
+    if _account_data_unusable(view):
+        return []
+
     ratio = view.ratio
     if ratio is None:
         return []
@@ -514,12 +554,21 @@ def _risk_sort_key(risk: Risk) -> Tuple[int, str, str]:
 
 
 def build_stats(views: List[SiteView], risks: List[Risk]) -> Dict[str, Any]:
-    """汇总统计数字。"""
+    """
+    汇总统计数字。
+
+    ``risk_by_kind`` 计的是**条目数**，``risk_sites_by_kind`` 计的是**涉及站点数**。
+    两者必须都给出：同一个站可能同时命中"缺字段 / 预置未核对 / 带适用条件"
+    三条 ``RULE_INCOMPLETE``，只报条目数会让用户以为有 46 个站缺信息，
+    而全站总数可能只有 42 个。
+    """
     by_kind: Dict[str, int] = {}
     by_level: Dict[str, int] = {}
+    sites_by_kind: Dict[str, set] = {}
     for risk in risks:
         by_kind[risk.kind.value] = by_kind.get(risk.kind.value, 0) + 1
         by_level[risk.level.value] = by_level.get(risk.level.value, 0) + 1
+        sites_by_kind.setdefault(risk.kind.value, set()).add(risk.site_domain)
 
     in_mp = sum(1 for v in views if v.in_mp)
     with_rule = sum(1 for v in views if v.rule is not None)
@@ -532,6 +581,7 @@ def build_stats(views: List[SiteView], risks: List[Risk]) -> Dict[str, Any]:
         "risk_total": len(risks),
         "risk_by_kind": by_kind,
         "risk_by_level": by_level,
+        "risk_sites_by_kind": {kind: len(domains) for kind, domains in sites_by_kind.items()},
     }
 
 

@@ -123,14 +123,27 @@ def render_digest(report: Report, ruleset_stats: Optional[Dict[str, Any]] = None
         parts.append("")
 
     by_kind = (report.stats or {}).get("risk_by_kind") or {}
+    sites_by_kind = (report.stats or {}).get("risk_sites_by_kind") or {}
     if by_kind:
         parts.append("【本次提醒】")
         from .models import RiskKind
 
         for kind in RiskKind:
             count = by_kind.get(kind.value, 0)
-            if count:
-                parts.append(f"  {kind.label}：{count}")
+            if not count:
+                continue
+            # 一个站可能同时命中同类风险的多条（如缺字段 + 未核对 + 带适用条件），
+            # 只报条目数会让人以为站数更多，所以两项都给。数量相同时不重复写。
+            site_count = sites_by_kind.get(kind.value, count)
+            if site_count != count:
+                parts.append(f"  {kind.label}：{count} 条（涉及 {site_count} 站）")
+            else:
+                parts.append(f"  {kind.label}：{count} 站")
+        # 这一节把不同级别的条目混在一起，明确标出纯提示项有多少，
+        # 避免读者以为所有条目都要马上动手
+        info_count = (report.stats or {}).get("risk_by_level", {}).get("info", 0)
+        if info_count and (report.critical_count() or report.warning_count()):
+            parts.append(f"  （其中 {info_count} 条为提示项，不计入上方的紧急与留意数量）")
         parts.append("")
 
     if report.risks:

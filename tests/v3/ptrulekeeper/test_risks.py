@@ -405,24 +405,27 @@ class TestHrRisk:
 
 class TestRatioRisk:
     def test_unknown_ratio_skipped(self):
-        view = SiteView(domain="a.com", ratio=None)
+        view = SiteView(domain="a.com", ratio=None, user_level="Power User")
         assert alerts.check_ratio_risk(view) == []
 
     def test_healthy_ratio_no_risk(self):
-        assert alerts.check_ratio_risk(SiteView(domain="a.com", ratio=1.5)) == []
+        view = SiteView(domain="a.com", ratio=1.5, user_level="Power User")
+        assert alerts.check_ratio_risk(view) == []
 
     def test_low_ratio_warning(self):
-        risks = alerts.check_ratio_risk(SiteView(domain="a.com", ratio=0.8))
+        view = SiteView(domain="a.com", ratio=0.8, user_level="Power User")
+        risks = alerts.check_ratio_risk(view)
         assert len(risks) == 1
         assert risks[0].level is RiskLevel.WARNING
 
     def test_very_low_ratio_critical(self):
-        risks = alerts.check_ratio_risk(SiteView(domain="a.com", ratio=0.4))
+        view = SiteView(domain="a.com", ratio=0.4, user_level="Power User")
+        risks = alerts.check_ratio_risk(view)
         assert risks[0].level is RiskLevel.CRITICAL
 
     def test_site_requirement_mentioned_when_known(self):
         rule = SiteRule(domain="a.com", seed_min_ratio=1.2)
-        view = SiteView(domain="a.com", ratio=0.9, rule=rule)
+        view = SiteView(domain="a.com", ratio=0.9, rule=rule, user_level="Power User")
         risks = alerts.check_ratio_risk(view)
         assert "1.2" in risks[0].detail
 
@@ -434,7 +437,7 @@ class TestRatioRisk:
         防线在采集侧：宿主数据库里 ``ratio`` 可能是字符串或 NULL。下面验证
         采集层不会把这种东西变成 ``SiteView`` 的合法值。
         """
-        view = SiteView(domain="a.com", ratio=None)
+        view = SiteView(domain="a.com", ratio=None, user_level="Power User")
         assert alerts.check_ratio_risk(view) == []
 
     def test_string_ratio_from_database_coerced_by_pydantic(self):
@@ -442,9 +445,49 @@ class TestRatioRisk:
         数据库读出来的 "2.5" 字符串会被 pydantic 转成 float。
         这是正确行为——不该因为类型是字符串就当成"未知"。
         """
-        view = SiteView(domain="a.com", ratio="2.5")
+        view = SiteView(domain="a.com", ratio="2.5", user_level="Power User")
         assert view.ratio == 2.5
         assert alerts.check_ratio_risk(view) == []
+
+
+class TestRatioZeroIsNotAlwaysReal:
+    """
+    ``ratio=0`` 有两种含义，不能一律当成真实分享率。
+
+    宿主 ``SiteUserData.ratio`` 的数据库默认值是 ``0``（见
+    ``app/db/models/siteuserdata.py``），采集失败或从未采集成功时也会是 0。
+    旧实现只看 ``ratio is None``，于是把"没采到"报成"分享率 0.00，可能封号"，
+    在通知里制造了假警报。
+    """
+
+    def test_credential_error_suppresses_ratio_risk(self):
+        """MP 自己报告采集失败时，ratio 数字不可信，不该据此报警。"""
+        view = SiteView(
+            domain="a.com",
+            ratio=0.0,
+            user_level="Power User",
+            credential_error="Cookie 已失效",
+        )
+        assert alerts.check_ratio_risk(view) == []
+
+    def test_empty_account_row_suppresses_ratio_risk(self):
+        """整行账号数据都是空的，说明从没采集成功过，0 只是默认值。"""
+        view = SiteView(domain="a.com", ratio=0.0)
+        assert alerts.check_ratio_risk(view) == []
+
+    def test_real_zero_ratio_still_reported(self):
+        """真实分享率为 0 的账号：等级和做种数是有值的，照常报警。"""
+        view = SiteView(domain="a.com", ratio=0.0, user_level="Power User", seeding=5)
+        risks = alerts.check_ratio_risk(view)
+        assert len(risks) == 1
+        assert risks[0].level is RiskLevel.CRITICAL
+        assert "0.00" in risks[0].title
+
+    def test_seeding_alone_is_enough_to_trust_ratio(self):
+        """只有做种数、没有等级，也算采集成功过。"""
+        view = SiteView(domain="a.com", ratio=0.3, seeding=2)
+        risks = alerts.check_ratio_risk(view)
+        assert len(risks) == 1
 
 
 # ---------------------------------------------------------------------- 凭据
@@ -654,6 +697,73 @@ class TestRender:
         assert "共 10 条规则" in text
         assert "全站 H&R" in text
         assert "缺关键信息" in text
+
+
+class TestIncompleteCountUnit:
+    """
+    「规则信息缺失」必须区分条目数与站点数。
+
+    一个站可能同时命中「缺字段」「预置未核对」「带适用条件」三条同类风险，
+    只报条目数会出现"42 个站里有 46 条规则缺失"这种让人困惑的数字。
+    """
+
+    def _views(self):
+        """32 个无规则站点 + 1 个有规则但缺信息、未核对、带适用条件的站点。"""
+        views = [
+            SiteView(domain=f"s{i}.com", name=f"站{i}", in_mp=True)
+            for i in range(32)
+        ]
+        views.append(SiteView(
+            domain="a.com", name="某站", in_mp=True, ratio=2.0, seeding=1,
+            rule=SiteRule(
+                domain="a.com", name="某站",
+                source=RuleSource.BUILTIN,
+                confidence=Confidence.UNVERIFIED,
+                applies_to_note="仅 ELITE 豁免",
+            ),
+        ))
+        return views
+
+    def test_stats_carry_both_entry_and_site_counts(self):
+        report = alerts.evaluate(self._views())
+        stats = report.stats
+        entries = stats["risk_by_kind"]["rule_incomplete"]
+        sites = stats["risk_sites_by_kind"]["rule_incomplete"]
+        # 条目数必然 >= 站点数，且站点数不可能超过总站数
+        assert entries >= sites
+        assert sites <= stats["sites"]
+
+    def test_same_site_produces_multiple_entries_but_one_site(self):
+        """单站点命中三条同类风险时，条目 3、站点 1。"""
+        view = SiteView(
+            domain="a.com", name="某站", in_mp=True,
+            rule=SiteRule(
+                domain="a.com", name="某站",
+                source=RuleSource.BUILTIN,
+                confidence=Confidence.UNVERIFIED,
+                applies_to_note="仅 ELITE 豁免",
+            ),
+        )
+        report = alerts.evaluate([view])
+        stats = report.stats
+        assert stats["risk_by_kind"]["rule_incomplete"] >= 2
+        assert stats["risk_sites_by_kind"]["rule_incomplete"] == 1
+
+    def test_digest_shows_site_count_when_it_differs(self):
+        report = alerts.evaluate(self._views())
+        text = render.render_digest(report)
+        assert "规则信息缺失" in text
+        assert "涉及" in text and "站" in text
+        # 不能只写条目数而让人误以为是站数
+        assert "条（涉及" in text
+
+    def test_digest_keeps_plain_unit_when_counts_match(self):
+        """条目数与站点数一致时不必写两遍，避免啰嗦。"""
+        views = [SiteView(domain=f"s{i}.com", name=f"站{i}", in_mp=True) for i in range(5)]
+        report = alerts.evaluate(views)
+        text = render.render_digest(report)
+        assert "规则信息缺失：5 站" in text
+        assert "涉及" not in text
 
     def test_site_detail_shows_confidence_warning(self):
         rule = SiteRule(domain="a.com", name="某站", hr_mode=HrMode.PARTIAL,
