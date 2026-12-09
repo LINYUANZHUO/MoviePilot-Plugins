@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>影库体检 · 视觉验收</title>
+  <style>
+    /* 这个页面只用于本地验收，不会被打进插件产物 */
+    html, body { margin: 0; padding: 0; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: 'Noto Sans SC', -apple-system, 'Microsoft YaHei', sans-serif;
+      background: #f7f5f2;
+      color: #1a1917;
+      transition: background-color 200ms;
+      /* 防止验收页自身的溢出被误判成组件的问题 */
+      overflow-x: hidden;
+    }
+    body.dark { background: #14130f; color: #f2eee6; }
+
+    /* 假宿主：模拟 MoviePilot 详情页左右留白与最大宽度 */
+    #stage { max-width: 960px; margin: 0 auto; padding: 24px 20px 64px; }
+    @media (max-width: 640px) {
+      #stage { padding: 0; }
+    }
+
+    #bar {
+      max-width: 960px; margin: 0 auto; padding: 12px 20px 0;
+      display: flex; gap: 8px; flex-wrap: wrap; align-items: center;
+      font-size: 12px;
+    }
+    #bar span { opacity: 0.5; margin-right: 4px; }
+    #bar button {
+      font: inherit; font-size: 12px; padding: 4px 10px; cursor: pointer;
+      border: 1px solid rgba(128,128,128,0.45); background: transparent;
+      color: inherit; border-radius: 2px;
+    }
+    #bar button.on { border-color: currentColor; font-weight: 700; }
+
+    /* ?debug=1 时显示实测尺寸，用来抓溢出，不靠肉眼判断 */
+    #dbg {
+      display: none; max-width: 960px; margin: 8px auto 0; padding: 6px 10px;
+      font-family: Consolas, monospace; font-size: 11px;
+      background: #ffe9a8; color: #4a3a00; white-space: pre-wrap;
+    }
+    body.debug #dbg { display: block; }
+    body.debug #dbg.bad { background: #ffb3a7; }
+  </style>
+</head>
+<body>
+  <div id="bar">
+    <span>状态</span>
+    <button data-state="ready" class="on">正常</button>
+    <button data-state="empty">空</button>
+    <button data-state="error">错误</button>
+    <button data-state="loading">加载</button>
+    <span style="margin-left:12px">主题</span>
+    <button data-theme="light" class="on">明色</button>
+    <button data-theme="dark">暗色</button>
+    <span style="margin-left:12px">视图</span>
+    <button data-view="page" class="on">详情页</button>
+    <button data-view="config">设置</button>
+  </div>
+  <div id="stage"></div>
+  <div id="dbg"></div>
+  <script type="module" src="/src/preview.js"></script>
+</body>
+</html>

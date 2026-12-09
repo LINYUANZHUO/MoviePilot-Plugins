@@ -47,3 +47,16 @@ htmlcov/
 *.log
 data/
 plugins_data/
+
+# Vue 插件的前端产物**必须提交**
+#
+# 第 9 行的 dist/ 是针对 Python 打包的忽略规则，但插件目录下的 dist/
+# 是联邦入口（remoteEntry.js）所在地——宿主 get_render_mode() 指的就是它。
+# 忽略掉等于发布一个界面空白的插件，而且不会报任何错。
+# 官方 MoviePilot-Plugins 仓库同样提交 plugins.v3/*/dist/。
+!plugins.v3/*/dist/
+!plugins.v3/*/dist/**
+
+# 前端依赖与本地验收截图不提交
+plugins.v3/*/frontend/node_modules/
+plugins.v3/*/frontend/.shots/

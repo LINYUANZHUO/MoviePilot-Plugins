@@ -21,6 +21,7 @@ MediaButler 插件在真实宿主上下文中的契约验证。
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import sys
 import types
@@ -175,7 +176,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
     assert plugin.plugin_name == "影库体检"
-    assert plugin_cls.plugin_version == "0.0.6"
+    assert plugin_cls.plugin_version == "0.0.7"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert plugin_cls.plugin_icon.endswith(".png")
@@ -197,8 +198,43 @@ def test_command_declaration(plugin_cls: type) -> None:
 
 
 def test_render_mode(plugin_cls: type) -> None:
-    """使用 Vuetify 渲染模式，无需前端产物。"""
-    assert plugin_cls.get_render_mode() == ("vuetify", None)
+    """
+    使用 Vue 联邦渲染模式，且产物目录必须真实存在。
+
+    这条断言比「字符串对得上」更重要：声明了 vue 却漏提交 dist/assets，
+    宿主会拿到一个 404 的 remoteEntry.js，界面表现为空白页而不是报错。
+    """
+    assert plugin_cls.get_render_mode() == ("vue", "dist/assets")
+    plugin_dir = Path(inspect.getfile(plugin_cls)).resolve().parent
+    remote_entry = plugin_dir / "dist" / "assets" / "remoteEntry.js"
+    assert remote_entry.is_file(), f"缺少联邦入口：{remote_entry}"
+
+
+def test_vue_mode_returns_empty_page(plugin_cls: type) -> None:
+    """
+    Vue 模式下 get_page 必须返回空列表。
+
+    宿主看到 vue 模式就不再渲染 JSON 页面；若这里仍返回 Vuetify JSON，
+    两套界面会同时存在，用户看到的是跟随主题错乱的双份内容。
+    """
+    plugin = plugin_cls()
+    plugin.init_plugin({"enabled": True})
+    assert plugin.get_page() == []
+
+
+def test_vue_mode_form_returns_empty_schema(plugin: Any) -> None:
+    """
+    Vue 模式下 get_form 必须返回「空 schema + 默认 model」。
+
+    这是官方规范里明确写的契约：schema 为空列表时宿主才会去加载联邦的
+    './Config' 组件。返回非空 schema 会被当成 JSON 表单渲染，
+    而 Vue 模式的插件通常没写完整 JSON 表单，设置页就会残缺。
+    """
+    schema, model = plugin.get_form()
+    assert schema == [], "Vue 模式下必须返回空 schema，否则宿主不会加载 Config 组件"
+    assert isinstance(model, dict) and model, "默认配置模型不能为空"
+    # 关键配置键必须都在，否则设置弹窗拿不到值
+    assert {"enabled", "cron", "window_hours", "storage_warn_percent"} <= set(model)
 
 
 def test_api_declarations(plugin: Any) -> None:
@@ -215,31 +251,24 @@ def test_api_declarations(plugin: Any) -> None:
 
 # -------------------------------------------------------------- 配置表单与落库
 def test_form_structure(plugin: Any) -> None:
-    """配置表单必须返回合法 Vuetify JSON，且每个绑定字段都有默认值。"""
+    """
+    Vue 模式下配置表单必须返回「空 schema + 完整默认 model」。
+
+    宿主的判定逻辑是：schema 为空列表时，改用联邦方式加载本插件暴露的
+    './Config' 组件渲染设置弹窗；schema 非空才当 JSON 表单处理。
+    所以这里断言的不是表单结构，而是这个「交给前端」的信号是否成立，
+    以及 model 是否足够完整供组件回填。
+    """
     form, default_config = plugin.get_form()
-    assert isinstance(form, list) and form
+    assert form == [], "Vue 模式下 get_form 必须返回空 schema，否则宿主不加载 Config 组件"
     assert isinstance(default_config, dict) and default_config
 
-    # 宿主直接把这段 JSON 吐给前端，必须可序列化
-    json.dumps(form, ensure_ascii=False)
+    # model 会被序列化后传给前端，必须可序列化
+    json.dumps(default_config, ensure_ascii=False)
 
-    models: set[str] = set()
-
-    def walk(node: Any) -> None:
-        """递归收集 props.model 绑定的字段名。"""
-        if isinstance(node, dict):
-            props = node.get("props")
-            if isinstance(props, dict) and isinstance(props.get("model"), str):
-                models.add(props["model"])
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for value in node:
-                walk(value)
-
-    walk(form)
-    assert models, "表单没有任何字段绑定 props.model"
-    assert models <= set(default_config), f"绑定字段缺默认值：{sorted(models - set(default_config))}"
+    # 设置组件要能拿到全部配置项，缺键就只能显示组件内置默认值
+    for key in ("enabled", "notify", "cron", "window_hours", "storage_warn_percent", "use_ai"):
+        assert key in default_config, f"配置模型缺键：{key}"
 
 
 def test_config_roundtrip(plugin: Any) -> None:
@@ -289,10 +318,21 @@ def test_invalid_number_config_falls_back(plugin: Any) -> None:
 
 # ------------------------------------------------------------ 页面与仪表盘渲染
 def test_detail_page(plugin: Any) -> None:
-    """详情页必须返回可序列化的 Vuetify 组件列表。"""
+    """
+    Vue 模式下详情页 JSON 必须为空，且联邦产物真的存在。
+
+    宿主看到 vue 模式就不再渲染 get_page()；如果这里还返回内容，
+    旧 JSON 与 Vue 页面会同时存在，用户看到重复或主题错乱的内容。
+    同时顺手验证 remoteEntry.js 在位——产物缺失时宿主只会显示空白。
+    """
     page = plugin.get_page()
-    assert isinstance(page, list) and page
-    json.dumps(page, ensure_ascii=False)
+    assert page == [], "Vue 模式下 get_page 必须返回空列表"
+
+    dist_path = plugin.get_render_mode()[1]
+    plugin_dir = Path(inspect.getfile(type(plugin))).resolve().parent
+    assert (plugin_dir / dist_path / "remoteEntry.js").is_file(), (
+        f"{dist_path}/remoteEntry.js 不存在，宿主会加载出一片空白"
+    )
 
 
 def test_dashboard(plugin: Any) -> None:

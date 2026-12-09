@@ -14,9 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from plugins.v3.mediabutler import MediaButler, normalize_config
 from plugins.v3.mediabutler.alerts import AlertRules, health_label, health_score
 from plugins.v3.mediabutler.models import AlertLevel, Snapshot
-from plugins.v3.mediabutler.page import DEFAULT_CONFIG, build_form, build_page
+from plugins.v3.mediabutler.page import DEFAULT_CONFIG, build_dashboard
 from plugins.v3.mediabutler.render import build_query_answer, build_summary
 
 
@@ -310,43 +311,55 @@ class TestRender:
 
 
 class TestPage:
-    """页面 JSON 结构。"""
+    """页面与配置契约（Vue 联邦模式）。"""
 
-    def test_form_is_valid_shape(self):
-        """配置页必须是 VForm 且包含启用开关。"""
-        form = build_form()
-        assert form and form[0]["component"] == "VForm"
-        models = _collect_models(form)
-        assert "enabled" in models
-        assert "cron" in models
+    @staticmethod
+    def _bare_plugin(config=None):
+        """
+        构造一个不做初始化的插件实例。
 
-    def test_form_models_exist_in_defaults(self):
-        """表单绑定的每个 model 都必须在默认配置中存在，否则保存会丢字段。"""
-        models = _collect_models(build_form())
-        missing = [m for m in models if m not in DEFAULT_CONFIG]
-        assert not missing, f"表单字段未在默认配置中定义：{missing}"
+        get_page / get_form 只读 self._config，不碰数据库与数据目录；
+        走 init_plugin 会去读 report.json，反而需要搭建一堆环境。
+        """
+        plugin = MediaButler.__new__(MediaButler)
+        plugin._config = normalize_config(config)
+        plugin._report = None
+        return plugin
+
+    def test_page_is_empty_in_vue_mode(self):
+        """Vue 模式下 get_page 必须返回空列表，详情页交给远程组件。"""
+        assert self._bare_plugin({"enabled": True}).get_page() == []
+
+    def test_form_returns_empty_schema_with_model(self):
+        """
+        Vue 模式下 get_form 必须返回「空 schema + 默认 model」。
+
+        空 schema 是宿主加载联邦 './Config' 组件的开关；
+        model 必须完整，否则设置弹窗拿不到值只能显示内置默认值。
+        """
+        schema, model = self._bare_plugin({"enabled": True, "cron": "0 6 * * *"}).get_form()
+        assert schema == []
+        assert model["cron"] == "0 6 * * *", "model 必须是用户已保存的配置，不是默认值"
+        assert "enabled" in model
 
     def test_default_config_has_all_keys(self):
         """默认配置必须覆盖所有判定相关的开关。"""
         for key in ("enabled", "notify", "cron", "use_ai", "warn_storage", "storage_warn_percent"):
             assert key in DEFAULT_CONFIG
 
-    def test_page_without_report_shows_hint(self):
-        """没有巡检记录时应提示如何开始，而不是空白页。"""
-        page = build_page(None, 0)
-        assert page and page[0]["component"] == "VAlert"
-
-    def test_page_button_calls_instance_api(self):
-        """按钮必须打到运行实例的接口上，否则虚拟分身的按钮会失效。"""
-        page = build_page(None, 0, plugin_id="MediaButler_Clone1")
-        buttons = [b for b in page if b.get("component") == "VBtn"]
-        assert buttons
-        api = buttons[0]["events"]["click"]["api"]
-        assert "MediaButler_Clone1" in api
+    def test_dashboard_without_report_shows_hint(self):
+        """没有巡检记录时仪表盘应提示，而不是空白卡片。"""
+        page = build_dashboard(None, 0)
+        assert page and "尚无巡检数据" in str(page)
 
 
 def _collect_models(nodes) -> list[str]:
-    """递归收集页面 JSON 中所有 props.model 的值。"""
+    """
+    递归收集页面 JSON 中所有 props.model 的值。
+
+    详情页已迁到 Vue 组件后，这段只用于仪表盘等剩余 JSON 结构的检查，
+    保留是为了以后新增 JSON 页面时直接可用。
+    """
     found: list[str] = []
 
     def walk(node):

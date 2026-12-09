@@ -27,7 +27,7 @@ from . import ai as ai_module
 from .alerts import AlertRules, health_label, health_score
 from .collector import build_snapshot
 from .models import Alert, Report, Snapshot
-from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
+from .page import DEFAULT_CONFIG, build_dashboard
 from .render import build_query_answer, build_rich_content, build_summary
 
 # 巡检结果在插件数据目录中的文件名
@@ -96,7 +96,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.6"
+    plugin_version = "0.0.7"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -193,6 +193,14 @@ class MediaButler(_PluginBase):
                 "auth": "bear",
                 "summary": "查询最近一次巡检结果",
             },
+            {
+                "path": "/config",
+                "endpoint": self.api_config,
+                "methods": ["GET"],
+                "auth": "bear",
+                "summary": "查询归一化后的当前配置",
+                "description": "设置弹窗在拿不到 initialConfig 时用它回填，避免把默认值当成用户配置。",
+            },
         ]
 
     def get_service(self) -> List[Dict[str, Any]]:
@@ -217,15 +225,43 @@ class MediaButler(_PluginBase):
             "kwargs": {},
         }]
 
+    @staticmethod
+    def get_render_mode() -> Tuple[str, str]:
+        """
+        声明使用 Vue 联邦组件渲染插件界面。
+
+        返回目录必须是相对插件目录、且含 ``remoteEntry.js``。
+        一旦声明 vue，宿主就不再渲染 ``get_page()`` / ``get_form()`` 返回的
+        Vuetify JSON，改为动态加载本插件 ``exposes`` 的 ``./Page`` 与 ``./Config``。
+        """
+        return "vue", "dist/assets"
+
+    def _current_config(self) -> Dict[str, Any]:
+        """
+        返回当前配置模型，供 Vue 设置组件作为 ``initialConfig`` 使用。
+
+        Vue 模式下 ``get_form()`` 只负责把配置数据交给前端，不再描述表单结构。
+        """
+        return dict(self._config)
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """返回配置页面与默认配置。"""
-        return build_form(), dict(DEFAULT_CONFIG)
+        """
+        返回配置模型。
+
+        Vue 联邦模式下必须返回「空 schema + 默认 model」：schema 为空列表时，
+        宿主才会用联邦方式加载本插件暴露的 ``./Config`` 组件来渲染设置弹窗；
+        返回非空 schema 会被当成 JSON 表单，与本插件的 Vue 界面冲突。
+        """
+        return [], self._current_config()
 
     def get_page(self) -> List[dict]:
-        """返回巡检详情页。"""
-        score = health_score(self._report.snapshot, self._report.alerts) if self._report else 0
-        threshold = float(self._config.get("storage_warn_percent") or 90)
-        return build_page(self._report, score, self.__class__.__name__, threshold)
+        """
+        返回详情页 JSON。
+
+        Vue 模式下详情页由远程 ``Page`` 组件自行通过插件 API 取数，
+        这里必须返回空列表，否则宿主会拿旧 JSON 覆盖掉 Vue 页面。
+        """
+        return []
 
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         """声明一个仪表盘卡片。"""
@@ -393,6 +429,20 @@ class MediaButler(_PluginBase):
                 "status": health_label(score),
                 "report": self._report.model_dump(mode="json"),
             },
+        }
+
+    def api_config(self) -> Dict[str, Any]:
+        """
+        返回归一化后的当前配置，供 Vue 设置组件回填。
+
+        ``get_form()`` 已经带了 model，但设置弹窗在部分宿主版本里拿到的
+        ``initialConfig`` 可能是空对象。此处给前端一个可回退的取值来源，
+        保证弹窗里显示的是用户真实配置而不是组件内置默认值。
+        """
+        return {
+            "success": True,
+            "message": "ok",
+            "data": {"config": self._current_config()},
         }
 
     async def async_query_text(self, scope: str = "overview") -> str:

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>窄屏验收台</title>
+  <style>
+    /*
+     * Chrome 的 --window-size 最小约 500px，无法直接截 390px 视口。
+     * iframe 有自己的 viewport，媒体查询按 iframe 宽度生效，
+     * 所以用它套一个真实窄屏窗口。纯验收工具，不进产物。
+     */
+    html, body { margin: 0; padding: 0; background: #888; }
+    iframe { display: block; border: 0; background: #fff; }
+  </style>
+</head>
+<body>
+  <iframe id="f"></iframe>
+  <script>
+    const p = new URLSearchParams(location.search)
+    const w = Number(p.get('w') || 390)
+    const h = Number(p.get('h') || 1300)
+    const f = document.getElementById('f')
+    f.width = w
+    f.height = h
+    // 把验收参数透传给内部的 preview.html
+    const inner = new URLSearchParams(p)
+    inner.delete('w')
+    inner.delete('h')
+    f.src = '/preview.html?' + inner.toString()
+  </script>
+</body>
+</html>
