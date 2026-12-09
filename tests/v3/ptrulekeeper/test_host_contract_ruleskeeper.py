@@ -329,6 +329,98 @@ class TestNotify:
         assert "规则库摘要" in enabled_plugin.sent[-1]["title"]
 
 
+class TestDigestCooldown:
+    """
+    摘要必须有冷却，否则一次恰好同时到点的操作会推出一串重复消息。
+
+    真实事故：12:44:58、12:44:59、12:45:05、12:45:06 各发一次，四个独立 trace ID，
+    消息表留了 5 条同标题记录。触发源有三个且互不知情——页面按钮连点、
+    定时任务到点、插件重载时重新注册 service。
+
+    这不能用 `_undeduped` 解决：那个机制按 `dedupe_key` 逐条比对具体风险项，
+    摘要不针对任何单项，没有 key 可比。
+    """
+
+    def test_second_send_within_cooldown_is_skipped(self, enabled_plugin):
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        assert enabled_plugin.send_digest() is True
+        assert enabled_plugin.send_digest() is False
+        assert len(enabled_plugin.sent) == 1, "冷却期内不该发出第二条"
+
+    def test_cooldown_survives_plugin_reload(self, enabled_plugin):
+        """
+        冷却状态必须落盘。
+
+        插件重载本身就会重新注册 service，正是最容易触发重复发送的时刻——
+        如果冷却只存在内存里，每次重载都会把它清零，等于在最需要的时候失效。
+        """
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        assert enabled_plugin.send_digest() is True
+
+        # 模拟宿主重新加载插件：同一份存储，新实例
+        reloaded = PTRuleKeeper()
+        reloaded._store = enabled_plugin._store  # noqa: SLF001 - 复用同一份数据
+        reloaded.init_plugin({"enabled": True, "notify": True})
+        assert reloaded.send_digest() is False
+
+    def test_send_allowed_after_cooldown_expires(self, enabled_plugin, monkeypatch):
+        """冷却过期后可以再发——不能一次发送就永久锁死。"""
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        assert enabled_plugin.send_digest() is True
+
+        meta = enabled_plugin._rules_store.load_meta()
+        meta["last_digest_at"] = "2020-01-01 00:00:00"
+        enabled_plugin._rules_store.save_meta(meta)
+
+        assert enabled_plugin.send_digest() is True
+        assert len(enabled_plugin.sent) == 2
+
+    def test_broken_timestamp_does_not_block_sending(self, enabled_plugin):
+        """时间戳被写坏时要放行，宁可多发一次也不能永久发不出。"""
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        meta = enabled_plugin._rules_store.load_meta()
+        meta["last_digest_at"] = "not-a-date"
+        enabled_plugin._rules_store.save_meta(meta)
+        assert enabled_plugin.send_digest() is True
+
+    def test_clock_rollback_does_not_block_sending(self, enabled_plugin):
+        """
+        系统时间被调早时不能把摘要功能锁死。
+
+        若按公式算，``elapsed`` 为负会让冷却剩余时间大于冷却总长，
+        且要等到时间追上来才解除——实际上等于永久禁用。
+        """
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        meta = enabled_plugin._rules_store.load_meta()
+        meta["last_digest_at"] = "2099-01-01 00:00:00"
+        enabled_plugin._rules_store.save_meta(meta)
+        assert enabled_plugin._digest_cooldown_remaining() == 0.0
+        assert enabled_plugin.send_digest() is True
+
+    def test_api_reports_cooldown_not_as_config_error(self, enabled_plugin):
+        """
+        冷却跳过要在页面上说清楚"刚才已发过"，不能报成配置有误。
+
+        报"摘要未发送：插件未启用或通知未开启"会让用户去翻配置，
+        而实际上什么都没坏。
+        """
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        assert enabled_plugin.api_digest()["success"] is True
+
+        body = enabled_plugin.api_digest()
+        assert body["success"] is True, "冷却不是失败，是正常的跳过"
+        assert body["data"]["skipped"] is True
+        assert "秒后再试" in body["message"]
+        assert set(body.keys()) == {"success", "message", "data"}
+
+    def test_success_logged(self, enabled_plugin, caplog):
+        """成功发送要留日志——以前成功路径无日志，只能靠宿主日志反推。"""
+        enabled_plugin.init_plugin({"enabled": True, "notify": True})
+        with caplog.at_level("INFO"):
+            enabled_plugin.send_digest()
+        assert any("已发送规则库摘要" in record.message for record in caplog.records)
+
+
 # ---------------------------------------------------------------------- 单站补充信息
 
 

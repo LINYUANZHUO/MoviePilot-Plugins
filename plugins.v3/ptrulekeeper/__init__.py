@@ -84,6 +84,14 @@ def _fail(message: str = "", data: Any = None) -> Dict[str, Any]:
 # 通知去重状态里保留多少天。太短会导致重复提醒，太长会让状态文件膨胀。
 DEDUPE_KEEP_DAYS = 30
 
+# 规则库摘要的发送冷却（秒）。
+#
+# 这个数字不是随手取的。真实事故里同一份摘要在 8 秒内发了 4 次，触发源有三个
+# 且互不知情：页面按钮被连点、定时任务恰好到点、插件重载时重新注册 service。
+# 90 秒足以盖住这类"同一瞬间的多余调用"，又远小于任何有意义的摘要周期
+# （配置里最小口径是每小时一次），不会误伤正常使用。
+DIGEST_COOLDOWN_SECONDS = 90
+
 
 # ---------------------------------------------------------------------- 智能助手取数
 
@@ -347,10 +355,23 @@ class PTRuleKeeper(_PluginBase):
         })
 
     def api_digest(self) -> Dict[str, Any]:
-        """手动发送摘要。"""
+        """
+        手动发送摘要。
+
+        冷却期内返回的提示必须写清「刚才已经发过、不是配置问题」——否则用户看到
+        失败提示会去翻配置，而实际上什么都没坏。
+        """
+        remaining = self._digest_cooldown_remaining()
+        if remaining > 0:
+            return _ok(
+                f"刚刚已发送过摘要，请 {remaining:.0f} 秒后再试。"
+                "这是防止连点重复推送，不是故障。",
+                {"skipped": True, "cooldown_remaining": round(remaining, 1)},
+            )
+
         sent = self.send_digest()
         if sent:
-            return _ok("摘要已发送")
+            return _ok("摘要已发送", {"skipped": False})
         return _fail("摘要未发送：插件未启用或通知未开启")
 
     def api_export(self) -> Dict[str, Any]:
@@ -488,29 +509,96 @@ class PTRuleKeeper(_PluginBase):
         """
         发送规则库摘要。
 
-        :return: 是否成功发送
+        ## 为什么要做冷却
+
+        摘要的触发源有三个，彼此不知情：页面按钮、定时任务、插件重载时重新注册
+        service。实测过一次 8 秒内发出 4 份完全相同的摘要（4 个独立 trace ID），
+        消息表里也留了 5 条同标题记录。
+
+        这不能用 ``_undeduped`` 解决：那套机制是按 ``dedupe_key`` 逐条比对的，
+        摘要不针对具体风险项，没有 key 可比。摘要本身是"整库快照"，重复发送的
+        危害也不是刷屏，而是让用户无法判断哪一份是权威的——尤其当两次之间规则
+        有改动时，看的人会以为改了两次。
+
+        所以按时间冷却：``DIGEST_COOLDOWN_SECONDS`` 内只允许发一次。
+        时间戳落盘而非存内存，否则每次插件重载（记住：重载本身就会再注册一次
+        service）都会把冷却清零，正是需要它生效的时候失效。
+
+        :return: 是否成功发送（冷却跳过也算 False，因为确实没发）
         """
         if not self._enabled:
             return False
         if not self._config.get("notify"):
             logger.info("PT 规则助手：通知未开启，跳过摘要")
             return False
+
+        skipped = self._digest_cooldown_remaining()
+        if skipped > 0:
+            logger.info(
+                f"PT 规则助手：刚刚已发送过摘要，{skipped:.0f} 秒内不重复发送，本次跳过"
+            )
+            return False
+
         try:
             if self._report is None:
                 self._refresh()
             report = self._report
             if report is None:
                 return False
-            text = render_digest(report, self._current_stats())
-            self.post_message(
-                mtype=self._message_type(),
-                title=f"PT 规则助手｜规则库摘要（{self._current_stats().get('total', 0)} 条）",
-                text=text,
-            )
+            stats = self._current_stats()
+            text = render_digest(report, stats)
+            title = f"PT 规则助手｜规则库摘要（{stats.get('total', 0)} 条）"
+            self.post_message(mtype=self._message_type(), title=title, text=text)
+            # 成功路径以前完全没有日志，排障时只能靠宿主日志反推是哪一条消息，
+            # 分不清是这次调用发的还是上一次的重复。记一条便于对账。
+            logger.info(f"PT 规则助手：已发送规则库摘要《{title}》，正文 {len(text)} 字")
+            self._mark_digest_sent()
             return True
         except Exception as err:  # noqa: BLE001
             logger.error(f"PT 规则助手：发送摘要失败：{type(err).__name__}: {err}")
             return False
+
+    def _digest_cooldown_remaining(self) -> float:
+        """
+        距离上次成功发送摘要还差多少秒。
+
+        返回 0 表示可以发送；读取失败也按"可以发送"处理——宁可多发一次，
+        也不能因为状态文件损坏就永久发不出摘要。
+
+        :return: 剩余冷却秒数，非负
+        """
+        if self._rules_store is None:
+            return 0.0
+        try:
+            meta = self._rules_store.load_meta()
+            stamp = str(meta.get("last_digest_at") or "").strip()
+            if not stamp:
+                return 0.0
+            last = datetime.strptime(stamp[:19], "%Y-%m-%d %H:%M:%S")
+            elapsed = (datetime.now() - last).total_seconds()
+            # 时钟回拨（系统时间被改早）会让 elapsed 变成负数。此时若按公式算，
+            # 冷却会一直生效到时间追上，等于把摘要功能锁死。视为"很久以前"。
+            if elapsed < 0:
+                return 0.0
+            return max(0.0, DIGEST_COOLDOWN_SECONDS - elapsed)
+        except ValueError:
+            # 时间戳格式坏掉：当作没发过，别让一次坏数据卡住功能
+            return 0.0
+        except Exception as err:  # noqa: BLE001
+            logger.debug(f"PT 规则助手：读取摘要冷却状态失败：{err}")
+            return 0.0
+
+    def _mark_digest_sent(self) -> None:
+        """记下摘要发送时间，供下次冷却判断。"""
+        if self._rules_store is None:
+            return
+        try:
+            meta = self._rules_store.load_meta()
+            meta["last_digest_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._rules_store.save_meta(meta)
+        except Exception as err:  # noqa: BLE001
+            # 记不下来只影响冷却，不该让已经成功的发送变成失败
+            logger.debug(f"PT 规则助手：记录摘要发送时间失败：{err}")
 
     def _refresh(self) -> Report:
         """

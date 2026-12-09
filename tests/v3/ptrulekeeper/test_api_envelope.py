@@ -149,6 +149,8 @@ def _make_plugin(**overrides):
         "_report": None,
         "_refresh": lambda: None,
         "send_digest": lambda: False,
+        # api_digest 先查冷却再决定发不发，替身必须能回答这个问题
+        "_digest_cooldown_remaining": lambda: 0.0,
         "_user_rules": lambda: ({}, []),
         "_current_stats": lambda: {},
         # get_api 会引用这些名字做端点绑定，替身必须存在
