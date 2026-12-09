@@ -34,8 +34,9 @@ SYSTEM_PROMPT = (
 
 PROMPT_TEMPLATE = (
     "以下是 MoviePilot 的一次巡检结果，请输出一段不超过 120 字的中文解读：\n"
-    "先用一句话总结整体状况，然后按优先级列出最值得处理的 1-3 件事；"
-    "如果没有异常就说明运行正常。不要使用标题、表格或代码块，不要复述全部数字。\n\n"
+    "先用一句话总结整体状况，然后按优先级列出最值得处理的 1-3 件事。"
+    "不要使用标题、表格或代码块，不要复述全部数字。\n"
+    "{situation}\n"
     "<data>\n{payload}\n</data>"
 )
 
@@ -87,6 +88,37 @@ def _payload(snapshot: Snapshot, alerts: List[Alert], score: int) -> str:
     if snapshot.errors:
         lines.append("采集提示: " + " / ".join(snapshot.errors[:3]))
     return "\n".join(lines)
+
+
+def _situation(snapshot: Snapshot, alerts: List[Alert]) -> str:
+    """
+    本次巡检的情境说明，用于消解提示语之间的冲突。
+
+    模板里原本固定写着「没有异常就说明运行正常」，但数据缺失时这句话是错的：
+    页面上的可信度提示会说「结论可能建立在缺失数据上」，AI 若照模板答
+    「运行正常」，两条并排出现就是自相矛盾。
+
+    因此把「该怎么总结」交给这一个函数决定，模板不再自己下结论。
+    这一段放在 <data> 之外：它描述的是这批数据可不可信，属于对输入的元信息，
+    不该被模型当成待分析的业务数据。
+
+    :param snapshot: 采集快照
+    :param alerts: 已判定的告警
+    :return: 情境说明文本
+    """
+    empty = (snapshot.subscribe_total == 0 and snapshot.transfer_recent == 0
+             and snapshot.download_recent == 0)
+    if empty and not snapshot.errors:
+        return (
+            "【重要】本次采集的订阅、整理、下载三项全为 0，而最近入库时间较早。"
+            "这通常意味着数据查询没有生效，而不是系统真的无事发生。"
+            "所以不要说「运行正常」，必须先点明数据可能不完整、结论仅供参考，"
+            "再说明仅凭现有数据能确定的问题（例如磁盘余量）。"
+        )
+    has_issue = any(a.level in (AlertLevel.CRITICAL, AlertLevel.WARNING) for a in alerts)
+    if not has_issue and not snapshot.errors:
+        return "本次没有需要处理的异常，直接说明运行正常即可。"
+    return ""
 
 
 async def _ask(prompt: str) -> Optional[str]:
@@ -157,7 +189,10 @@ def summarize(snapshot: Snapshot, alerts: List[Alert], score: int) -> Optional[s
     has_real_issue = any(a.level in (AlertLevel.CRITICAL, AlertLevel.WARNING) for a in alerts)
     if not has_real_issue and not snapshot.errors:
         return None
-    prompt = PROMPT_TEMPLATE.format(payload=_payload(snapshot, alerts, score))
+    prompt = PROMPT_TEMPLATE.format(
+        payload=_payload(snapshot, alerts, score),
+        situation=_situation(snapshot, alerts),
+    )
     try:
         return _run_sync(_ask(prompt))
     except Exception as err:  # noqa: BLE001

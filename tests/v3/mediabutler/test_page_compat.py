@@ -364,3 +364,94 @@ class TestNoDuplicatedNumbers:
         page = build_page(self._report([]), 75)
         dumped = str(page)
         assert "storage_low" not in dumped
+
+
+class TestFirstScreenCompact:
+    """
+    首屏不能被说明性内容占满。
+
+    真实截图的教训：结论卡 + 数据可信度提示 + AI 解读三段通栏横幅合计 388px，
+    而可用高度约 600px。用户打开详情页想知道「有几件事要做」，结果先读完了
+    两段「为什么数据可能不准」，异常列表一个字没露出来。
+    """
+
+    def _incomplete_snapshot(self):
+        """复刻截图那一次的数据：订阅/整理/下载全 0。"""
+        return _make_snapshot(
+            subscribe_total=0, subscribe_active=0, subscribe_missing=0,
+            missing_episodes=0, download_recent=0, transfer_recent=0,
+            transfer_success_rate=None, latest_transfer_at="2026-11-30 10:36:04",
+            idle_hours=219.1,
+            storages=[_storage("qb_3 / /qb_3", 100.0, 0.0, 926.9, True, device="2049:3")],
+        )
+
+    def test_ai_summary_collapsed_into_panel(self):
+        """AI 的长段正文折进面板，只留第一句作标题，不铺成通栏横幅。"""
+        from plugins.v3.mediabutler.models import Report
+
+        report = Report(
+            snapshot=_make_snapshot(),
+            alerts=[],
+            summary="",
+            ai_summary=(
+                "整体运行基本正常，但存储空间已严重紧张，健康分75。"
+                "优先处理：一是立即清理或扩容已满的 qb_3；二是空间恢复前暂停新下载。"
+            ),
+        )
+        page = build_page(report, 75)
+        ai_blocks = [n for n in page if "AI 解读" in str(n)]
+        assert ai_blocks, "AI 解读不该消失"
+        # 必须是折叠面板而不是 VAlert 通栏
+        assert ai_blocks[0]["component"] == "VExpansionPanels"
+        # 标题只承载第一句，细节在展开内容里
+        dumped = str(ai_blocks[0])
+        assert "整体运行基本正常" in dumped
+        assert "暂停新下载" in dumped
+
+    def test_incomplete_data_hides_zero_facts(self):
+        """数据不可信时不再逐项铺开三行全 0 的参考值。"""
+        page = build_page(_make_report(snapshot=self._incomplete_snapshot()), 75)
+        dumped = str(page)
+        assert "订阅 0 个 · 进行中 0 个" not in dumped
+        assert "数据为空" in dumped
+
+    def test_normal_data_still_shows_facts(self):
+        """数据正常时参考值照常展示，不能因为压缩首屏把有用信息也吞掉。"""
+        page = build_page(_make_report(), 88)
+        dumped = str(page)
+        assert "订阅 42 个" in dumped
+        assert "成功率" in dumped
+
+    def test_warning_and_ai_do_not_contradict(self):
+        """
+        可信度提示与 AI 解读不能一个说「数据缺失」一个说「运行正常」。
+
+        两条并排出现时，用户会不知道该信哪个。修法是让 AI 也拿到
+        「数据不完整」这个信号，而不是指望它自己从全 0 的数字里猜出来。
+        """
+        from plugins.v3.mediabutler.ai import _situation
+
+        snapshot = self._incomplete_snapshot()
+        situation = _situation(snapshot, [])
+        assert situation, "数据不完整时必须给模型情境说明"
+        assert "不要说「运行正常」" in situation
+
+    def test_prompt_has_no_conflicting_instruction(self):
+        """
+        模板不能自己写着「没异常就说运行正常」，又靠另一句去否定它。
+
+        两句并存的 prompt 会让模型在「照模板」和「照告知」之间摇摆，
+        所以结论交给 _situation 一处决定。
+        """
+        from plugins.v3.mediabutler.ai import PROMPT_TEMPLATE
+
+        assert "如果没有异常就说明运行正常" not in PROMPT_TEMPLATE
+        assert "{situation}" in PROMPT_TEMPLATE
+
+    def test_no_contradiction_prompt_when_data_ok(self):
+        """数据正常且有异常时不必插入情境说明，模型照常分析即可。"""
+        from plugins.v3.mediabutler.ai import _situation
+
+        alert = Alert(kind=AlertKind.STORAGE_LOW, level=AlertLevel.CRITICAL,
+                      title="磁盘不足", detail="qb_3", dedupe_key="storage_low")
+        assert _situation(_make_snapshot(), [alert]) == ""

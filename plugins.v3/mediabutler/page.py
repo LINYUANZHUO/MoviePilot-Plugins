@@ -392,20 +392,84 @@ def _alert_panels(alerts: List[Alert], storage_table_below: bool = False) -> dic
     }
 
 
+def _ai_panel(summary: str) -> dict:
+    """
+    生成 AI 解读折叠面板。
+
+    AI 的输出通常 100 字以上，且在做「复述 + 排序」——它说的异常下面列表里都有。
+    直接铺成通栏横幅会把首屏占满，用户还没看到「有几件事要做」就先读了一段分析。
+    折进面板后，标题给一句摘要（第一句），细节想看再展开。
+
+    :param summary: 模型输出的一段文字
+    :return: VExpansionPanels 配置
+    """
+    text = (summary or "").strip()
+    # 取第一句作标题：模型的输出格式就是「先一句话总结，再列建议」
+    head = text.split("。")[0].strip()
+    if head and not head.endswith(("。", "！", "？")):
+        head += "。"
+    # 第一句就是全部内容时不必再折叠，避免「展开后发现没东西」
+    rest = text[len(head):].strip() if head and text.startswith(head) else ""
+    if not rest:
+        return {
+            "component": "VAlert",
+            "props": {
+                "type": "info", "variant": "tonal", "density": "compact",
+                "class": "mb-2", "title": "AI 解读", "text": text,
+            },
+        }
+    return {
+        "component": "VExpansionPanels",
+        "props": {"variant": "accordion", "class": "mb-2"},
+        "content": [{
+            "component": "VExpansionPanel",
+            "content": [
+                {
+                    "component": "VExpansionPanelTitle",
+                    "content": [{
+                        "component": "span",
+                        "props": {"class": "text-body-2"},
+                        "text": f"AI 解读：{head}",
+                    }],
+                },
+                {
+                    "component": "VExpansionPanelText",
+                    "content": [{
+                        "component": "div",
+                        "props": {"class": "text-body-2"},
+                        "text": rest,
+                    }],
+                },
+            ],
+        }],
+    }
+
+
+def data_is_incomplete(snapshot: Snapshot) -> bool:
+    """
+    判断这次采集是否明显缺数据。
+
+    订阅、整理、下载同时为 0 但最近入库在很久以前，通常意味着数据查询没生效
+    （见 README「已知边界」中的 DataQueryService）。AI 解读同样依赖这个判断，
+    否则会出现「提示条说数据不可信、AI 却说一切正常」的自相矛盾。
+
+    :param snapshot: 采集快照
+    :return: 数据是否明显不完整
+    """
+    return (snapshot.subscribe_total == 0 and snapshot.transfer_recent == 0
+            and snapshot.download_recent == 0 and not snapshot.errors)
+
+
 def _data_trust_notice(snapshot: Snapshot) -> Optional[dict]:
     """
     数据不完整时的可信度提示。
 
-    订阅、整理、下载同时为 0 但最近入库在很久以前，通常意味着数据查询没生效
-    （见 README「已知边界」中的 DataQueryService），此时健康分偏高会误导用户，
-    因此单独给出提示而不是让它混在异常列表里。
+    不完整时健康分偏高会误导用户，因此单独给出提示而不是让它混在异常列表里。
 
     :param snapshot: 采集快照
     :return: VAlert 配置，数据可信时返回 None
     """
-    empty = (snapshot.subscribe_total == 0 and snapshot.transfer_recent == 0
-             and snapshot.download_recent == 0)
-    if not empty or snapshot.errors:
+    if not data_is_incomplete(snapshot):
         return None
     lines = ["订阅、整理、下载三项均为 0，而最近入库时间较早，本次结论可能建立在缺失数据上。"]
     if snapshot.idle_hours is None:
@@ -418,7 +482,7 @@ def _data_trust_notice(snapshot: Snapshot) -> Optional[dict]:
             "type": "warning",
             "variant": "tonal",
             "density": "compact",
-            "class": "mb-3",
+            "class": "mb-2",
             "title": "本次数据可能不完整",
             "text": " ".join(lines),
         },
@@ -452,11 +516,44 @@ def build_page(report: Optional[Report], score: int,
 
     snapshot = report.snapshot
     blocks: List[dict] = []
+    # 数据不可信时，参考值不再逐项铺开——三行全 0 的数字既占地方又误导，
+    # 降级成一行说明，把首屏留给真正能确定的信息
+    incomplete = data_is_incomplete(snapshot)
 
     # 结论卡：健康分是唯一主锚点，其余数字退为参考值
+    if incomplete:
+        facts: dict = {
+            "component": "div",
+            "props": {"class": "text-caption"},
+            "text": f"采集于 {snapshot.collected_at}"
+                    + (f" · 最近入库 {snapshot.latest_transfer_at}" if snapshot.latest_transfer_at else "")
+                    + " · 订阅/整理/下载数据为空，明细见下方说明",
+        }
+    else:
+        facts = _row(
+            _col([{
+                "component": "div",
+                "props": {"class": "text-body-2"},
+                "text": f"订阅 {snapshot.subscribe_total} 个 · 进行中 {snapshot.subscribe_active} 个"
+                        f" · 缺 {snapshot.missing_episodes} 集",
+            }, {
+                "component": "div",
+                "props": {"class": "text-body-2"},
+                "text": f"窗口内整理 {snapshot.transfer_recent} 次"
+                        + (f" · 成功率 {snapshot.transfer_success_rate}%"
+                           if snapshot.transfer_success_rate is not None else " · 成功率无记录")
+                        + f" · 下载 {snapshot.download_recent} 条",
+            }, {
+                "component": "div",
+                "props": {"class": "text-caption mt-1"},
+                "text": f"采集时间 {snapshot.collected_at}"
+                        + (f" · 最近入库 {snapshot.latest_transfer_at}" if snapshot.latest_transfer_at else ""),
+            }], cols=12, md=8),
+        )
+
     blocks.append({
         "component": "VCard",
-        "props": {"variant": "tonal", "color": _score_color(score), "class": "mb-3"},
+        "props": {"variant": "tonal", "color": _score_color(score), "class": "mb-2"},
         "content": [{
             "component": "VCardText",
             "content": [
@@ -470,27 +567,8 @@ def build_page(report: Optional[Report], score: int,
                         "props": {"class": "text-body-2"},
                         "text": health_label(score),
                     }], cols=12, md=4),
-                    _col([{
-                        "component": "div",
-                        "props": {"class": "text-body-2"},
-                        # 为 0 的项弱化：0 不是错，但也不该和真实数据抢注意力
-                        "text": f"订阅 {snapshot.subscribe_total} 个 · 进行中 {snapshot.subscribe_active} 个"
-                                f" · 缺 {snapshot.missing_episodes} 集",
-                    }, {
-                        "component": "div",
-                        "props": {"class": "text-body-2"},
-                        "text": f"窗口内整理 {snapshot.transfer_recent} 次"
-                                + (f" · 成功率 {snapshot.transfer_success_rate}%"
-                                   if snapshot.transfer_success_rate is not None else " · 成功率无记录")
-                                + f" · 下载 {snapshot.download_recent} 条",
-                    }], cols=12, md=8),
+                    facts,
                 ),
-                {
-                    "component": "div",
-                    "props": {"class": "text-caption mt-2"},
-                    "text": f"采集时间 {snapshot.collected_at}"
-                            + (f" · 最近入库 {snapshot.latest_transfer_at}" if snapshot.latest_transfer_at else ""),
-                },
             ],
         }],
     })
@@ -500,17 +578,7 @@ def build_page(report: Optional[Report], score: int,
         blocks.append(trust)
 
     if report.ai_summary:
-        blocks.append({
-            "component": "VAlert",
-            "props": {
-                "type": "info",
-                "variant": "tonal",
-                "density": "compact",
-                "class": "mb-3",
-                "title": "AI 解读",
-                "text": report.ai_summary,
-            },
-        })
+        blocks.append(_ai_panel(report.ai_summary))
 
     if snapshot.errors:
         blocks.append({
