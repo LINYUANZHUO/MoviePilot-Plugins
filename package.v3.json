@@ -1,9 +1,9 @@
 {
   "MediaButler": {
-    "name": "媒体管家",
+    "name": "影库体检",
     "description": "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按严重程度推送日报，并支持智能助手自然语言查询。只读取宿主数据，不改动任何媒体文件。",
     "labels": "工具,通知,智能助手",
-    "version": "0.02",
+    "version": "0.03",
     "icon": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/icons/MoviePilot_A.png",
     "author": "LINYUANZHUO",
     "level": 1,
@@ -11,7 +11,8 @@
     "plugin_readme": "https://raw.githubusercontent.com/LINYUANZHUO/MoviePilot-Plugins/main/plugins.v3/mediabutler/README.md",
     "history": {
       "v0.01": "首个版本：定时巡检订阅停滞与缺集、整理失败与反复失败、媒体服务器与下载器连通性、本地磁盘余量；输出 0-100 健康分；可选 AI 解读并支持富文本通知；提供详情页、仪表盘与本插件远程命令；注册智能助手只读查询工具，支持按概览、异常、存储三种范围回答。",
-      "v0.02": "修复详情页按钮报「服务器返回了无效响应」：接口返回缺少 data 键，不符合宿主统一的 success / message / data 三键约定，前端判为无效响应。「立即巡检」与「查看报告」两个按钮恢复可用。"
+      "v0.02": "修复详情页按钮报「服务器返回了无效响应」：接口返回缺少 data 键，不符合宿主统一的 success / message / data 三键约定，前端判为无效响应。「立即巡检」与「查看报告」两个按钮恢复可用。",
+      "v0.03": "插件更名为「影库体检」，标题回到它真正交付的东西：一个 0-100 的健康分与按严重程度排序的体检结论。插件 ID、远程命令、配置键与数据目录均保持不变，已安装用户升级后无感知，历史体检结果照常读取。"
     }
   },
   "PTRuleKeeper": {

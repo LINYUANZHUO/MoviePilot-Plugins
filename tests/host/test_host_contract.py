@@ -174,8 +174,8 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 # ---------------------------------------------------------------- 元数据与接口
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
-    assert plugin.plugin_name == "媒体管家"
-    assert plugin_cls.plugin_version == "0.02"
+    assert plugin.plugin_name == "影库体检"
+    assert plugin_cls.plugin_version == "0.03"
     # 宿主图标库实际文件名是小写 p 的 Moviepilot_A.png，Linux 下大小写敏感
     assert plugin_cls.plugin_icon == "Moviepilot_A.png"
     assert plugin_cls.plugin_config_prefix == "mediabutler_"

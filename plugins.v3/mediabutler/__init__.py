@@ -1,5 +1,5 @@
 """
-媒体管家（MediaButler）：家庭影音系统的健康巡检与播报。
+影库体检（MediaButler）：家庭影音系统的健康巡检与播报。
 
 三件事：
 
@@ -91,12 +91,12 @@ def normalize_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 class MediaButler(_PluginBase):
-    """媒体管家插件主类：管理配置、定时巡检、通知推送、详情页与查询接口。"""
+    """影库体检插件主类：管理配置、定时巡检、通知推送、详情页与查询接口。"""
 
-    plugin_name = "媒体管家"
+    plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "0.02"
+    plugin_version = "0.03"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "LINYUANZHUO"
     author_url = "https://github.com/LINYUANZHUO/MoviePilot-Plugins"
@@ -133,7 +133,7 @@ class MediaButler(_PluginBase):
             self._lock = threading.Lock()
         self._report = self._load_report()
         logger.info(
-            f"媒体管家：{'已启用' if self._enabled else '未启用'}"
+            f"影库体检：{'已启用' if self._enabled else '未启用'}"
             f"，巡检周期 {self._config['cron']}，窗口 {self._config['window_hours']} 小时"
         )
 
@@ -147,7 +147,7 @@ class MediaButler(_PluginBase):
         return [{
             "cmd": "/media_butler",
             "event": EventType.PluginAction,
-            "desc": "媒体管家巡检",
+            "desc": "影库体检",
             "category": "插件命令",
             "data": {"action": "media_butler_run"},
         }]
@@ -163,14 +163,14 @@ class MediaButler(_PluginBase):
         if data.get("action") != "media_butler_run":
             return
         if not self._enabled:
-            logger.info("媒体管家：插件未启用，忽略远程命令")
+            logger.info("影库体检：插件未启用，忽略远程命令")
             return
         report = self.inspect(notify=True)
         if report is None:
             self.post_message(
                 channel=data.get("channel"),
                 mtype=MessageType.Plugin,
-                title="媒体管家",
+                title="影库体检",
                 text="已有巡检正在进行，请稍后再试。",
                 userid=data.get("user"),
             )
@@ -207,11 +207,11 @@ class MediaButler(_PluginBase):
 
             trigger = CronTrigger.from_crontab(cron)
         except Exception as err:  # noqa: BLE001 - 表达式非法时不应让插件加载失败
-            logger.error(f"媒体管家：巡检周期表达式无效（{cron}）：{err}")
+            logger.error(f"影库体检：巡检周期表达式无效（{cron}）：{err}")
             return []
         return [{
             "id": f"{self.__class__.__name__}.{SERVICE_ID}",
-            "name": "媒体管家巡检",
+            "name": "影库体检",
             "trigger": trigger,
             "func": self.inspect,
             "kwargs": {},
@@ -228,7 +228,7 @@ class MediaButler(_PluginBase):
 
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         """声明一个仪表盘卡片。"""
-        return [{"key": "main", "name": "媒体管家"}]
+        return [{"key": "main", "name": "影库体检"}]
 
     def get_dashboard(self, key: str, **kwargs: Any
                       ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
@@ -249,7 +249,7 @@ class MediaButler(_PluginBase):
 
             return build_agent_tools(self.__class__.__name__)
         except Exception as err:  # noqa: BLE001 - 宿主未提供智能助手时不注册
-            logger.debug(f"媒体管家：智能助手工具不可用：{err}")
+            logger.debug(f"影库体检：智能助手工具不可用：{err}")
             return []
 
     def stop_service(self) -> None:
@@ -269,11 +269,11 @@ class MediaButler(_PluginBase):
         """
         lock = self._lock
         if lock is None or not lock.acquire(blocking=False):
-            logger.info("媒体管家：已有巡检正在进行，跳过本次触发")
+            logger.info("影库体检：已有巡检正在进行，跳过本次触发")
             return None
         try:
             self._running = True
-            logger.info("媒体管家：开始巡检")
+            logger.info("影库体检：开始巡检")
             snapshot = build_snapshot(
                 window_hours=self._config["window_hours"],
                 low_percent=float(self._config["storage_warn_percent"]),
@@ -291,7 +291,7 @@ class MediaButler(_PluginBase):
             )
             self._report = report
             self._save_report(report)
-            logger.info(f"媒体管家：巡检完成，健康分 {score}，异常 {len(alerts)} 项")
+            logger.info(f"影库体检：巡检完成，健康分 {score}，异常 {len(alerts)} 项")
 
             should_notify = self._config["notify"] if notify is None else bool(notify)
             if should_notify:
@@ -299,10 +299,10 @@ class MediaButler(_PluginBase):
                 if notify is True or not self._config["only_when_abnormal"] or alerts:
                     self._push(report, score)
                 else:
-                    logger.info("媒体管家：本次巡检无异常，按配置跳过通知")
+                    logger.info("影库体检：本次巡检无异常，按配置跳过通知")
             return report
         except Exception as err:  # noqa: BLE001 - 巡检异常不能让调度器中断
-            logger.error(f"媒体管家：巡检失败：{type(err).__name__}: {err}", exc_info=True)
+            logger.error(f"影库体检：巡检失败：{type(err).__name__}: {err}", exc_info=True)
             return None
         finally:
             self._running = False
@@ -311,7 +311,7 @@ class MediaButler(_PluginBase):
     def _push(self, report: Report, score: int) -> None:
         """推送巡检结果；富文本不可用或渠道不支持时自动回退纯文本。"""
         try:
-            title = "媒体管家巡检"
+            title = "影库体检"
             if self._config["score_emoji"]:
                 worst = report.alerts[0].level.value if report.alerts else ""
                 title = f"{_STATUS_EMOJI.get(worst, '✅')} {title}"
@@ -329,7 +329,7 @@ class MediaButler(_PluginBase):
                     kwargs["rich_content"] = rich
             self.post_message(mtype=MessageType.Plugin, title=title, text=text, **kwargs)
         except Exception as err:  # noqa: BLE001 - 通知失败不应影响巡检结果保存
-            logger.error(f"媒体管家：通知发送失败：{type(err).__name__}: {err}")
+            logger.error(f"影库体检：通知发送失败：{type(err).__name__}: {err}")
 
     # ------------------------------------------------------------------
     # 持久化
@@ -347,7 +347,7 @@ class MediaButler(_PluginBase):
                 encoding="utf-8",
             )
         except Exception as err:  # noqa: BLE001 - 持久化失败只影响历史展示
-            logger.warning(f"媒体管家：巡检结果保存失败：{type(err).__name__}: {err}")
+            logger.warning(f"影库体检：巡检结果保存失败：{type(err).__name__}: {err}")
 
     def _load_report(self) -> Optional[Report]:
         """读取上次巡检结果；文件缺失或格式失效时返回 None。"""
@@ -357,7 +357,7 @@ class MediaButler(_PluginBase):
         try:
             return Report.model_validate(json.loads(path.read_text(encoding="utf-8")))
         except Exception as err:  # noqa: BLE001
-            logger.warning(f"媒体管家：历史巡检结果无法解析，已忽略：{type(err).__name__}: {err}")
+            logger.warning(f"影库体检：历史巡检结果无法解析，已忽略：{type(err).__name__}: {err}")
             return None
 
     # ------------------------------------------------------------------
@@ -401,7 +401,7 @@ class MediaButler(_PluginBase):
         :param scope: overview 概览、alert 只看异常、storage 只看存储
         """
         if self._report is None:
-            return "媒体管家还没有巡检记录。请先在插件页完成一次巡检，或等待下次定时任务。"
+            return "影库体检还没有巡检记录。请先在插件页完成一次巡检，或等待下次定时任务。"
         score = health_score(self._report.snapshot, self._report.alerts)
         return build_query_answer(self._report.snapshot, self._report.alerts, score, scope)
 

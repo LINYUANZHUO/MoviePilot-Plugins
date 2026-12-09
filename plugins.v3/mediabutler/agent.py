@@ -1,5 +1,5 @@
 """
-智能助手工具：让用户用自然语言查询媒体管家最近一次巡检结论。
+智能助手工具：让用户用自然语言查询影库体检最近一次巡检结论。
 
 只读设计：工具绝不触发巡检、不修改配置、不下发任何写操作。执行时按运行实例 ID
 找到正在运行的插件，因此虚拟分身各自的工具互不干扰。
@@ -23,7 +23,7 @@ SCOPE_HINT = (
 
 
 class QueryMediaButlerInput(BaseModel):
-    """查询媒体管家状态的输入参数。"""
+    """查询影库体检状态的输入参数。"""
 
     explanation: str = Field(..., description="Clear explanation of why this tool is being used")
     scope: str = Field(default="overview", description=SCOPE_HINT)
@@ -41,7 +41,7 @@ def build_agent_tools(plugin_id: str) -> list[Type[Any]]:
     from app.agent.tools.base import MoviePilotTool
 
     class MediaButlerQueryTool(MoviePilotTool):
-        """查询媒体管家最近一次巡检结论。"""
+        """查询影库体检最近一次巡检结论。"""
 
         name: str = tool_name(plugin_id)
         description: str = (
@@ -69,7 +69,7 @@ def build_agent_tools(plugin_id: str) -> list[Type[Any]]:
 
             plugin = PluginManager().running_plugins.get(plugin_id)
             if plugin is None or not hasattr(plugin, "async_query_text"):
-                return "媒体管家插件未运行，无法提供巡检数据。"
+                return "影库体检插件未运行，无法提供巡检数据。"
             return await plugin.async_query_text(scope=scope)
 
     return [MediaButlerQueryTool]

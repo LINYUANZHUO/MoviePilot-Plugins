@@ -102,10 +102,10 @@ async def _ask(prompt: str) -> Optional[str]:
         text = _message_text(result).strip()
         return text or None
     except (asyncio.TimeoutError, TimeoutError):
-        logger.debug("媒体管家：AI 解读超时")
+        logger.debug("影库体检：AI 解读超时")
         return None
     except Exception as err:  # noqa: BLE001 - 模型或网络异常不应影响巡检
-        logger.debug(f"媒体管家：AI 解读失败：{type(err).__name__}: {err}")
+        logger.debug(f"影库体检：AI 解读失败：{type(err).__name__}: {err}")
         return None
     finally:
         if llm is not None:
@@ -114,7 +114,7 @@ async def _ask(prompt: str) -> Optional[str]:
                 if close_llm is not None:
                     await close_llm(llm)
             except Exception as err:  # noqa: BLE001
-                logger.debug(f"媒体管家：释放大模型失败：{err}")
+                logger.debug(f"影库体检：释放大模型失败：{err}")
 
 
 def _run_sync(coro: Any) -> Any:
@@ -161,5 +161,5 @@ def summarize(snapshot: Snapshot, alerts: List[Alert], score: int) -> Optional[s
     try:
         return _run_sync(_ask(prompt))
     except Exception as err:  # noqa: BLE001
-        logger.debug(f"媒体管家：AI 解读未完成：{type(err).__name__}: {err}")
+        logger.debug(f"影库体检：AI 解读未完成：{type(err).__name__}: {err}")
         return None

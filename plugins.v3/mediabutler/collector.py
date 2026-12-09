@@ -388,5 +388,5 @@ def build_snapshot(window_hours: int, low_percent: float) -> Snapshot:
         setattr(snapshot, key, value)
     snapshot.errors.extend(errors)
 
-    logger.debug(f"媒体管家：采集完成，订阅 {snapshot.subscribe_total} 条，窗口内整理 {snapshot.transfer_recent} 次")
+    logger.debug(f"影库体检：采集完成，订阅 {snapshot.subscribe_total} 条，窗口内整理 {snapshot.transfer_recent} 次")
     return snapshot

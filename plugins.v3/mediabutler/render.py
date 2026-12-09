@@ -106,7 +106,7 @@ def build_rich_content(snapshot: Snapshot, alerts: List[Alert], score: int) -> A
         blocks.append(NotificationBlock(title=f"[{alert.level.label}] {alert.title}", text=alert.detail or None))
     if alerts:
         blocks.append(NotificationBlock(title="", text=f"共 {len(alerts)} 项异常，更多详情见插件页"))
-    return NotificationContent(title="媒体管家日报", blocks=blocks)
+    return NotificationContent(title="影库体检日报", blocks=blocks)
 
 
 def build_query_answer(snapshot: Snapshot, alerts: List[Alert], score: int,
