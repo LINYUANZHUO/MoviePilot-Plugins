@@ -66,8 +66,16 @@ AI 解读默认折叠，标题只承载第一句结论。数据不完整时，�
 但页面下方「存储余量」表格的三列就是同样的盘名、使用率、剩余/总量，
 所以页面渲染时把这条明细换成「见下方表格」的指路语，不重复念一遍。
 
-仪表盘卡片仍用 Vuetify JSON 渲染（宿主对仪表盘的处理与渲染模式无关），
-显示分数、一句话状态与前三项异常，适合放在首页扫一眼。
+仪表盘卡片同样是 Vue 联邦组件（暴露为 `./Dashboard`）。这一点容易搞错：
+声明 `get_render_mode() -> ("vue", ...)` 之后，宿主前端
+`DashboardElement.vue` 只在 `render_mode` 为 `vuetify` 时渲染
+`get_dashboard()` 返回的元素，为 `vue` 时改为加载 `./Dashboard` 组件，
+**`elements` 一个都不读**。所以卡片里显示什么，只取决于
+`frontend/src/components/Dashboard.vue`；后端 `get_dashboard()` 只负责
+给出布局列数与 `attrs`（标题、刷新间隔）。
+
+卡片只放三件事：分数、一句话状态、最严重的一条异常，外加「另有 N 项」
+的文字提示。首页可能并排十几个插件卡片，放多了会变成第二个详情页。
 
 ### 3. 聊天里直接问
 
@@ -203,25 +211,36 @@ npm run dev          # 本地验收：http://localhost:5183/preview.html
 ```
 
 本地验收页可以切换四种状态（正常 / 空 / 错误 / 加载）、明暗主题，
-以及详情页与设置弹窗两个组件。加 `?debug=1` 会显示实测的横向溢出与指针位置，
+以及三个组件（`?view=page|config|dashboard`）。加 `?debug=1` 会显示实测的横向溢出与指针位置，
 不用靠肉眼判断布局。窄屏用 `preview-frame.html?w=390` 套 iframe 看——
 Chrome 的 `--window-size` 最小约 500px，直接截不出真实的手机视口。
 
 几条容易踩的坑：
 
+- **`./Page`、`./Config`、`./Dashboard` 三个 expose 缺一个，对应界面就是空白**。
+  宿主在这三处分别调用 `loadRemoteComponent(id, 'Page' | 'Config' | 'Dashboard')`：
+  `PluginDataDialog.vue` 管详情页、`PluginConfigDialog.vue` 管设置弹窗、
+  `DashboardElement.vue` 管首页卡片。三处失败都只打一行 `console.error`，
+  不报错也不崩溃，界面表现为局部空白，肉眼极难归因。
+  `test_page_compat.py` 与宿主契约测试都会检查 `remoteEntry.js` 里这三个名字。
 - **`shared` 里的 `vue` / `vuetify` / `vuetify/styles` 必须 `generate: false, singleton: true`**。
   让插件自己打包一份 Vue 会出现两个实例，响应式静默失效、界面看起来却正常。
-- **产物 CSS 里不能出现 `.v-*` / `.mdi-*` / `body` / `html` / `*`**。
+- **产物 CSS 里不能出现「主体是 `.v-*` / `.mdi-*`」的规则**。
   插件页面嵌在宿主里，这些选择器会把整个 MoviePilot 改成另一副样子。
-  `vite.config.js` 里有 postcss 插件做兜底，`test_page_compat.py` 也会检查产物。
+  但判据要看**选择器实际作用的目标**，不能只看「出现过 `.v-`」——
+  这里出过一次真实事故：早期的过滤写成 `selector.includes('.v-')`，把
+  `.v-theme--dark .mb-root { --mb-bg: ... }` 这类暗色变量覆盖整条删了，
+  暗色模式下插件仍是亮色底，白纸贴在黑界面上。构建不报错，产物里只是静静少一段。
+  现在 `test_dark_theme_variables_survive_build` 会直接查产物里暗色底是否还在。
 - **`get_form()` 必须返回 `[], 当前配置`**。空 schema 是宿主加载 `./Config`
   组件的开关；返回非空 schema 会被当成 JSON 表单，而 Vue 模式下的插件并没有写
   JSON 表单，设置页会残缺。
-- **`get_page()` 必须返回 `[]`**。宿主看到 vue 模式就不再渲染它，返回内容只会造成双份界面。
+- **`get_page()` 必须返回 `[]`，`get_dashboard()` 的 `elements` 也必须返回 `[]`**。
+  宿主看到 vue 模式就不再渲染它们，返回内容只会造成双份界面或让人误以为改后端能改界面。
 - **不要用 `VCronField` 这类宿主私有控件**。它们只在宿主 JSON 表单渲染器里注册，
   组件级联邦加载时能否用无法验证，失效是静默的。用 `VTextField` + 预设标签更稳。
 
-当前共 143 项单元测试 + 31 项宿主级契约测试。
+当前共 145 项单元测试 + 60 项宿主级契约测试（两个插件合计）。
 
 ## 已知边界
 

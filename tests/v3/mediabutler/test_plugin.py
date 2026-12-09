@@ -17,7 +17,7 @@ import pytest
 from plugins.v3.mediabutler import MediaButler, normalize_config
 from plugins.v3.mediabutler.alerts import AlertRules, health_label, health_score
 from plugins.v3.mediabutler.models import AlertLevel, Snapshot
-from plugins.v3.mediabutler.page import DEFAULT_CONFIG, build_dashboard
+from plugins.v3.mediabutler.page import DEFAULT_CONFIG
 from plugins.v3.mediabutler.render import build_query_answer, build_summary
 
 
@@ -347,34 +347,29 @@ class TestPage:
         for key in ("enabled", "notify", "cron", "use_ai", "warn_storage", "storage_warn_percent"):
             assert key in DEFAULT_CONFIG
 
-    def test_dashboard_without_report_shows_hint(self):
-        """没有巡检记录时仪表盘应提示，而不是空白卡片。"""
-        page = build_dashboard(None, 0)
-        assert page and "尚无巡检数据" in str(page)
+    def test_dashboard_elements_are_empty_in_vue_mode(self):
+        """
+        Vue 模式下仪表盘的 elements 必须为空。
 
+        宿主前端 DashboardElement.vue 只在 render_mode 为 vuetify 时渲染
+        elements；为 vue 时改为 loadRemoteComponent(id, 'Dashboard')，
+        elements 一个都不读。返回非空列表会让人误以为改后端能改卡片。
+        """
+        plugin = self._bare_plugin({"enabled": True})
+        cols, attrs, elements = plugin.get_dashboard("main")
+        assert isinstance(cols, dict) and "cols" in cols, "布局列数仍要给出"
+        assert isinstance(attrs, dict), "attrs 会被透传给远程组件，不能省"
+        assert elements == [], (
+            "Vue 模式下 get_dashboard 的 elements 不会被渲染，"
+            "卡片内容在 frontend/src/components/Dashboard.vue"
+        )
 
-def _collect_models(nodes) -> list[str]:
-    """
-    递归收集页面 JSON 中所有 props.model 的值。
-
-    详情页已迁到 Vue 组件后，这段只用于仪表盘等剩余 JSON 结构的检查，
-    保留是为了以后新增 JSON 页面时直接可用。
-    """
-    found: list[str] = []
-
-    def walk(node):
-        if isinstance(node, dict):
-            props = node.get("props")
-            if isinstance(props, dict) and isinstance(props.get("model"), str):
-                found.append(props["model"])
-            for value in node.values():
-                walk(value)
-        elif isinstance(node, list):
-            for item in node:
-                walk(item)
-
-    walk(nodes)
-    return found
+    def test_dashboard_attrs_carry_title_for_host(self):
+        """标题与刷新间隔通过 attrs 交给宿主，卡片外壳由宿主绘制。"""
+        plugin = self._bare_plugin({"enabled": True})
+        _, attrs, _ = plugin.get_dashboard("main")
+        assert attrs.get("title"), "attrs.title 是卡片标题来源"
+        assert "refresh" in attrs
 
 
 class TestConfigNormalization:

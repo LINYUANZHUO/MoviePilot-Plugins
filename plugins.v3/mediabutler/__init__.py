@@ -27,7 +27,7 @@ from . import ai as ai_module
 from .alerts import AlertRules, health_label, health_score
 from .collector import build_snapshot
 from .models import Alert, Report, Snapshot
-from .page import DEFAULT_CONFIG, build_dashboard
+from .page import DEFAULT_CONFIG
 from .render import build_query_answer, build_rich_content, build_summary
 
 # 巡检结果在插件数据目录中的文件名
@@ -96,7 +96,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.7"
+    plugin_version = "0.0.8"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -269,12 +269,23 @@ class MediaButler(_PluginBase):
 
     def get_dashboard(self, key: str, **kwargs: Any
                       ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
-        """返回仪表盘内容。"""
-        score = health_score(self._report.snapshot, self._report.alerts) if self._report else 0
+        """
+        返回仪表盘卡片的布局元信息。
+
+        Vue 模式下宿主前端 ``DashboardElement.vue`` 只做两件事：
+
+        1. 读 ``render_mode``，为 ``vue`` 时 ``loadRemoteComponent(id, 'Dashboard')``；
+        2. 把这个三元组的 ``cols`` / ``attrs`` 透传给该组件。
+
+        ``elements``（第三个返回值）只在 ``vuetify`` 模式被 ``DashboardRender``
+        渲染，Vue 模式下**完全不被读取**。所以这里必须返回空列表——
+        留着旧的 JSON 元素会让人以为改这里能改卡片，实际改不动。
+        卡片的真实内容在 ``frontend/src/components/Dashboard.vue``。
+        """
         return (
             {"cols": 12, "md": 6},
             {"refresh": 0, "border": True, "title": "媒体健康", "subtitle": "最近一次巡检"},
-            build_dashboard(self._report, score),
+            [],
         )
 
     def get_agent_tools(self) -> List[type]:

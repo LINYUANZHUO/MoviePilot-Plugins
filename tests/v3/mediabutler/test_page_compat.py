@@ -68,16 +68,26 @@ class TestRenderModeArtifacts:
             "改完前端后要执行 npm run build 并提交 dist 目录"
         )
 
-    def test_exposes_page_and_config(self):
+    def test_exposes_page_config_and_dashboard(self):
         """
-        remoteEntry 必须同时暴露 Page 与 Config。
+        remoteEntry 必须同时暴露 Page / Config / Dashboard。
 
-        Vue 模式下 get_form() 返回空 schema，宿主会改为加载 './Config'。
-        只暴露 Page 的话，详情页正常、设置弹窗却是一片空白。
+        Vue 模式下宿主在三个不同文件里按名加载，缺哪个对应界面就空白：
+
+        - PluginDataDialog.vue    → './Page'
+        - PluginConfigDialog.vue  → './Config'（get_form 返回空 schema 时）
+        - DashboardElement.vue    → './Dashboard'
+
+        这三处失败都只打一行 console.error，不报错、不崩溃，
+        界面表现为局部空白，肉眼极难归因。所以必须在产物层面锁死。
         """
         entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
-        assert "./Page" in entry, "remoteEntry 未暴露 ./Page"
+        assert "./Page" in entry, "remoteEntry 未暴露 ./Page，详情页会空白"
         assert "./Config" in entry, "remoteEntry 未暴露 ./Config，设置弹窗会空白"
+        assert "./Dashboard" in entry, (
+            "remoteEntry 未暴露 ./Dashboard，首页仪表盘卡片会空白。"
+            "Vue 模式下宿主不渲染 get_dashboard() 的 elements，只加载这个组件"
+        )
 
     def test_plugin_version_matches_frontend(self):
         """插件版本与前端 package.json 必须一致，否则排查问题时会看错产物。"""
@@ -120,11 +130,44 @@ class TestStyleIsolation:
                 ), f"{css.name} 含全局选择器 {selector!r}，会污染宿主样式"
 
     def test_no_vuetify_class_overrides(self):
-        """构建后不能出现 .v-* / .mdi-* 规则，否则会覆盖宿主全局主题。"""
+        """
+        构建后不能出现「主体是 .v-* / .mdi-*」的规则，否则会覆盖宿主主题。
+
+        判据必须看选择器主体，不能只看「出现过 .v-」。
+        这里踩过一个真实坑：早先的 postcss 过滤写成
+        ``selector.includes('.v-')``，把
+        ``.v-theme--dark .mb-root { --mb-bg: ... }``
+        整条删掉了——它含 .v-，但作用对象是插件自己的 .mb-root。
+        结果：暗色模式下插件仍是亮色底，白纸贴在黑界面上，
+        构建不报错，产物里只是静静少了一段。
+        """
         for css in DIST_ASSETS.glob("*.css"):
             text = css.read_text(encoding="utf-8")
-            assert not re.search(r"\.v-[a-z]", text), f"{css.name} 覆盖了 Vuetify 类名"
-            assert not re.search(r"\.mdi-[a-z]", text), f"{css.name} 覆盖了 mdi 图标类名"
+            # 逐个规则检查主体，允许「.v-theme--dark .mb-root」这种前缀用法
+            for selector in re.findall(r"([^{}]+)\{", text):
+                for part in selector.split(","):
+                    last = part.strip().split()[-1] if part.strip() else ""
+                    assert not re.match(r"^\.(v-|mdi-)", last), (
+                        f"{css.name} 直接改写了宿主类名：{part.strip()}"
+                    )
+
+    def test_dark_theme_variables_survive_build(self):
+        """
+        暗色主题的 CSS 变量覆盖必须活到构建产物里。
+
+        这条是上面那个坑的守门员：暗色变量写在
+        ``.v-theme--dark .mb-root`` 下，一旦过滤规则写宽了就会整条丢失，
+        而且没有任何报错。只能查产物里 --mb-bg 的暗色取值是否还在。
+        """
+        dark_bg = "#14130f"
+        shallow = "\n".join(
+            css.read_text(encoding="utf-8") for css in DIST_ASSETS.glob("*.css")
+        )
+        assert dark_bg in shallow, (
+            f"构建产物里找不到暗色底 {dark_bg}，说明 "
+            "`.v-theme--dark .mb-root` 规则被 postcss 误删了；"
+            "暗色模式下插件会是亮色底"
+        )
 
     def test_component_styles_are_scoped(self):
         """源组件里的样式必须 scoped，避免与宿主类名撞车。"""

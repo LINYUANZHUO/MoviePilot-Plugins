@@ -176,7 +176,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
     assert plugin.plugin_name == "影库体检"
-    assert plugin_cls.plugin_version == "0.0.7"
+    assert plugin_cls.plugin_version == "0.0.8"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert plugin_cls.plugin_icon.endswith(".png")
@@ -208,6 +208,28 @@ def test_render_mode(plugin_cls: type) -> None:
     plugin_dir = Path(inspect.getfile(plugin_cls)).resolve().parent
     remote_entry = plugin_dir / "dist" / "assets" / "remoteEntry.js"
     assert remote_entry.is_file(), f"缺少联邦入口：{remote_entry}"
+
+
+def test_remote_entry_exposes_all_three_surfaces(plugin_cls: type) -> None:
+    """
+    联邦入口必须同时暴露 ./Page、./Config、./Dashboard。
+
+    这三条不是可选项。宿主前端在 render_mode 为 vue 时，分别在这三处
+    调用 loadRemoteComponent(id, 'Page' | 'Config' | 'Dashboard')：
+
+    - ``PluginDataDialog.vue``    → ./Page      缺了详情页空白
+    - ``PluginConfigDialog.vue``  → ./Config    缺了设置弹窗空白
+    - ``DashboardElement.vue``    → ./Dashboard 缺了首页卡片空白
+
+    三处失败都只打一行 console.error，界面表现为局部空白，肉眼极难归因。
+    """
+    plugin_dir = Path(inspect.getfile(plugin_cls)).resolve().parent
+    entry = (plugin_dir / "dist" / "assets" / "remoteEntry.js").read_text(encoding="utf-8")
+    for name in ("./Page", "./Config", "./Dashboard"):
+        assert name in entry, (
+            f"remoteEntry.js 未暴露 {name}；"
+            "Vue 模式下宿主会按该名加载组件，缺了对应界面就是空白"
+        )
 
 
 def test_vue_mode_returns_empty_page(plugin_cls: type) -> None:
@@ -336,7 +358,14 @@ def test_detail_page(plugin: Any) -> None:
 
 
 def test_dashboard(plugin: Any) -> None:
-    """宿主签名是 get_dashboard(key, **kwargs)，必须返回三元组。"""
+    """
+    宿主签名是 get_dashboard(key, **kwargs)，必须返回三元组。
+
+    Vue 模式下 body（elements）允许且应当为空：宿主前端
+    DashboardElement.vue 只在 render_mode 为 vuetify 时渲染 elements，
+    为 vue 时改为加载暴露的 ./Dashboard。断言方向因此相反——
+    非空反而说明后端还留着一份不会生效的 JSON。
+    """
     meta = plugin.get_dashboard_meta()
     assert isinstance(meta, list) and meta
     key = meta[0]["key"]
@@ -346,7 +375,8 @@ def test_dashboard(plugin: Any) -> None:
     col, glob, body = result
     assert isinstance(col, dict) and "cols" in col
     assert isinstance(glob, dict)
-    assert isinstance(body, list) and body
+    assert isinstance(body, list)
+    assert body == [], "Vue 模式下 elements 不被渲染，卡片由 ./Dashboard 组件绘制"
     json.dumps([col, glob, body], ensure_ascii=False)
 
 

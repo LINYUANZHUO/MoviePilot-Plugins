@@ -12,9 +12,11 @@ import { createApp, h, ref } from 'vue'
 import { createVuetify } from 'vuetify'
 import * as components from 'vuetify/components'
 import * as directives from 'vuetify/directives'
+import { VCard, VCardItem } from 'vuetify/components'
 import 'vuetify/styles'
 import Page from './components/Page.vue'
 import Config from './components/Config.vue'
+import Dashboard from './components/Dashboard.vue'
 
 /*
  * 宿主会注册 Vuetify，插件组件直接用 VSwitch / VTextField 这类全局组件。
@@ -32,8 +34,14 @@ const vuetify = createVuetify({
 const params = new URLSearchParams(location.search)
 const state = ref(params.get('state') || 'ready')
 const theme = ref(params.get('theme') === 'dark' ? 'dark' : 'light')
-// ?view=config 时渲染设置弹窗，用于验收 Config 组件
-const view = ref(params.get('view') === 'config' ? 'config' : 'page')
+// ?view=config 渲染设置弹窗，?view=dashboard 渲染仪表盘卡片
+const view = ref(
+  params.get('view') === 'config'
+    ? 'config'
+    : params.get('view') === 'dashboard'
+      ? 'dashboard'
+      : 'page'
+)
 
 /** 正常态数据：完全照抄线上截图那一份，保证验收看到的是真实工况 */
 const readyData = {
@@ -190,12 +198,37 @@ const Root = {
                 api: apiFor('ready'),
                 pluginId: 'MediaButler',
               })
-            : h(Page, {
-                key: `${state.value}-${theme.value}`,
-                api: apiFor(state.value),
-                pluginId: 'MediaButler',
-                sourcePluginId: 'MediaButler',
-              }),
+            : view.value === 'dashboard'
+              /*
+               * 仪表盘卡片：外面套一个 VCard，因为宿主就是这么放的——
+               * DashboardElement.vue 在 vue 分支里把远程组件直接塞进
+               * VCard/VCardText。不套这一层就看不出卡片内边距是否合适。
+               */
+              ? h('div', { style: { maxWidth: '360px', padding: '16px' } }, [
+                  h(VCard, null, {
+                    default: () => [
+                      // 宿主会先画一层 VCardItem 放标题，组件本身不画
+                      h(VCardItem, null, { default: () => '媒体健康' }),
+                      h(Dashboard, {
+                        key: `dash-${state.value}-${theme.value}`,
+                        config: {
+                          id: 'MediaButler',
+                          key: 'main',
+                          attrs: { refresh: 0, title: '媒体健康' },
+                        },
+                        allowRefresh: true,
+                        api: apiFor(state.value),
+                        pluginId: 'MediaButler',
+                      }),
+                    ],
+                  }),
+                ])
+              : h(Page, {
+                  key: `${state.value}-${theme.value}`,
+                  api: apiFor(state.value),
+                  pluginId: 'MediaButler',
+                  sourcePluginId: 'MediaButler',
+                }),
         ],
       )
   },
