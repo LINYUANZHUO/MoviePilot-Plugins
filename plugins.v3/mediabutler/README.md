@@ -202,6 +202,20 @@ pytest MyPlugins/tests/v3/mediabutler
 宿主按 `get_render_mode()` 返回的相对路径去找 `remoteEntry.js`，
 放在 `frontend/dist` 下会 404，表现为界面一片空白。
 
+构建工具链按 MoviePilot《前端远程模块开发指南》第 4 节，用
+`@module-federation/vite`（**不是** `@originjs/vite-plugin-federation`）。
+两者有三个不能混的差异，写错全都是静默失败：
+
+| 项目 | 本项目（官方文档写法） | 旧 OriginJS 写法 |
+| --- | --- | --- |
+| 包名 | `@module-federation/vite` | `@originjs/vite-plugin-federation` |
+| `filename` | `'assets/remoteEntry.js'` | `'remoteEntry.js'`（基准目录不同，落盘位置一个在 `dist/assets`、一个在 `dist` 根） |
+| `shared` 不打包副本 | `import: false` | `generate: false` |
+
+传错字段不会报错，会被静默忽略——插件于是自己打一份 Vue 进去，页面里出现
+两个 Vue 实例，响应式失效而界面看着完全正常。`TestFederationToolchain`
+那组测试就是为了守住这些，别再改回去。
+
 ```bash
 cd plugins.v3/mediabutler/frontend
 
@@ -209,6 +223,12 @@ npm install          # 首次
 npm run build        # 产出到 ../dist，必须提交
 npm run dev          # 本地验收：http://localhost:5183/preview.html
 ```
+
+`@module-federation/vite` 构建出的 `remoteEntry.js` 会引用 `dist/assets` 下
+多个运行时分块（`index-*`、`hostInit-*`、`vite-preload-helper-*`、
+`_virtual_mf-*` 等），所以**整个 `dist/assets` 目录必须完整提交**，
+不能像 OriginJS 那样只挑几个文件名。当前产物 18 个文件，少一个都可能在
+运行时才报错。
 
 本地验收页可以切换四种状态（正常 / 空 / 错误 / 加载）、明暗主题，
 以及三个组件（`?view=page|config|dashboard`）。加 `?debug=1` 会显示实测的横向溢出与指针位置，
@@ -223,7 +243,8 @@ Chrome 的 `--window-size` 最小约 500px，直接截不出真实的手机视�
   `DashboardElement.vue` 管首页卡片。三处失败都只打一行 `console.error`，
   不报错也不崩溃，界面表现为局部空白，肉眼极难归因。
   `test_page_compat.py` 与宿主契约测试都会检查 `remoteEntry.js` 里这三个名字。
-- **`shared` 里的 `vue` / `vuetify` / `vuetify/styles` 必须 `generate: false, singleton: true`**。
+- **`shared` 里的 `vue` / `vuetify` / `vuetify/styles` 必须 `import: false`**
+  （OriginJS 时代叫 `generate: false`，两个包不通用）。
   让插件自己打包一份 Vue 会出现两个实例，响应式静默失效、界面看起来却正常。
 - **产物 CSS 里不能出现「主体是 `.v-*` / `.mdi-*`」的规则**。
   插件页面嵌在宿主里，这些选择器会把整个 MoviePilot 改成另一副样子。

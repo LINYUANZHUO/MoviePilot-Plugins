@@ -109,6 +109,121 @@ class TestRenderModeArtifacts:
             )
 
 
+def _config_code() -> str:
+    """
+    读取 vite 配置，但剥掉注释，只留真正会生效的代码。
+
+    这份配置带着大段注释解释「为什么不用 OriginJS 的 generate: false」，
+    直接对全文做字符串断言会把注释当成配置命中，误报。断言要落在代码上。
+    """
+    text = (FRONTEND / "vite.config.js").read_text(encoding="utf-8")
+    # 先去块注释，再去行注释（顺序不能反，否则块注释里的 // 会截断）
+    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+    text = re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
+    return text
+
+
+class TestFederationToolchain:
+    """
+    联邦构建工具链必须与 MoviePilot 官方文档一致。
+
+    官方《前端远程模块开发指南》第 4 节要求用 ``@module-federation/vite``，
+    并且写了三件不能猜的事：``filename: 'assets/remoteEntry.js'``、
+    ``shared`` 用 ``import: false``、``dts: false``。
+
+    为什么值得单独锁一组测试：这三处写错的后果全是**静默**的。
+
+    - ``filename`` 少写 ``assets/`` 前缀 → 产物落到 ``dist/remoteEntry.js``，
+      宿主按 ``dist/assets`` 找得到 404，界面一片空白；
+    - ``shared`` 误用 OriginJS 的 ``generate: false`` → 被新包静默忽略，
+      插件自己打一份 Vue 进去 → 双实例 → 响应式失效而界面看着正常；
+    - 两个联邦包混用 → 同上。
+
+    构建全部成功退出、不报一个错。只能靠查配置和产物。
+    """
+
+    def test_uses_official_federation_plugin(self):
+        """必须用官方文档指定的 @module-federation/vite，不能是 OriginJS。"""
+        config = _config_code()
+        assert "@module-federation/vite" in config, (
+            "文档要求从 '@module-federation/vite' 导入 federation"
+        )
+        # 注释里允许提到旧包（说明迁移原因），但 import 语句不能有它
+        imports = re.findall(r"^\s*import\s+.*$", config, re.MULTILINE)
+        for line in imports:
+            assert "@originjs/vite-plugin-federation" not in line, (
+                f"仍在导入 OriginJS 联邦包：{line.strip()}"
+            )
+
+    def test_originjs_not_in_dependencies(self):
+        """package.json 里不能还留着 OriginJS，否则两个包会互相干扰。"""
+        pkg = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
+        declared = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        assert "@originjs/vite-plugin-federation" not in declared, (
+            "依赖里还有 OriginJS 联邦包，应用 @module-federation/vite 之后必须移除"
+        )
+        assert "@module-federation/vite" in declared, "缺少官方联邦构建插件"
+
+    def test_filename_keeps_assets_prefix(self):
+        """
+        filename 必须是 'assets/remoteEntry.js'，不是 'remoteEntry.js'。
+
+        两个包的 filename 基准目录不同：OriginJS 从 ``outDir/assets`` 算起，
+        @module-federation/vite 从 ``outDir`` 根算起。同样写 'remoteEntry.js'，
+        前者落盘 ``dist/assets/remoteEntry.js``，后者落盘 ``dist/remoteEntry.js``。
+        迁移时照抄旧值，产物就会跑到 dist 根上，而 get_render_mode() 返回的是
+        "dist/assets"，宿主直接 404。
+        """
+        config = _config_code()
+        m = re.search(r"filename:\s*['\"]([^'\"]+)['\"]", config)
+        assert m, "vite 配置里没找到 federation 的 filename"
+        assert m.group(1) == "assets/remoteEntry.js", (
+            f"filename 是 {m.group(1)!r}，应为 'assets/remoteEntry.js'；"
+            "否则产物落在 dist/ 根上，宿主按 dist/assets 找会 404"
+        )
+
+    def test_shared_uses_import_false(self):
+        """
+        shared 必须用 ``import: false``，不是 OriginJS 的 ``generate: false``。
+
+        迁移指南 Step 5 专门提醒过：``generate: false`` 没有直接对应项，
+        别想当然照搬。写错的字段会被**静默忽略**，结果是插件自己打包一份 Vue，
+        页面里出现两个 Vue 实例——响应式失效但界面看起来完全正常。
+        """
+        config = _config_code()
+        assert "generate: false" not in config, (
+            "shared 里还留着 OriginJS 的 generate: false，"
+            "新包不认这个字段，会被静默忽略导致插件重复打包 Vue"
+        )
+        # 三个共享依赖都要写 import: false
+        assert config.count("import: false") >= 3, (
+            "vue / vuetify / vuetify/styles 三项都要 import: false，"
+            f"当前只出现 {config.count('import: false')} 次"
+        )
+
+    def test_outdir_still_points_to_plugin_dist(self):
+        """产物仍要写到插件根目录的 dist/，与 get_render_mode 的 dist/assets 对齐。"""
+        config = _config_code()
+        assert re.search(r"outDir:\s*['\"]\.\./dist['\"]", config), (
+            "outDir 应保持 '../dist'，否则宿主按插件目录找 dist/assets 会 404"
+        )
+
+    def test_remote_entry_exports_get_and_init(self):
+        """
+        产出的 remoteEntry.js 必须是带 get/init 导出的 ESM 容器。
+
+        宿主 ``federationRuntime.ts`` 用 ``@module-federation/enhanced/runtime``
+        的 loadRemote 加载，它只认 ``get`` / ``init`` 两个导出。缺了宿主会在
+        运行时抛错，而不是在构建时。这里直接查产物文本，比装起来试快得多。
+        """
+        entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
+        exports = re.search(r"export\{([^}]*)\}", entry)
+        assert exports, "remoteEntry.js 里没有 ESM export 声明"
+        body = exports.group(1)
+        assert "as get" in body, "remoteEntry.js 未导出 get，宿主无法加载远程模块"
+        assert "as init" in body, "remoteEntry.js 未导出 init，共享作用域无法初始化"
+
+
 class TestStyleIsolation:
     """
     插件样式不能改到宿主界面。

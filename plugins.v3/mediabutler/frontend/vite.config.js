@@ -1,32 +1,39 @@
-import federation from '@originjs/vite-plugin-federation'
+import { federation } from '@module-federation/vite'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vite'
 
 /**
  * Vue 联邦构建配置。
  *
- * 关键点（照官方 musiclibrarymanager 的写法，这是经过验证的）：
+ * 按 MoviePilot 官方《前端远程模块开发指南》第 4 节「配置 vite.config.ts」的写法：
+ * 用 `@module-federation/vite` 而不是 `@originjs/vite-plugin-federation`。
  *
- * 1. `shared` 里的 vue 与 vuetify 必须 `generate: false`。它们由宿主提供，
- *    插件只引用。一旦让插件自己打进去，页面里会出现两个 Vue 实例，
- *    响应式失效但界面看起来正常，排查成本极高。
- * 2. `vuetify/styles` 同样要共享，否则插件的 Vuetify 样式和宿主版本冲突。
- * 3. cssCodeSplit 打开，让每个 expose 有自己的 css 文件，未打开的页面不必加载。
- * 4. postcss 里那段过滤是必须的：如果不剔除宿主自己的 `.v-*` 与 `.mdi-*`
- *    规则，插件的 CSS 会覆盖宿主全局主题，把整个 MoviePilot 界面改掉。
- *    但判据只看选择器**主体**，不能只看「出现过 .v-」——否则会把
- *    `.v-theme--dark .mb-root` 这类暗色变量覆盖一并删掉。
+ * 四个不能改的点：
+ *
+ * 1. `filename: 'assets/remoteEntry.js'`。文档原话：「入口保持在
+ *    dist/assets/remoteEntry.js，与 get_render_mode() 返回的产物目录一致」。
+ *    这不是多写了 `assets/` 的等价写法——两个包的落盘位置本来就不同：
+ *      OriginJS + `filename: 'remoteEntry.js'`             → dist/assets/remoteEntry.js
+ *      @module-federation/vite + `filename: 'remoteEntry.js'` → dist/remoteEntry.js
+ *    少写 `assets/` 前缀，产物就跑到 dist/ 根上，宿主按 `dist/assets` 找会 404。
+ *
+ * 2. `shared` 用 `import: false`。意思是插件不打包这些依赖的副本，运行时始终用
+ *    主应用提供的实例。OriginJS 对应的字段叫 `generate: false`——两个包不通用，
+ *    写错了会被**静默忽略**，结果是插件自己打一份 Vue 进去，页面里出现两个
+ *    Vue 实例，响应式失效而界面看着正常，排查成本极高。
+ *    （迁移指南 Step 5 明确提醒：`generate: false` 没有直接对应项，别想当然照搬。）
+ *
+ * 3. `dts: false`。我们不发布联邦类型，关掉可以省去构建时查找 tsconfig 生成类型。
+ *    这是文档示例里的写法。
+ *
+ * 4. `cssCodeSplit: true`。让每个 expose 有自己的 css 文件，未打开的页面不必加载。
+ *    postcss 里那段过滤是必须的：不剔除宿主自己的 `.v-*` 与 `.mdi-*` 规则，
+ *    插件的 CSS 会覆盖宿主全局主题，把整个 MoviePilot 界面改掉。
+ *
+ * 关于 `format: 'esm'`：那是 OriginJS 的字段，这个包没有。产物格式由
+ * `@module-federation/vite` 固定为 ESM，不需要也不能再声明。
  */
-/**
- * 构建时丢掉 index.html。
- *
- * 插件产物只需要 remoteEntry.js 与它引用的 JS/CSS。本地看效果走
- * preview.html（vite dev），产物里多一个入口页只是垃圾文件，
- * 还容易让人误以为要从那里打开界面。
- *
- * 注意：删掉 index.html 会让 vite 找不到构建入口，所以入口本身仍要保留，
- * 只是在 generateBundle 阶段把它从产物里摘掉。
- */
+
 /**
  * 判断一条选择器是否在「动 Vuetify 自己的类」。
  *
@@ -45,9 +52,12 @@ import { defineConfig } from 'vite'
  * | `.v-theme--dark .mb-btn--primary`   | `.mb-btn--primary` | 保留 |
  * | `.v-btn .mb-root`                   | `.mb-root`         | 保留 |
  *
- * 早先写成 `selector.includes('.v-')` 是错的：它会把
- * `.v-theme--dark .mb-root { --mb-bg: ... }` 整条删掉，暗色模式下插件
- * 仍是亮色底，白纸贴在黑界面上。构建不报错，产物里只是静静少一段。
+ * 文档第 4 节给的判据是 `rule.selector.includes('.v-')`，我们**没有**照抄，
+ * 因为那是错的：它会把 `.v-theme--dark .mb-root { --mb-bg: ... }` 整条删掉，
+ * 暗色模式下插件仍是亮色底，白纸贴在黑界面上。构建不报错，产物里只是静静
+ * 少一段。0.0.7 的线上产物就是这样，`#14130f` 在 dist 里出现 0 次。
+ * 这是实测结论，不是风格偏好；`test_dark_theme_variables_survive_build`
+ * 是这条的守门员。
  *
  * @param {string} selector 规则的选择器文本
  * @returns {boolean} 是否需要剔除
@@ -67,6 +77,16 @@ function isVuetifyOwnedSelector(selector) {
     })
 }
 
+/**
+ * 构建时丢掉 index.html。
+ *
+ * 插件产物只需要 remoteEntry.js 与它引用的 JS/CSS。本地看效果走
+ * preview.html（vite dev），产物里多一个入口页只是垃圾文件，
+ * 还容易让人误以为要从那里打开界面。
+ *
+ * 注意：删掉 index.html 会让 vite 找不到构建入口，所以入口本身仍要保留，
+ * 只是在 generateBundle 阶段把它从产物里摘掉。
+ */
 const dropIndexHtml = {
   name: 'drop-index-html',
   apply: 'build',
@@ -84,7 +104,11 @@ export default defineConfig({
     dropIndexHtml,
     federation({
       name: 'MediaButler',
-      filename: 'remoteEntry.js',
+      // 必须是 'assets/remoteEntry.js'，不是 'remoteEntry.js'。
+      // 见文件顶部第 1 条：这个包的 filename 从 outputDir 根算起，
+      // 加上 outDir 已在下面改到 ../dist，最终落盘 = dist/assets/remoteEntry.js，
+      // 正是 get_render_mode() 返回的 "dist/assets"。
+      filename: 'assets/remoteEntry.js',
       exposes: {
         // 详情页
         './Page': './src/components/Page.vue',
@@ -96,16 +120,21 @@ export default defineConfig({
         // get_dashboard() 返回的 elements。缺了它就是首页一张空白卡片。
         './Dashboard': './src/components/Dashboard.vue',
       },
+      // 插件不发布联邦类型，关掉省去构建时查找 tsconfig。
+      dts: false,
+      // import: false = 不打包这些依赖的副本，运行时一律用主应用的实例。
       shared: {
-        vue: { requiredVersion: false, generate: false, singleton: true },
-        vuetify: { requiredVersion: false, generate: false, singleton: true },
-        'vuetify/styles': { requiredVersion: false, generate: false, singleton: true },
+        vue: { requiredVersion: false, import: false },
+        vuetify: { requiredVersion: false, import: false, singleton: true },
+        'vuetify/styles': { requiredVersion: false, import: false, singleton: true },
       },
-      format: 'esm',
     }),
   ],
   build: {
+    // 必须 esnext：联邦运行时用到顶层 await。
     target: 'esnext',
+    // 文档示例这里是 `minify: false`，但注释写明「开发阶段建议关闭混淆」。
+    // 这里出的是发布产物，保持混淆。
     minify: true,
     cssCodeSplit: true,
     /*
@@ -126,35 +155,33 @@ export default defineConfig({
           postcssPlugin: 'internal:charset-removal',
           AtRule: { charset: atRule => atRule.name === 'charset' && atRule.remove() },
         },
-    {
-      postcssPlugin: 'vuetify-filter',
-      Root(root) {
-        const sourcePath = (root.source?.input?.file || '').replaceAll('\\', '/')
-        // 来自 node_modules 的 vuetify / mdi 样式整块丢弃，宿主已经有了。
-        // 这是真正需要过滤的东西：宿主已经加载了完整的 Vuetify 样式表，
-        // 插件再打一份进来就会重复定义组件样式。
-        if (sourcePath.includes('/node_modules/vuetify/') || sourcePath.includes('/node_modules/@mdi/')) {
-          root.nodes = []
-          return
-        }
+        {
+          postcssPlugin: 'vuetify-filter',
+          Root(root) {
+            const sourcePath = (root.source?.input?.file || '').replaceAll('\\', '/')
+            // 来自 node_modules 的 vuetify / mdi 样式整块丢弃，宿主已经有了。
+            // 这是真正需要过滤的东西：宿主已经加载了完整的 Vuetify 样式表，
+            // 插件再打一份进来就会重复定义组件样式。
+            if (
+              sourcePath.includes('/node_modules/vuetify/') ||
+              sourcePath.includes('/node_modules/@mdi/')
+            ) {
+              root.nodes = []
+              return
+            }
 
-        /*
-         * 自己写的样式里，只有「在定义/覆盖 Vuetify 自己的类」才需要剔除。
-         * 判据必须是选择器**主体**是 .v-* / .mdi-*，不能是「选择器里出现过」。
-         *
-         * 这里踩过坑：早先写成 selector.includes('.v-')，把暗色主题规则
-         *   .v-theme--dark .mb-root { --mb-bg: ... }
-         * 整条删掉了——它确实含 .v-，但主体是自己的 .mb-root，
-         * 删掉的结果是暗色模式下插件仍是亮色底，白纸贴在黑界面上。
-         * 而且构建不报错，产物里只是静静少了一段。
-         */
-        root.walkRules(rule => {
-          const selector = rule.selector || ''
-          if (!selector.includes('.v-') && !selector.includes('.mdi-')) return
-          if (isVuetifyOwnedSelector(selector)) rule.remove()
-        })
-      },
-    },
+            /*
+             * 自己写的样式里，只有「在定义/覆盖 Vuetify 自己的类」才需要剔除。
+             * 判据必须是选择器**主体**是 .v-* / .mdi-*，不能是「选择器里出现过」。
+             * 详见 isVuetifyOwnedSelector 的注释。
+             */
+            root.walkRules(rule => {
+              const selector = rule.selector || ''
+              if (!selector.includes('.v-') && !selector.includes('.mdi-')) return
+              if (isVuetifyOwnedSelector(selector)) rule.remove()
+            })
+          },
+        },
       ],
     },
   },

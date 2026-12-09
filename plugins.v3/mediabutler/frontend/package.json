@@ -1,7 +1,7 @@
 {
   "name": "mediabutler-ui",
   "private": true,
-  "version": "0.0.8",
+  "version": "0.0.9",
   "type": "module",
   "scripts": {
     "dev": "node preview.mjs",
@@ -13,7 +13,7 @@
     "vuetify": "3.7.3"
   },
   "devDependencies": {
-    "@originjs/vite-plugin-federation": "^1.4.1",
+    "@module-federation/vite": "^1.26.0",
     "@vitejs/plugin-vue": "^5.0.4",
     "vite": "^5.4.11"
   }
