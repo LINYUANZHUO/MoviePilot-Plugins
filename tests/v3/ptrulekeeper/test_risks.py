@@ -490,6 +490,124 @@ class TestRatioZeroIsNotAlwaysReal:
         assert len(risks) == 1
 
 
+class TestNoDownloadMeansInfiniteRatio:
+    """
+    下载量为 0 时分享率是 ∞，不是 0。
+
+    这是上一轮修复漏掉的一类假警报，也是最难发现的一类：这三个站的等级和做种数
+    都有值，能顺利通过"数据可信度"校验，然后被报成「分享率 0.00，可能限流封号」，
+    还配上"下载免费种子补分享率"这种完全用不上的建议——用户根本没有下载可补。
+
+    根因在 MoviePilot 采集器，不在本插件：
+
+    - ``gazelle.py:76``、``nexus_php.py:171``、``nexus_hhanclub.py:46``
+      都写着 ``0.0 if self.download <= 0.0 else round(self.upload / self.download, 3)``
+    - ``small_horse.py:68``、``torrent_leech.py:101`` 直接把页面的 ``∞`` 替换成 ``'0'``
+
+    所以本插件只能靠原始的上传/下载量自行还原真相。
+    """
+
+    def test_zero_download_with_upload_suppresses_risk(self):
+        """下载 0 + 上传 43 GB：真实分享率 ∞，不该报警。"""
+        view = SiteView(
+            domain="hxpt.org",
+            ratio=0.0,
+            user_level="Power User",
+            seeding=12,
+            upload=43 * 1024 ** 3,
+            download=0,
+        )
+        assert alerts.check_ratio_risk(view) == []
+
+    def test_real_low_ratio_still_reported_with_amounts(self):
+        """下载 10 GB、上传 1 GB：分享率 0.1 是真实风险，照常报。"""
+        view = SiteView(
+            domain="a.com",
+            ratio=0.1,
+            user_level="Power User",
+            seeding=3,
+            upload=1 * 1024 ** 3,
+            download=10 * 1024 ** 3,
+        )
+        risks = alerts.check_ratio_risk(view)
+        assert len(risks) == 1
+        assert risks[0].level is RiskLevel.CRITICAL
+
+    def test_missing_amounts_keeps_old_behaviour(self):
+        """两个量都没读到时不假设"无下载"，维持原来的判定。"""
+        view = SiteView(domain="a.com", ratio=0.0, user_level="Power User", seeding=5)
+        assert len(alerts.check_ratio_risk(view)) == 1
+
+    def test_zero_download_without_upload_is_not_infinite(self):
+        """
+        上传和下载都是 0（全新账号，还没开始用）不按 ∞ 处理。
+
+        这种情况分享率确实是 0/0，站点通常显示 0 或 —，值得提醒用户去看一眼，
+        但也不该报成"危急"。这里只要求不被当成 ∞ 而无声跳过。
+        """
+        view = SiteView(
+            domain="a.com", ratio=0.0, user_level="Newbie", upload=0, download=0
+        )
+        assert view.has_no_download is False
+
+    def test_ratio_display_shows_infinity(self):
+        """展示层要显示 ∞，不能照搬数据库里的 0.00。"""
+        view = SiteView(
+            domain="a.com", ratio=0.0, upload=43 * 1024 ** 3, download=0
+        )
+        assert view.ratio_display() == "∞"
+
+    def test_ratio_display_normal_value(self):
+        """有下载量时正常显示两位小数。"""
+        view = SiteView(domain="a.com", ratio=1.234, upload=2, download=1)
+        assert view.ratio_display() == "1.23"
+
+    def test_ratio_display_without_data(self):
+        """完全没数据时显示占位符，不显示 0.00。"""
+        assert SiteView(domain="a.com").ratio_display() == "—"
+
+    def test_risk_detail_carries_upload_download_amounts(self):
+        """正文要带上上下行量，用户才能自己判断是不是真低。"""
+        view = SiteView(
+            domain="a.com",
+            ratio=0.5,
+            user_level="Power User",
+            upload=512 * 1024 ** 2,
+            download=1024 ** 3,
+        )
+        risks = alerts.check_ratio_risk(view)
+        assert "上传 512.0 MB" in risks[0].detail
+        assert "下载 1.0 GB" in risks[0].detail
+
+
+class TestFmtSize:
+    """字节数的人话化。"""
+
+    def test_units(self):
+        assert alerts._fmt_size(0) == "0"
+        assert alerts._fmt_size(1536) == "1.5 KB"
+        assert alerts._fmt_size(1536 * 1024) == "1.5 MB"
+        assert alerts._fmt_size(1536 * 1024 ** 2) == "1.5 GB"
+        assert alerts._fmt_size(1536 * 1024 ** 3) == "1.5 TB"
+
+    def test_unknown_and_bad_values(self):
+        """缺值不能显示成 0——那会被读成"确认没有上传"。"""
+        assert alerts._fmt_size(None) == "未知"
+        assert alerts._fmt_size("abc") == "未知"
+        assert alerts._fmt_size(-1) == "0"
+
+
+class TestHasAccountWithAmountsOnly:
+    """只有上下行量的行也算"有账号"，否则这些站会漏掉后续所有检查。"""
+
+    def test_amounts_imply_account(self):
+        view = SiteView(domain="a.com", upload=1024, download=0)
+        assert alerts._has_account(view) is True
+
+    def test_nothing_at_all(self):
+        assert alerts._has_account(SiteView(domain="a.com")) is False
+
+
 # ---------------------------------------------------------------------- 凭据
 
 

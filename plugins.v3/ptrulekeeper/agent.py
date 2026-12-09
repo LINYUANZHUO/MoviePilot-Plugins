@@ -247,8 +247,20 @@ class _RuleToolBase:
         account: Dict[str, Any] = {}
         if view.user_level:
             account["level"] = view.user_level
-        if view.ratio is not None:
+        if view.has_no_download:
+            # MoviePilot 在下载量为 0 时把 ratio 存成 0.0，真实值是 ∞。
+            # 直接把 0 交给模型，它会得出「分享率告急」这种完全相反的结论。
+            account["ratio"] = "∞"
+            account["ratio_note"] = (
+                "该站下载量为 0，真实分享率是无穷大；MoviePilot 存库时把它写成了 0，"
+                "不能据此判断账号有风险。"
+            )
+        elif view.ratio is not None:
             account["ratio"] = view.ratio
+        if view.upload is not None:
+            account["upload_bytes"] = view.upload
+        if view.download is not None:
+            account["download_bytes"] = view.download
         if view.seeding is not None:
             account["seeding_count"] = view.seeding
         if account:

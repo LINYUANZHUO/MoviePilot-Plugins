@@ -817,8 +817,9 @@ def _site_panel(view: SiteView) -> dict:
     account: List[dict] = []
     if view.user_level:
         account.append(_muted(f"等级：{view.user_level}"))
-    if view.ratio is not None:
-        account.append(_muted(f"分享率：{view.ratio:.2f}"))
+    if view.ratio is not None or view.has_no_download:
+        # 下载量为 0 显示 ∞，与站点页面一致；照搬 MP 存的 0.00 会误导用户
+        account.append(_muted(f"分享率：{view.ratio_display()}"))
     if view.seeding is not None:
         account.append(_muted(f"做种数：{view.seeding:g}"))
     if view.last_active:

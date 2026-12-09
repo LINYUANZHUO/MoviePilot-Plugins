@@ -406,12 +406,45 @@ class SiteView(BaseModel):
     ratio: Optional[float] = None
     seeding: Optional[float] = None
     seeding_size: Optional[float] = None
+    # 上传量 / 下载量（字节）。MoviePilot 的采集器在下载量为 0 时会把分享率
+    # 直接写成 0.0 而不是 ∞，单看 ratio 无法区分「真的比值是 0」和「根本没有下载，
+    # 分享率无穷大」。所以必须把原始上传下载量也带上，由本插件自己判断。
+    upload: Optional[float] = None
+    download: Optional[float] = None
     last_active: str = ""
     credential_error: str = ""
 
     def display_name(self) -> str:
         """展示名优先取规则里的中文名，其次 MP 站点名，最后域名。"""
         return self.rule.display_name() if self.rule and self.rule.name else (self.name or self.domain)
+
+    @property
+    def has_no_download(self) -> bool:
+        """
+        是否属于「没有下载量」的情形。
+
+        这个判断必须在上传量为正、下载量为 0 时成立；两项都缺失时返回 False，
+        因为"没读到数据"和"确认下载为 0"是两件不同的事，不能混为一谈。
+        """
+        return (
+            self.download is not None
+            and self.upload is not None
+            and self.download <= 0
+            and self.upload > 0
+        )
+
+    def ratio_display(self) -> str:
+        """
+        分享率的展示文本。
+
+        下载量为 0 时给出 ``∞``——这是站点页面上的真实显示，也是用户心理上的预期。
+        直接显示 MoviePilot 存下来的 ``0.00`` 会让人误以为账号要保不住了。
+        """
+        if self.has_no_download:
+            return "∞"
+        if self.ratio is None:
+            return "—"
+        return f"{self.ratio:.2f}"
 
 
 class Report(BaseModel):

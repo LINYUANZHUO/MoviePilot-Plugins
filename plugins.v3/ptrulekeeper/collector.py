@@ -254,6 +254,10 @@ def _attach_user_data(
     view.ratio = data.get("ratio")
     view.seeding = data.get("seeding")
     view.seeding_size = data.get("seeding_size")
+    # 上传/下载量必须一起透传：MoviePilot 在 download=0 时把 ratio 写成 0.0，
+    # 只看 ratio 会把「分享率 ∞」误判成「分享率 0，即将封号」。
+    view.upload = data.get("upload")
+    view.download = data.get("download")
     view.credential_error = data.get("err_msg") or ""
 
     day = data.get("updated_day") or ""

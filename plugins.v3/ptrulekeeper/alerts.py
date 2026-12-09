@@ -88,6 +88,27 @@ def _fmt_days(days: int) -> str:
     return f"{days} 天（约 {months // 12} 年）"
 
 
+def _fmt_size(size: Optional[float]) -> str:
+    """
+    把字节数说成人话。
+
+    只用于通知正文里的旁证说明，精度到一位小数即可——用户在这里关心的是
+    「我到底有没有下载过」，而不是精确字节。
+    """
+    if size is None:
+        return "未知"
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return "未知"
+    if value <= 0:
+        return "0"
+    for unit, base in (("TB", 1024 ** 4), ("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if value >= base:
+            return f"{value / base:.1f} {unit}"
+    return f"{value:.0f} B"
+
+
 # ---------------------------------------------------------------------- 单站检查
 
 
@@ -248,10 +269,19 @@ def _account_data_unusable(view: SiteView) -> bool:
     第 2 条刻意不用 ``ratio`` 本身判断：``ratio=0`` 正是要甄别的疑点，
     拿它当证据会自相矛盾。用「同行的其他字段有没有值」来判断更可靠——
     真采集成功过的账号，等级或做种数几乎不可能同时为空。
+
+    ``upload`` / ``download`` 也算有效数据：它们和 ``ratio`` 来自同一次采集，
+    有值就说明这一行确实被成功写入过。
     """
     if view.credential_error:
         return True
-    has_other_data = bool(view.user_level) or view.seeding is not None or view.seeding_size is not None
+    has_other_data = (
+        bool(view.user_level)
+        or view.seeding is not None
+        or view.seeding_size is not None
+        or view.upload is not None
+        or view.download is not None
+    )
     return not has_other_data
 
 
@@ -263,19 +293,28 @@ def check_ratio_risk(view: SiteView) -> List[Risk]:
 
     MP 的 ``SiteUserData.ratio`` 数据库默认值是 ``0``（见
     ``app/db/models/siteuserdata.py``：*显式 None 必须写入 NULL；仅省略分享率时
-    使用默认零值*）。也就是说 ``0.0`` 有两种完全不同的含义：
+    使用默认零值*）。也就是说 ``0.0`` 有三种完全不同的含义：
 
-    - 真的一个字节都没上传过（真实风险）
     - 这一行根本没采集成功过，``0`` 只是建行时的默认值（假警报）
+    - 采集成功了，但这个账号**没有任何下载量**——此时真实分享率是 ``∞``，
+      不是 0（假警报，且是最容易骗过"数据可信度"校验的一类）
+    - 真的上传比例太低（真实风险）
 
     只有 ``None`` 才明确表示"没数据"，但采集失败时并不会写成 NULL。
-    所以这里必须再排除两类情况，否则会把"没采到"报成"分享率危急、可能封号"：
+    所以这里必须依次排除三类情况：
 
-    - ``credential_error`` 非空：MP 自己都说这次采集失败了，数字不可信
-    - 账号数据一个都没采到（``user_level`` 与 ``seeding`` 皆空）：说明这一行
-      从来没被成功写入过，``ratio`` 只是默认零值
+    1. ``credential_error`` 非空：MP 自己都说这次采集失败了，数字不可信
+    2. 账号数据一个都没采到（等级、做种、上下行全空）：这一行从未被成功写入
+    3. ``download <= 0 且 upload > 0``：无下载量，分享率无穷大
 
-    真正分享率为 0 的账号，等级和做种数通常是有值的，不会被这两条误伤。
+    第 3 条是 MoviePilot 采集器的既有行为导致的：``gazelle.py``、``nexus_php.py``、
+    ``nexus_hhanclub.py`` 里都写着
+    ``0.0 if self.download <= 0.0 else round(self.upload / self.download, 3)``，
+    ``small_horse.py`` 与 ``torrent_leech.py`` 更是直接把页面上的 ``∞`` 替换成 ``0``。
+    这些站的等级和做种数都有值，能顺利通过前两道校验，最终被误报成"分享率 0.00、
+    可能限流封号"，还配上"下载免费种子补分享率"这种完全用不上的建议。
+
+    真正分享率为 0 的账号（下载过、上传极少）不受这三条影响，仍会正常告警。
     """
     if _account_data_unusable(view):
         return []
@@ -283,6 +322,12 @@ def check_ratio_risk(view: SiteView) -> List[Risk]:
     ratio = view.ratio
     if ratio is None:
         return []
+
+    # 没有下载量时分享率是 ∞，不是 0。这一条必须在阈值比较之前拦掉：
+    # MoviePilot 已经把 ratio 写成 0.0 了，落到下面任何一步都会误报。
+    if view.has_no_download:
+        return []
+
     try:
         value = float(ratio)
     except (TypeError, ValueError):
@@ -296,6 +341,10 @@ def check_ratio_risk(view: SiteView) -> List[Risk]:
     if rule is not None and rule.seed_min_ratio is not None:
         target = f"站点明确要求分享率不低于 {rule.seed_min_ratio:g}。"
 
+    # 「下载过但上传太少」与「完全没有下载」在处置上完全不同：前者要补上传，
+    # 后者什么都不用做。把这层区分写进正文，用户才不会照搬错误建议。
+    scale = f"当前上传 {_fmt_size(view.upload)}、下载 {_fmt_size(view.download)}。"
+
     return [Risk(
         kind=RiskKind.SHARE_RATIO_LOW,
         level=level,
@@ -303,7 +352,7 @@ def check_ratio_risk(view: SiteView) -> List[Risk]:
         site_name=view.display_name(),
         title=f"{view.display_name()} 分享率 {value:.2f}",
         detail=(
-            f"当前分享率 {value:.2f}，低于 {RATIO_WARN:g}。{target}"
+            f"当前分享率 {value:.2f}，低于 {RATIO_WARN:g}。{target}{scale}"
             "持续低于 1.0 在多数站点会被降级或警告，低到 0.6 以下常见于限流甚至封号。"
         ),
         suggestion="优先下载免费种子补分享率；确认没有需要保种的种子可删。",
@@ -519,13 +568,17 @@ def _has_account(view: SiteView) -> bool:
     判断用户在这个站是否确实有账号。
 
     只看 ``in_mp`` 不够：用户可能删了 MP 里的站点配置，但账号还在。
-    所以再检查有没有账号数据——有等级或分享率，说明 MP 采集过这个号。
+    所以再检查有没有账号数据——有等级、分享率或上下行量，说明 MP 采集过这个号。
+    上下行量必须算进来：只有它们能证明「一行零下载的账号确实存在」，
+    否则那类站会被误判成「没有账号」而漏掉后续所有检查。
     """
     if view.in_mp:
         return True
     if view.user_level:
         return True
     if view.ratio is not None or view.seeding is not None:
+        return True
+    if view.upload is not None or view.download is not None:
         return True
     return False
 

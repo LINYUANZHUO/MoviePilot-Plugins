@@ -277,8 +277,10 @@ def render_site_detail(view: SiteView) -> str:
     account: List[str] = []
     if view.user_level:
         account.append(f"等级 {view.user_level}")
-    if view.ratio is not None:
-        account.append(f"分享率 {view.ratio:.2f}")
+    if view.ratio is not None or view.has_no_download:
+        # 下载量为 0 时显示 ∞：MoviePilot 把这种情况存成了 0.0，
+        # 照搬会把「零下载」说成「分享率 0」，用户看了只会白紧张。
+        account.append(f"分享率 {view.ratio_display()}")
     if view.seeding is not None:
         account.append(f"做种 {view.seeding:g}")
     if account:
