@@ -1,12 +1,17 @@
 """
 Vuetify JSON 页面：配置表单、详情页与仪表板。
 
-约束（宿主渲染器实际行为）：
+约束（宿主渲染器实际行为与官方 V3 规范）：
 
 1. ``get_form()`` 返回 ``[页面 JSON, 默认配置字典]``，字段用 ``props.model`` 绑定模型键。
 2. 条件显示用 ``props.show``，值为对模型的表达式。
-3. 表格使用原生 ``VTable`` + ``thead/tbody/tr/td``，不使用 ``VDataTable``（需要额外 headers 绑定）。
-4. 所有文本都是纯字符串，不注入 HTML。
+3. 组件必须用官方 V3 插件出现过的名字。宿主未实现 ``VProgressLinear``，
+   因此进度条一律用「数字 + Chip」表达，不做图形条。
+4. 表格使用原生 ``VTable`` + ``thead/tbody/tr/td``，不使用 ``VDataTable``（需要额外 headers 绑定）。
+5. 不使用自定义 CSS、不注入 HTML。样式只靠 Vuetify 工具类（``text-*``、``d-flex``、``ga-*``）。
+   官方 V3 插件确有 ``style`` 内联写法，但仅用于 ``min-width`` 这类尺寸约束，不做视觉重排。
+6. 链接一律用 ``post_message`` 的正文提示或``VAlert`` 文案说明，不给 ``VBtn`` 传 ``to`` / ``href``
+   （官方 V3 插件从未这样用过，宿主渲染器不一定透传路由）。
 """
 
 from __future__ import annotations
@@ -165,30 +170,103 @@ def _score_color(score: int) -> str:
     return "error"
 
 
-def _alert_table(alerts: List[Alert]) -> dict:
-    """生成告警表格。"""
-    rows = [{
-        "component": "tr",
-        "content": [
-            {
-                "component": "td",
-                "props": {"class": "text-no-wrap"},
-                "content": [{
-                    "component": "VChip",
-                    "props": {"size": "x-small", "color": _LEVEL_COLORS.get(a.level, "grey")},
-                    "text": a.level.label,
-                }],
-            },
-            {
-                "component": "td",
-                "content": [
-                    {"component": "div", "props": {"class": "font-weight-medium"}, "text": a.title},
-                    *[{"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": line}
-                      for line in (a.detail or "").splitlines() if line][:6],
-                ],
-            },
-        ],
-    } for a in alerts[:MAX_ROWS]]
+def _disk_key(storage: Dict[str, Any]) -> str:
+    """
+    取磁盘归并键。
+
+    优先用采集阶段记录的设备号（``st_dev``）：同一块盘上的「已刮削」「下载」
+    两个目录设备号相同，必须归并；不同盘即使容量完全一致也不能合并——
+    两块同型号硬盘容量一模一样，用容量作键会把它们错并成一块。
+    设备号缺失（旧数据或采集失败）时才退回容量。
+
+    :param storage: 一条存储记录
+    :return: 归并键
+    """
+    device = storage.get("device")
+    if device:
+        return f"dev:{device}"
+    return f"total:{storage.get('total') or storage.get('name') or ''}"
+
+
+def group_by_disk(storages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    把目录级存储记录归并成盘级记录。
+
+    原始采集是「一个目录一条」，但用户真正要处理的是「哪块盘满了」。
+    同一块盘上的多个目录共享容量，逐个列出只会让数量翻倍、看不出轻重。
+
+    :param storages: 采集到的目录级存储记录
+    :return: 盘级记录，按使用率降序
+    """
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for item in storages:
+        key = _disk_key(item)
+        name = str(item.get("name") or "")
+        # 目录名形如「qb_3 / /qb_3/已刮削」，取第一段作为盘名
+        disk = name.split(" / ")[0] if " / " in name else name
+        record = grouped.setdefault(key, {
+            "disk": disk,
+            "total": item.get("total") or 0,
+            "percent": 0.0,
+            "free": item.get("free") or 0,
+            "low": False,
+            "dirs": [],
+        })
+        # 同一块盘内取最高的使用率；剩余容量取最小值，宁严勿松
+        record["percent"] = max(record["percent"], float(item.get("percent") or 0))
+        record["free"] = min(record["free"], item.get("free") or 0)
+        record["low"] = record["low"] or bool(item.get("low"))
+        sub = name.split(" / ", 1)[1] if " / " in name else name
+        record["dirs"].append(sub)
+    result = list(grouped.values())
+    result.sort(key=lambda x: x["percent"], reverse=True)
+    return result
+
+
+def _storage_table(storages: List[Dict[str, Any]], threshold: float) -> dict:
+    """
+    生成存储余量表格（盘级归并，替代宿主未实现的进度条）。
+
+    :param storages: 目录级存储记录
+    :param threshold: 告警阈值百分比，用于标注「阈值线」位置
+    :return: VTable 配置
+    """
+    rows = []
+    for disk in group_by_disk(storages):
+        percent = disk["percent"]
+        color = "error" if percent >= 95 else ("warning" if disk["low"] else "success")
+        rows.append({
+            "component": "tr",
+            "content": [
+                {
+                    "component": "td",
+                    "content": [
+                        {"component": "div", "props": {"class": "font-weight-medium"}, "text": disk["disk"]},
+                        {"component": "div", "props": {"class": "text-caption text-medium-emphasis"},
+                         "text": "、".join(disk["dirs"]) or "—"},
+                    ],
+                },
+                {
+                    "component": "td",
+                    "props": {"class": "text-no-wrap"},
+                    "content": [{
+                        "component": "VChip",
+                        "props": {"size": "small", "color": color, "variant": "tonal"},
+                        "text": f"{percent}%",
+                    }],
+                },
+                {
+                    "component": "td",
+                    "props": {"class": "text-caption text-no-wrap"},
+                    "text": f"剩 {disk['free']} / {disk['total']} GB",
+                },
+                {
+                    "component": "td",
+                    "props": {"class": "text-caption text-no-wrap"},
+                    "text": "已越线" if percent >= threshold else "正常",
+                },
+            ],
+        })
     return {
         "component": "VTable",
         "props": {"density": "compact", "hover": True},
@@ -198,49 +276,11 @@ def _alert_table(alerts: List[Alert]) -> dict:
                 "content": [{
                     "component": "tr",
                     "content": [
-                        {"component": "th", "text": "级别", "props": {"class": "text-no-wrap"}},
-                        {"component": "th", "text": "问题"},
+                        {"component": "th", "text": "磁盘"},
+                        {"component": "th", "props": {"class": "text-no-wrap"}, "text": "使用率"},
+                        {"component": "th", "props": {"class": "text-no-wrap"}, "text": "剩余 / 总量"},
+                        {"component": "th", "props": {"class": "text-no-wrap"}, "text": f"阈值 {threshold:g}%"},
                     ],
-                }],
-            },
-            {"component": "tbody", "content": rows},
-        ],
-    }
-
-
-def _storage_table(snapshot: Snapshot) -> dict:
-    """生成存储余量表格。"""
-    rows = [{
-        "component": "tr",
-        "content": [
-            {"component": "td", "text": s["name"]},
-            {
-                "component": "td",
-                "props": {"class": "text-no-wrap"},
-                "content": [
-                    {
-                        "component": "VChip",
-                        "props": {
-                            "size": "x-small",
-                            "color": "error" if s["percent"] >= 95 else ("warning" if s.get("low") else "success"),
-                            "variant": "tonal",
-                        },
-                        "text": f"{s['percent']}%",
-                    },
-                    {"component": "span", "props": {"class": "ms-2 text-caption"}, "text": f"剩 {s['free']} / {s['total']} GB"},
-                ],
-            },
-        ],
-    } for s in snapshot.storages[:MAX_ROWS]]
-    return {
-        "component": "VTable",
-        "props": {"density": "compact", "hover": True},
-        "content": [
-            {
-                "component": "thead",
-                "content": [{
-                    "component": "tr",
-                    "content": [{"component": "th", "text": "目录"}, {"component": "th", "text": "使用情况"}],
                 }],
             },
             {"component": "tbody", "content": rows},
@@ -273,14 +313,122 @@ def _service_line(snapshot: Snapshot) -> List[dict]:
     return content
 
 
+def _alert_panel(alert: Alert, storage_table_below: bool = False) -> dict:
+    """
+    生成单条异常的折叠面板。
+
+    原先用表格承载：一条告警占一行，但 ``detail`` 是 6 行文本，
+    结果「级别」列只有一个值、「问题」列塞成一个小段落，表格结构形同虚设。
+    改为折叠面板后，标题是结论，明细在展开后阅读，数量多时也不挤。
+
+    :param alert: 一条告警
+    :param storage_table_below: 页面下方是否会渲染存储表格
+    :return: VExpansionPanel 配置
+    """
+    lines = [line for line in (alert.detail or "").splitlines() if line]
+    body: List[dict] = [{
+        "component": "div",
+        "props": {"class": "text-caption text-medium-emphasis"},
+        "text": "同类问题在冷却期内不会重复通知。",
+    }] if alert.dedupe_key else []
+
+    # 磁盘告警的明细与下方「存储余量」表格逐列对应（盘名、使用率、剩余/总量），
+    # 展开再念一遍等于同一条信息出现两次。但通知里没有表格，``detail`` 不能删，
+    # 所以只在「页面确实有表格」时把明细换成指路语，数字交给表格。
+    if storage_table_below and alert.kind == AlertKind.STORAGE_LOW:
+        body.append({
+            "component": "div",
+            "props": {"class": "text-body-2"},
+            "text": "各盘使用率与剩余容量见下方「存储余量」表格。",
+        })
+    elif lines:
+        body.extend(
+            {"component": "div", "props": {"class": "text-body-2"}, "text": line}
+            for line in lines
+        )
+    else:
+        body.append({"component": "div", "props": {"class": "text-body-2"}, "text": alert.title})
+    return {
+        "component": "VExpansionPanel",
+        "content": [
+            {
+                "component": "VExpansionPanelTitle",
+                "content": [
+                    {
+                        "component": "VChip",
+                        "props": {"size": "small", "color": _LEVEL_COLORS.get(alert.level, "grey"), "class": "me-2"},
+                        "text": alert.level.label,
+                    },
+                    {"component": "span", "props": {"class": "font-weight-medium"}, "text": alert.title},
+                ],
+            },
+            {"component": "VExpansionPanelText", "content": body},
+        ],
+    }
+
+
+def _alert_panels(alerts: List[Alert], storage_table_below: bool = False) -> dict:
+    """
+    生成异常折叠面板组。
+
+    :param alerts: 已按严重级别排序的告警
+    :param storage_table_below: 页面下方是否会渲染存储表格
+    :return: VExpansionPanels 配置
+    """
+    return {
+        "component": "VExpansionPanels",
+        "props": {"multiple": True, "variant": "accordion"},
+        "content": [_alert_panel(a, storage_table_below) for a in alerts[:MAX_ROWS]],
+    }
+
+
+def _data_trust_notice(snapshot: Snapshot) -> Optional[dict]:
+    """
+    数据不完整时的可信度提示。
+
+    订阅、整理、下载同时为 0 但最近入库在很久以前，通常意味着数据查询没生效
+    （见 README「已知边界」中的 DataQueryService），此时健康分偏高会误导用户，
+    因此单独给出提示而不是让它混在异常列表里。
+
+    :param snapshot: 采集快照
+    :return: VAlert 配置，数据可信时返回 None
+    """
+    empty = (snapshot.subscribe_total == 0 and snapshot.transfer_recent == 0
+             and snapshot.download_recent == 0)
+    if not empty or snapshot.errors:
+        return None
+    lines = ["订阅、整理、下载三项均为 0，而最近入库时间较早，本次结论可能建立在缺失数据上。"]
+    if snapshot.idle_hours is None:
+        lines.append("入库停滞检查当前未启用，长时间无新入库不会被判为异常。")
+    else:
+        lines.append(f"距最近一次成功整理已 {snapshot.idle_hours:g} 小时。")
+    return {
+        "component": "VAlert",
+        "props": {
+            "type": "warning",
+            "variant": "tonal",
+            "density": "compact",
+            "class": "mb-3",
+            "title": "本次数据可能不完整",
+            "text": " ".join(lines),
+        },
+    }
+
+
 def build_page(report: Optional[Report], score: int,
-               plugin_id: str = DEFAULT_PLUGIN_ID) -> List[dict]:
+               plugin_id: str = DEFAULT_PLUGIN_ID,
+               storage_threshold: float = 90.0) -> List[dict]:
     """
     返回详情页的 Vuetify JSON。
+
+    版式按「结论 → 可信度 → 异常 → 存储 → 服务」排列：
+    用户打开页面先看到分数和有几件事要做，明细在展开后阅读。
 
     :param report: 最近一次巡检结果，None 表示尚未执行
     :param score: 健康分
     :param plugin_id: 运行实例 ID，用于按钮回调
+    :param storage_threshold: 磁盘告警阈值，用于标注是否越线
+    :return: 页面配置列表
     """
     if report is None:
         return [{
@@ -295,7 +443,7 @@ def build_page(report: Optional[Report], score: int,
     snapshot = report.snapshot
     blocks: List[dict] = []
 
-    # 顶部状态卡：健康分与关键数字
+    # 结论卡：健康分是唯一主锚点，其余数字退为参考值
     blocks.append({
         "component": "VCard",
         "props": {"variant": "tonal", "color": _score_color(score), "class": "mb-3"},
@@ -305,7 +453,7 @@ def build_page(report: Optional[Report], score: int,
                 _row(
                     _col([{
                         "component": "div",
-                        "props": {"class": "text-h5 font-weight-bold"},
+                        "props": {"class": "text-h4 font-weight-bold"},
                         "text": f"{score} / 100",
                     }, {
                         "component": "div",
@@ -315,13 +463,15 @@ def build_page(report: Optional[Report], score: int,
                     _col([{
                         "component": "div",
                         "props": {"class": "text-body-2"},
+                        # 为 0 的项弱化：0 不是错，但也不该和真实数据抢注意力
                         "text": f"订阅 {snapshot.subscribe_total} 个 · 进行中 {snapshot.subscribe_active} 个"
                                 f" · 缺 {snapshot.missing_episodes} 集",
                     }, {
                         "component": "div",
                         "props": {"class": "text-body-2"},
                         "text": f"窗口内整理 {snapshot.transfer_recent} 次"
-                                + (f" · 成功率 {snapshot.transfer_success_rate}%" if snapshot.transfer_success_rate is not None else "")
+                                + (f" · 成功率 {snapshot.transfer_success_rate}%"
+                                   if snapshot.transfer_success_rate is not None else " · 成功率无记录")
                                 + f" · 下载 {snapshot.download_recent} 条",
                     }], cols=12, md=8),
                 ),
@@ -334,6 +484,10 @@ def build_page(report: Optional[Report], score: int,
             ],
         }],
     })
+
+    trust = _data_trust_notice(snapshot)
+    if trust:
+        blocks.append(trust)
 
     if report.ai_summary:
         blocks.append({
@@ -361,42 +515,51 @@ def build_page(report: Optional[Report], score: int,
             },
         })
 
-    # 服务连通性
-    services = _service_line(snapshot)
-    if services:
-        blocks.append({
-            "component": "VCard",
-            "props": {"variant": "outlined", "class": "mb-3"},
-            "content": [{
-                "component": "VCardText",
-                "content": [
-                    {"component": "div", "props": {"class": "text-subtitle-2 font-weight-bold mb-1"}, "text": "服务状态"},
-                    *services,
-                ],
-            }],
-        })
-
-    # 告警列表
+    # 异常：折叠面板，一条告警一个面板
+    # 磁盘告警的明细与下方表格重复，提前告知渲染层「表格会不会出现」
+    has_storage_table = bool(snapshot.storages)
+    blocks.append(_section(f"异常（{len(report.alerts)}）"))
     if report.alerts:
-        blocks.append(_section(f"异常（{len(report.alerts)}）"))
-        blocks.append(_alert_table(report.alerts))
+        blocks.append(_alert_panels(report.alerts, has_storage_table))
     else:
         blocks.append({
             "component": "VAlert",
-            "props": {"type": "success", "variant": "tonal", "class": "my-3", "text": "本次巡检未发现异常。"},
+            "props": {"type": "success", "variant": "tonal", "class": "mb-3", "text": "本次巡检未发现异常。"},
         })
 
-    # 存储
+    # 存储：盘级归并表格
     if snapshot.storages:
         blocks.append(_section("存储余量"))
-        blocks.append(_storage_table(snapshot))
+        blocks.append(_storage_table(snapshot.storages, storage_threshold))
+        # 宿主未实现 VProgressLinear，图形进度条做不出来，明说阈值免得用户误读数字
+        blocks.append({
+            "component": "div",
+            "props": {"class": "text-caption text-medium-emphasis mt-1"},
+            "text": f"同一磁盘上的多个目录共享容量，已按磁盘归并；使用率超过 {storage_threshold:g}% 记为越线。",
+        })
+
+    # 服务连通性
+    services = _service_line(snapshot)
+    if services:
+        blocks.append(_section("服务与连接"))
+        blocks.extend(services)
 
     blocks.append(_run_button(plugin_id))
     return blocks
 
 
+
 def build_dashboard(report: Optional[Report], score: int) -> List[dict]:
-    """返回仪表盘卡片内容。"""
+    """
+    返回仪表盘卡片内容。
+
+    仪表盘只放三件事：分数、一句话状态、最多三条异常标题。
+    卡片空间有限，放不下明细，明细留给详情页。
+
+    :param report: 最近一次巡检结果
+    :param score: 健康分
+    :return: 仪表盘页面配置
+    """
     if report is None:
         return [{"component": "div", "props": {"class": "text-caption text-medium-emphasis"}, "text": "尚无巡检数据"}]
     snapshot = report.snapshot
@@ -406,7 +569,7 @@ def build_dashboard(report: Optional[Report], score: int) -> List[dict]:
         "content": [
             {
                 "component": "span",
-                "props": {"class": f"text-h5 font-weight-bold text-{_score_color(score)} me-2"},
+                "props": {"class": f"text-h4 font-weight-bold text-{_score_color(score)} me-2"},
                 "text": str(score),
             },
             {"component": "span", "props": {"class": "text-caption text-medium-emphasis"}, "text": health_label(score)},

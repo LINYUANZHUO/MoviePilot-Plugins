@@ -151,19 +151,38 @@ class AlertRules:
         return alerts
 
     def _storage_alerts(self, snapshot: Snapshot) -> List[Alert]:
-        """磁盘余量不足。"""
+        """
+        磁盘余量不足。
+
+        采集结果是一个目录一条，但同一块盘上的「已刮削」「下载」两个目录共享容量，
+        逐目录报告会把 3 块盘说成 6 个问题，用户按数字去处理会白忙一遍。
+        这里按 ``total`` 归并成盘级结论，明细行仍保留每个目录的使用率。
+        """
         if not self.warn_storage:
             return []
         low = [s for s in snapshot.storages if s.get("low")]
         if not low:
             return []
+        # 用设备号归并；缺失时退回容量。容量相同的两块盘不能被错并，
+        # 因此采集阶段必须写入 device，见 collector._disk_device。
+        disks: Dict[str, List[Dict[str, Any]]] = {}
+        for item in low:
+            device = item.get("device")
+            key = f"dev:{device}" if device else f"total:{item.get('total') or item.get('name') or ''}"
+            disks.setdefault(key, []).append(item)
+        lines = []
+        for items in sorted(disks.values(), key=lambda g: max(i["percent"] for i in g), reverse=True):
+            worst = max(items, key=lambda i: i["percent"])
+            disk = str(worst.get("name") or "").split(" / ")[0]
+            lines.append(
+                f"{disk}：已用 {worst['percent']}%，剩余 {worst['free']} GB / {worst['total']} GB"
+                + (f"（{len(items)} 个目录）" if len(items) > 1 else "")
+            )
         return [Alert(
             kind=AlertKind.STORAGE_LOW,
             level=AlertLevel.CRITICAL if any(s["percent"] >= 95 for s in low) else AlertLevel.WARNING,
-            title=f"{len(low)} 个目录所在磁盘余量不足",
-            detail="\n".join(
-                f"{s['name']}：已用 {s['percent']}%，剩余 {s['free']} GB / {s['total']} GB" for s in low
-            ),
+            title=f"{len(disks)} 块磁盘剩余空间不足",
+            detail="\n".join(lines),
             dedupe_key="storage_low",
             link="#/setting?tab=directory",
         )]

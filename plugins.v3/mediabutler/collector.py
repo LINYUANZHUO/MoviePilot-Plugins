@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -295,6 +296,25 @@ def _dir_paths(value: Any) -> List[str]:
     return [str(value)]
 
 
+def _disk_device(path: str) -> Optional[str]:
+    """
+    取路径所在磁盘的设备标识。
+
+    同一块盘上的多个目录必须合并统计，不同盘则不能合并。而「容量相同」
+    并不能证明是同一块盘——两块同型号硬盘的容量会完全一致。
+    因此优先用 ``st_dev``（设备号）作为标识，取不到时才退回容量。
+
+    :param path: 已存在的路径
+    :return: 设备标识，无法获取时返回 None
+    """
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    # Windows 下 st_dev 同样是卷标识，Linux 下是主次设备号，两者都可用来判等
+    return f"{st.st_dev}"
+
+
 def collect_storages(low_percent: float) -> Tuple[Dict[str, Any], List[str]]:
     """
     按本地媒体库与下载目录统计磁盘余量。
@@ -349,6 +369,8 @@ def collect_storages(low_percent: float) -> Tuple[Dict[str, Any], List[str]]:
                     "free": round(usage.free / (1024 ** 3), 1),
                     "total": round(usage.total / (1024 ** 3), 1),
                     "low": percent >= low_percent,
+                    # 设备标识：同盘的多个目录据此归并，容量相同不代表同一块盘
+                    "device": _disk_device(key),
                 })
     # 使用率高的排在前面
     data["storages"].sort(key=lambda x: x["percent"], reverse=True)

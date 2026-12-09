@@ -6,7 +6,7 @@
 
 | 插件 | ID | 版本 | 说明 |
 |---|---|---|---|
-| [影库体检](plugins.v3/mediabutler/README.md) | `MediaButler` | 0.0.4 | 巡检订阅进度、整理失败、服务连通性与磁盘余量 |
+| [影库体检](plugins.v3/mediabutler/README.md) | `MediaButler` | 0.0.5 | 巡检订阅进度、整理失败、服务连通性与磁盘余量 |
 | [PT规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.0.5 | 整理 PT 站点规则档案，提醒保号风险 |
 
 ---

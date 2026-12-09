@@ -96,7 +96,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.4"
+    plugin_version = "0.0.5"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -224,7 +224,8 @@ class MediaButler(_PluginBase):
     def get_page(self) -> List[dict]:
         """返回巡检详情页。"""
         score = health_score(self._report.snapshot, self._report.alerts) if self._report else 0
-        return build_page(self._report, score, self.__class__.__name__)
+        threshold = float(self._config.get("storage_warn_percent") or 90)
+        return build_page(self._report, score, self.__class__.__name__, threshold)
 
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         """声明一个仪表盘卡片。"""
