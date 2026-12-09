@@ -326,11 +326,7 @@ def _alert_panel(alert: Alert, storage_table_below: bool = False) -> dict:
     :return: VExpansionPanel 配置
     """
     lines = [line for line in (alert.detail or "").splitlines() if line]
-    body: List[dict] = [{
-        "component": "div",
-        "props": {"class": "text-caption text-medium-emphasis"},
-        "text": "同类问题在冷却期内不会重复通知。",
-    }] if alert.dedupe_key else []
+    body: List[dict] = []
 
     # 磁盘告警的明细与下方「存储余量」表格逐列对应（盘名、使用率、剩余/总量），
     # 展开再念一遍等于同一条信息出现两次。但通知里没有表格，``detail`` 不能删，
@@ -371,14 +367,28 @@ def _alert_panels(alerts: List[Alert], storage_table_below: bool = False) -> dic
     """
     生成异常折叠面板组。
 
+    面板下方统一挂一行说明冷却机制，而不是每条告警各挂一次——
+    这句话讲的是通知行为，与具体哪条告警无关，逐条重复只是噪音。
+
     :param alerts: 已按严重级别排序的告警
     :param storage_table_below: 页面下方是否会渲染存储表格
     :return: VExpansionPanels 配置
     """
+    panels = [_alert_panel(a, storage_table_below) for a in alerts[:MAX_ROWS]]
     return {
-        "component": "VExpansionPanels",
-        "props": {"multiple": True, "variant": "accordion"},
-        "content": [_alert_panel(a, storage_table_below) for a in alerts[:MAX_ROWS]],
+        "component": "div",
+        "content": [
+            {
+                "component": "VExpansionPanels",
+                "props": {"multiple": True, "variant": "accordion"},
+                "content": panels,
+            },
+            {
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis mt-1"},
+                "text": "同类问题在冷却期内只通知一次，异常计数不受影响。",
+            },
+        ],
     }
 
 

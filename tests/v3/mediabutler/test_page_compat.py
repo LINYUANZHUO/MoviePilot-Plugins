@@ -244,8 +244,22 @@ class TestPageStructure:
                   dedupe_key="storage_low"),
         ])
         page = build_page(report, 75)
-        assert any(n.get("component") == "VExpansionPanels" for n in page)
+        # 面板外面包了一层 div 挂冷却说明，所以用递归收集而不是只看顶层
+        assert "VExpansionPanels" in _components(page)
         assert not any(n.get("component") == "VTable" and "级别" in str(n) for n in page)
+
+    def test_cooling_note_shown_once(self):
+        """冷却说明讲的是通知机制，与具体告警无关，整页只该出现一次。"""
+        report = _make_report(alerts=[
+            Alert(kind=AlertKind.STORAGE_LOW, level=AlertLevel.CRITICAL,
+                  title="磁盘不足", detail="qb_3", dedupe_key="storage_low"),
+            Alert(kind=AlertKind.TRANSFER_FAILED, level=AlertLevel.WARNING,
+                  title="整理失败", detail="某剧", dedupe_key="transfer_failed"),
+            Alert(kind=AlertKind.LIBRARY_IDLE, level=AlertLevel.WARNING,
+                  title="无新入库", detail="最近 27 小时", dedupe_key="library_idle"),
+        ])
+        dumped = str(build_page(report, 60))
+        assert dumped.count("冷却期内") == 1
 
     def test_detail_lines_rendered_separately(self):
         """明细多行必须拆成多个组件，而不是塞进一个 text 里换行。"""
