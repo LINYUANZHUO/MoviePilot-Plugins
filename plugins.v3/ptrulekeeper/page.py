@@ -481,14 +481,27 @@ def _button(label: str, path: str, plugin_id: str, color: str = "primary",
 
 
 def _action_bar(plugin_id: str) -> dict:
-    """生成顶部操作栏。"""
+    """
+    生成顶部操作栏。
+
+    摘要按钮下面附一行冷却说明。这不是装饰：冷却期内点按钮会返回
+    「刚刚已发送过摘要，请 XX 秒后再试」，用户看到这句提示如果事先不知道
+    有这个机制，很容易以为是按钮坏了或插件出故障。提前写清能省掉一轮排查。
+    """
     return {
         "component": "div",
-        "props": {"class": "d-flex flex-wrap align-center my-3"},
+        "props": {"class": "my-3"},
         "content": [
-            _button("立即检查", "check", plugin_id),
-            _button("发送摘要", "digest", plugin_id, color="secondary"),
-            _button("导出规则库", "export", plugin_id, color="grey"),
+            {
+                "component": "div",
+                "props": {"class": "d-flex flex-wrap align-center"},
+                "content": [
+                    _button("立即检查", "check", plugin_id),
+                    _button("发送摘要", "digest", plugin_id, color="secondary"),
+                    _button("导出规则库", "export", plugin_id, color="grey"),
+                ],
+            },
+            _muted("摘要设有 90 秒冷却：连点或定时任务同时触发时只会发出一条，不会重复推送。"),
         ],
     }
 
