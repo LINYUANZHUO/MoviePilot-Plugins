@@ -5,8 +5,15 @@
  * 任何一条全局选择器都可能改掉 MoviePilot 自己的界面。构建时还有一层
  * postcss 过滤兜底（见 vite.config.js），但作用域是最可靠的一道。
  *
- * 颜色一律走 CSS 变量，明暗两套通过宿主注入的 .v-theme--dark 切换——
- * 那是 Vuetify 自己的主题类名，跟着宿主走，插件不必自己判断。
+ * 颜色一律走 CSS 变量。明暗切换用**自己的 `.mb-dark` 类**，不用
+ * `.v-theme--dark`——宿主根本没有那个类。MoviePilot 的 Vuetify 主题名叫
+ * `plain` 与 `glass`（`src/plugins/vuetify/theme.ts`），明暗是改主题对象的
+ * `dark` 字段实现的，类名不随明暗变。写成 `.v-theme--dark` 的规则在真机上
+ * 永远不命中，而本地预览（自建主题恰好叫 dark）却完全正常，问题因此被掩盖。
+ *
+ * 组件从 `useTheme().global.current.value.dark` 读出明暗，挂 `mb-dark` 类。
+ * 用同元素选择器 `.mb-root.mb-dark`，不依赖祖先链，也就不受 VDialog
+ * teleport 到 body 的影响。
  */
 
 .mb-root {
@@ -46,9 +53,8 @@
   overflow: hidden;
 }
 
-/* 暗色：跟随宿主的 Vuetify 主题类，不自己维护开关 */
-.v-theme--dark .mb-root,
-.mb-root.v-theme--dark {
+/* 暗色：组件从 useTheme 读到 dark=true 后自己挂 .mb-dark，不依赖宿主类名 */
+.mb-root.mb-dark {
   --mb-bg: #14130f;
   --mb-surface: #1c1a16;
   --mb-ink: #f2eee6;

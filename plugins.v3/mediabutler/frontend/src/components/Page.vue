@@ -10,6 +10,7 @@
  * 的一个位置，60 分处有基线。用户离开后能记住「指针停在哪儿」。
  */
 import { computed, onMounted, ref } from 'vue'
+import { useTheme } from 'vuetify'
 import {
   dataIsIncomplete,
   fmtGB,
@@ -32,6 +33,19 @@ const props = defineProps({
 
 // 运行实例 ID 优先用 pluginId，虚拟分身场景下才是 sourcePluginId
 const pid = computed(() => props.pluginId || props.sourcePluginId || '')
+
+/**
+ * 明暗。
+ *
+ * 不用 `.v-theme--dark`：MoviePilot 的 Vuetify 主题名叫 `plain` / `glass`，
+ * 明暗是主题对象的 `dark` 字段，类名不随明暗变。宿主 DOM 上不存在
+ * `.v-theme--dark`，写它的规则在真机永远不命中（细节见 tokens.css 顶部）。
+ *
+ * 读 current.dark 后自己在根节点挂 `mb-dark`，用同元素选择器取暗色变量，
+ * 不依赖祖先链——详情页也在 VDialog 里，会被 teleport 到 body。
+ */
+const theme = useTheme()
+const isDark = computed(() => theme?.global?.current?.value?.dark === true)
 
 const state = ref('loading') // loading | ready | empty | error
 const errorText = ref('')
@@ -135,7 +149,7 @@ onMounted(load)
 </script>
 
 <template>
-  <div class="mb-root">
+  <div class="mb-root" :class="{ 'mb-dark': isDark }">
     <!-- 加载态：骨架，不是空白 -->
     <div v-if="state === 'loading'" class="mb-shell">
       <div class="mb-gauge" aria-hidden="true">

@@ -227,7 +227,7 @@ npm run dev          # 本地验收：http://localhost:5183/preview.html
 `@module-federation/vite` 构建出的 `remoteEntry.js` 会引用 `dist/assets` 下
 多个运行时分块（`index-*`、`hostInit-*`、`vite-preload-helper-*`、
 `_virtual_mf-*` 等），所以**整个 `dist/assets` 目录必须完整提交**，
-不能像 OriginJS 那样只挑几个文件名。当前产物 18 个文件，少一个都可能在
+不能像 OriginJS 那样只挑几个文件名。当前产物 19 个文件，少一个都可能在
 运行时才报错。
 
 本地验收页可以切换四种状态（正常 / 空 / 错误 / 加载）、明暗主题，
@@ -250,9 +250,52 @@ Chrome 的 `--window-size` 最小约 500px，直接截不出真实的手机视�
   插件页面嵌在宿主里，这些选择器会把整个 MoviePilot 改成另一副样子。
   但判据要看**选择器实际作用的目标**，不能只看「出现过 `.v-`」——
   这里出过一次真实事故：早期的过滤写成 `selector.includes('.v-')`，把
-  `.v-theme--dark .mb-root { --mb-bg: ... }` 这类暗色变量覆盖整条删了，
-  暗色模式下插件仍是亮色底，白纸贴在黑界面上。构建不报错，产物里只是静静少一段。
+  暗色变量覆盖整条删了，暗色模式下插件仍是亮色底，白纸贴在黑界面上。
+  构建不报错，产物里只是静静少一段。
   现在 `test_dark_theme_variables_survive_build` 会直接查产物里暗色底是否还在。
+- **绝对不要用 `.v-theme--dark` 这个类。宿主根本没有它。**
+  这条是 0.0.10 修复失败的真根因，代价最高，务必先记住再写样式。
+
+  事实：MoviePilot 前端的 Vuetify 只定义两套主题，名为 `plain` 与 `glass`
+  （`src/plugins/vuetify/theme.ts`：`defaultTheme: 'plain'`，
+  `themes: { glass, plain }`）。明暗切换**不换主题名**，而是把主题对象的
+  `dark` 布尔值改掉（`src/utils/themePalette.ts`：`theme.dark = palette.dark`）。
+  所以 DOM 上的类名永远是 `.v-theme--plain`（或 `--glass`），
+  `.v-theme--dark` 从头到尾不存在。写成 `.v-theme--dark .mb-root` 的规则
+  是真机上永不适用的死代码，不报错、不警告。
+
+  正确的判据只有主题对象的 `dark` 字段，与主题叫什么无关：
+
+  ```js
+  const theme = useTheme()               // 必须在 setup 内调用
+  const isDark = computed(() => theme?.global?.current?.value?.dark === true)
+  ```
+
+  读到后自己在根节点挂一个类，样式用**同元素选择器**：
+
+  ```html
+  <div class="mb-root" :class="{ 'mb-dark': isDark }">
+  ```
+
+  ```css
+  .mb-root.mb-dark { --mb-bg: #14130f; /* ... */ }
+  ```
+
+  同元素选择器不依赖祖先链，所以设置弹窗被 `VDialog` teleport 到 `body`
+  之下、脱离主题子树也不影响。
+
+  也不要写 `theme.global.name === 'dark'`——宿主主题名是 plain/glass，
+  这个判断恒为 false，同样静默失效。
+
+  **本地预览必须与宿主同名**。预览原本自建 `light` / `dark` 两套主题，
+  于是 `.v-theme--dark` 在预览里完美命中、截图全绿，装到宿主全错。
+  预览的意义在于复现真机，配置一旦与宿主不同，它能"证明"任何错误实现是对的。
+  现在 `preview.js` 的主题名就是 `plain` / `glass`，明暗只改 `dark` 字段，
+  并且连 `colors` 一起换（只翻 `dark` 会让 VCard 留白底而插件文字已转浅色）。
+
+  守门员是 `TestNoFakeThemeClass` 四项：源码里不许出现 `.v-theme--dark` 选择器、
+  `tokens.css` 里 `--mb-bg` 的入口必须恰好是 `.mb-root` 与 `.mb-root.mb-dark` 两条、
+  产物里不许出现 `v-theme--dark`、三个组件必须从主题对象而非主题名推导明暗。
 - **`get_form()` 必须返回 `[], 当前配置`**。空 schema 是宿主加载 `./Config`
   组件的开关；返回非空 schema 会被当成 JSON 表单，而 Vue 模式下的插件并没有写
   JSON 表单，设置页会残缺。
@@ -261,7 +304,7 @@ Chrome 的 `--window-size` 最小约 500px，直接截不出真实的手机视�
 - **不要用 `VCronField` 这类宿主私有控件**。它们只在宿主 JSON 表单渲染器里注册，
   组件级联邦加载时能否用无法验证，失效是静默的。用 `VTextField` + 预设标签更稳。
 
-当前共 145 项单元测试 + 60 项宿主级契约测试（两个插件合计）。
+当前共 481 项单元测试通过；影库体检的宿主级契约测试 32 项通过。
 
 ## 已知边界
 

@@ -58,18 +58,30 @@ const emit = defineEmits(['save', 'close', 'switch'])
 /**
  * 主题。
  *
- * 不能只靠 `.v-theme--dark .mb-config` 这种祖先选择器：设置弹窗在宿主里是
- * `VDialog`，Vuetify 默认把它 teleport 到 body 下，祖先链上是否带主题类取决于
- * 宿主把 `v-theme--dark` 挂在 VOverlay 内容元素还是更外层。实测宿主
- * `VOverlay.mjs:264` 会把 themeClasses 加到内容元素上，所以祖先链通常是有的；
- * 但这条路依赖 Vuetify 内部实现，换个版本就可能断。
+ * **宿主根本不存在 `.v-theme--dark` 这个类。**
  *
- * 读主题上下文是稳的：`useTheme()` 拿的是 Vuetify 的 provide，与 DOM 位置无关。
- * 拿到后自己在根节点挂 `mb-root`（取 tokens.css 的变量）与 `v-theme--dark`
- * （命中 `.mb-root.v-theme--dark` 这条同元素选择器），两条路都留着。
+ * MoviePilot 前端的 Vuetify 只定义了两套主题，名字是 `plain` 与 `glass`
+ * （`src/plugins/vuetify/theme.ts`：`defaultTheme: 'plain'`，
+ * `themes: { glass, plain }`），明暗是通过把主题对象的 `dark` 字段在
+ * 运行时改成 true/false 实现的（`themePalette.ts` 里 `theme.dark = palette.dark`）。
+ *
+ * 所以 DOM 上的类名永远是 `.v-theme--plain` 或 `.v-theme--glass`——
+ * 主题名与明暗是两个维度，名字不随明暗变。任何写成
+ * `.v-theme--dark .xxx` 的规则在真机上**永远不会命中**，暗色变量永远不生效。
+ * 这就是「本地预览正常、装到宿主里不跟随主题」的真正原因：
+ * 预览页自建的主题恰好叫 dark，把问题掩盖了。
+ *
+ * 唯一可靠的判据是主题对象的 `dark` 布尔值，与主题叫什么无关：
+ *   theme.global.current.value.dark
+ *
+ * 拿到后挂到根节点的 `mb-dark` 类上，tokens.css 用 `.mb-root.mb-dark`
+ * 命中——同元素选择器，不依赖祖先链，也就不受 VDialog teleport 到 body 影响。
  */
 const theme = useTheme()
-const isDark = computed(() => theme?.global?.current?.value?.dark === true)
+const isDark = computed(() => {
+  // current 在宿主切主题的瞬间可能短暂为空，兜底成亮色而不是崩掉
+  return theme?.global?.current?.value?.dark === true
+})
 
 const local = ref({ ...DEFAULTS })
 const saving = ref(false)
@@ -187,7 +199,7 @@ onMounted(loadConfig)
 </script>
 
 <template>
-  <div class="mb-root mb-config" :class="{ 'v-theme--dark': isDark }">
+  <div class="mb-root mb-config" :class="{ 'mb-dark': isDark }">
     <div class="mb-config__title">影库体检设置</div>
 
     <VAlert v-if="message.text" :type="message.type || 'info'" variant="tonal" density="compact" class="mb-config__alert">
@@ -384,8 +396,9 @@ onMounted(loadConfig)
  * 按钮这些 Vuetify 控件也会正常跟随主题，唯独这几行自己写的文字不变色。
  * 一眼看过去像是「没生效」而不是「写错了」。
  *
- * 根节点同时挂 `mb-root` 才有变量可用（tokens.css 把变量定义在 .mb-root 上），
- * 并叠 `v-theme--dark` 命中 `.mb-root.v-theme--dark`，不依赖祖先链。
+ * 根节点必须同时挂 `mb-root` 才有变量可用（tokens.css 把变量定义在 .mb-root 上），
+ * 暗色时再叠自己的 `mb-dark`，命中 `.mb-root.mb-dark`——同元素选择器，
+ * 不依赖祖先链，也就不受 VDialog teleport 到 body 影响。
  */
 .mb-config {
   min-width: 0;

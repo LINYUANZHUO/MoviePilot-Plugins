@@ -3,10 +3,10 @@
  *
  * 这个文件只服务 preview.html，不参与联邦构建。它做两件宿主才会做的事：
  *   1. 提供 api.get / api.post（宿主注入的 axios 实例的等价物）
- *   2. 在根节点挂 `.v-theme--dark`，让组件能像在真实宿主里一样切换明暗
+ *   2. 复刻宿主的**主题结构**：主题名 plain / glass，明暗只改 dark 布尔值
  *
- * URL 参数：?state=ready|empty|error|loading  &theme=light|dark
- * 两个参数都支持，方便直接用 headless 浏览器截图。
+ * URL 参数：?state=ready|empty|error|loading  &theme=light|dark  &view=page|config|dashboard
+ * 都支持，方便直接用 headless 浏览器截图。
  */
 import { createApp, h, ref, watchEffect } from 'vue'
 import { createVuetify, useTheme } from 'vuetify'
@@ -29,22 +29,56 @@ const vuetify = createVuetify({
   components,
   directives,
   theme: {
-    defaultTheme: 'light',
     /*
-     * 明暗两套都要显式声明。
+     * 主题名必须与宿主一致：`plain` / `glass`。
      *
-     * 宿主用 `app.use(vuetify)` 全局切主题，`useTheme().global.name.value`
-     * 一变，Vuetify 就给 VApp 换主题类，并让所有 useTheme() 的消费者跟着变。
-     * 预览只给 document.body 加个 dark 类是不够的——那不会改 Vuetify 的主题
-     * 状态，组件里 useTheme() 读到的永远是 light，暗色下自己挂的主题类
-     * 就不会出现，看起来像「组件没跟随主题」。
+     * 这里踩过一个代价很高的坑。预览原本自建 `light` / `dark` 两套主题，
+     * 看起来「明暗切换正常」，于是插件里写的 `.v-theme--dark .mb-root`
+     * 在预览里全都能命中——但宿主的主题名叫 plain / glass
+     * （`MoviePilot-Frontend/src/plugins/vuetify/theme.ts`），明暗是靠改
+     * 主题对象的 `dark` 字段实现的，**类名永远是 .v-theme--plain**。
+     *
+     * 结果就是：预览一片正常，装到宿主里暗色变量从来没生效过。
+     * 预览环境自己造的差异把真 bug 完全掩盖了。
+     *
+     * 现在两个主题名与宿主一致，明暗只由 `dark` 字段区分——
+     * 这才是唯一能在预览里复现真机行为的配置。
+     *
+     * 注意只改 `dark` 布尔值还不够：宿主 `themePalette.ts` 是同时把
+     * 整套 colors 也换掉的（`Object.assign(theme.colors, palette.colors)`
+     * 之类）。只翻 dark 会让 VApp/VCard 这些宿主控件保持亮色底，
+     * 而插件组件自己的文字已经转成浅色 → 白底白字。
+     * 所以下面的 watchEffect 必须连 colors 一起改，见 PALETTES。
      */
+    defaultTheme: 'plain',
     themes: {
-      light: { dark: false },
-      dark: { dark: true },
+      plain: { dark: false },
+      glass: { dark: false },
     },
   },
 })
+
+/**
+ * 两套最小配色，只列预览里真正会被用到的键。
+ *
+ * 取值对齐宿主 glass 主题的明暗两端（暗端就是插件 tokens 的底色，
+ * 这样卡片和插件内容看起来是同一块界面）。不是要做完整主题，
+ * 只为让「跟随明暗」这件事在预览里可见、可截图。
+ */
+const PALETTES = {
+  light: {
+    background: '#f7f5f2',
+    surface: '#ffffff',
+    'on-surface': '#1a1917',
+    'on-background': '#1a1917',
+  },
+  dark: {
+    background: '#14130f',
+    surface: '#1c1a16',
+    'on-surface': '#f2eee6',
+    'on-background': '#f2eee6',
+  },
+}
 
 const params = new URLSearchParams(location.search)
 const state = ref(params.get('state') || 'ready')
@@ -195,12 +229,27 @@ const Root = {
     /*
      * 用真正的 VApp 而不是手搓一个带主题类的 div。
      *
-     * VApp 会读 Vuetify 的主题状态自己挂 `v-theme--dark`，和宿主完全一致；
-     * 手搓的容器只是在外观上像，useTheme() 拿到的仍是 light。
+     * VApp 会读 Vuetify 的主题状态自己挂 `.v-theme--plain` 并带上
+     * `--v-theme-*` 变量，和宿主完全一致；手搓的容器只是外观上像，
+     * useTheme() 拿到的仍是未初始化状态。
      */
     const vt = useTheme()
     watchEffect(() => {
-      vt.global.name.value = theme.value
+      /*
+       * 与宿主一样：主题名固定 plain，明暗只改主题对象本身。
+       * 不要去改 global.name——宿主切明暗时不换主题名，
+       * 换名字会让预览跑在一条真机上不存在的路径上。
+       *
+       * 两件事都要做：
+       *   1. dark = true/false  ← 组件里的 useTheme().current.dark 靠这个
+       *   2. colors 一起换      ← VApp/VCard 的底色靠这个
+       * 只做第 1 件会出现「卡片白底 + 插件浅色字」的假故障。
+       */
+      const t = vt.themes.value.plain
+      if (!t) return
+      const dark = theme.value === 'dark'
+      t.dark = dark
+      Object.assign(t.colors, PALETTES[dark ? 'dark' : 'light'])
     })
     return () =>
       h(
@@ -260,8 +309,9 @@ createApp(Root).use(vuetify).mount('#stage')
 
 // ---- 验收工具条 ----
 /*
- * 主题切换只改 `theme` 这个 ref。VApp 里挂了 watchEffect 把它写进
- * Vuetify 的 `global.name`，主题类由 Vuetify 自己挂。
+ * 主题切换只改 `theme` 这个 ref。VApp 里挂的 watchEffect 把它写进
+ * `vt.themes.value.plain.dark`，主题类由 Vuetify 自己挂（永远是
+ * `.v-theme--plain`，只是变量值变了）。
  * 不要再往 body 上手动加 dark 类：那是两套并行状态，容易不一致。
  */
 

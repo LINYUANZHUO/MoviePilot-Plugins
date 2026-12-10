@@ -514,8 +514,7 @@
 }
 
 /* 暗色下朱红底配白字只有 3.3:1，改成暖近黑，约 5.1:1 */
-.v-theme--dark .mb-btn--primary,
-.mb-root.v-theme--dark .mb-btn--primary {
+.mb-root.mb-dark .mb-btn--primary {
   color: #17140f;
 }
 

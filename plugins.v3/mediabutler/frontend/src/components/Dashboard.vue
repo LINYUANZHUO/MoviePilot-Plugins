@@ -17,6 +17,7 @@
  * 分数、一句话状态、最严重的一条异常。明细全部留在详情页。
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useTheme } from 'vuetify'
 import { fmtNum, scoreLevel } from '../utils/report'
 import '../styles/tokens.css'
 import '../styles/components.css'
@@ -34,6 +35,14 @@ const props = defineProps({
 
 // 虚拟分身场景下取不到实例 ID 时退回源插件 ID
 const pid = computed(() => props.pluginId || props.sourcePluginId || '')
+
+/*
+ * 明暗：读主题对象的 dark 字段，自己挂 `mb-dark`。
+ * 不要用 `.v-theme--dark`——宿主主题名叫 plain / glass，类名不随明暗变，
+ * 那条规则在真机永远不命中（详见 tokens.css 顶部说明）。
+ */
+const theme = useTheme()
+const isDark = computed(() => theme?.global?.current?.value?.dark === true)
 
 const state = ref('loading') // loading | ready | empty | error
 const payload = ref(null)
@@ -123,7 +132,7 @@ onBeforeUnmount(() => {
     少这个类，下面所有 var(--mb-*) 都会取空，颜色与字体全部失效。
     卡片里不套 .mb-shell（那是详情页的双栏骨架），只继承变量。
   -->
-  <div class="mb-root mb-dash">
+  <div class="mb-root mb-dash" :class="{ 'mb-dark': isDark }">
     <!-- 加载态：占位高度固定，避免数据到达时卡片跳高 -->
     <div v-if="state === 'loading'" class="mb-dash__loading">
       <div class="mb-skel" style="width: 64px; height: 32px" />

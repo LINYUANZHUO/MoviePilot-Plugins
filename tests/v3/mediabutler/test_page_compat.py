@@ -590,3 +590,146 @@ class TestThemeFollowing:
                 f"./{name} 的 CSS 映射是 {idx}（{files}），"
                 f"不含 tokens 下标 {tokens}；该组件加载后 CSS 变量会是空的"
             )
+
+
+class TestNoFakeThemeClass:
+    """
+    **不许依赖 `.v-theme--dark` 这个类。宿主根本没有它。**
+
+    这是 0.0.10 修复失败的真根因，值得单独立一组测试。
+
+    事故经过：0.0.10 我把暗色写成 `.v-theme--dark .mb-root`，本地预览
+    截图一片正常，装到宿主里暗色完全没生效，用户报了第二次。
+
+    为什么全绿：宿主 Vuetify 只定义两套主题，名字叫 `plain` 与 `glass`
+    （`MoviePilot-Frontend/src/plugins/vuetify/theme.ts`：
+    `defaultTheme: 'plain'`，`themes: { glass, plain }`）；明暗不是换主题名，
+    而是 `themePalette.ts` 里把主题对象的 `dark` 布尔值改掉。所以 DOM 上的
+    类名**永远**是 `.v-theme--plain` 或 `.v-theme--glass`，从头到尾不存在
+    `.v-theme--dark`。我写的每一条暗色规则都是死代码。
+
+    而我自建的预览环境恰好把主题命名成 `light` / `dark`（Vuetify 默认名），
+    于是 `.v-theme--dark` 在预览里完美命中。**预览环境的配置与宿主不一致时，
+    它能「证明」任何错误的实现是对的**——这是比 bug 本身更贵的教训。
+
+    现在的做法：组件从 `useTheme().global.current.value.dark` 读布尔值
+    （与主题叫什么无关），自己在根节点挂 `.mb-dark`，样式用同元素选择器
+    `.mb-root.mb-dark`。同元素选择器不依赖祖先链，连 VDialog teleport 到
+    body 都不影响。
+
+    这组测试锁三件事：源码里不许出现 `.v-theme--dark`；暗色入口只有
+    `.mb-root.mb-dark` 一种；产物里也不许出现 `.v-theme--dark`。
+    """
+
+    #: 允许出现 `v-theme--dark` 字样的唯一理由——注释里解释它为什么不能用。
+    #: 所以断言前必须先剥注释，否则注释会被当成代码（0.0.9 踩过一次）。
+    def _code_only(self, path):
+        text = path.read_text(encoding="utf-8")
+        # 先剥块注释再剥行注释，顺序不能反：块注释里可能含 `//`
+        text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
+        text = re.sub(r"(?m)^\s*//.*$", "", text)
+        # 模板里的 HTML 注释同理
+        text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+        return text
+
+    def test_no_dark_theme_class_selector_in_sources(self):
+        """
+        源码（组件 + 样式表）里不许把 `.v-theme--dark` 写成选择器。
+
+        宿主的主题类名是 plain / glass，`.v-theme--dark` 永不出现，
+        写在选择器里就是死代码——不报错、不警告，只是静静不生效。
+        """
+        offenders = []
+        patterns = [
+            *(FRONTEND / "src" / "components").glob("*.vue"),
+            *(FRONTEND / "src" / "styles").glob("*.css"),
+        ]
+        for path in patterns:
+            for lineno, line in enumerate(self._code_only(path).splitlines(), 1):
+                if "v-theme--dark" in line:
+                    offenders.append(f"{path.name}:{lineno}: {line.strip()}")
+        assert not offenders, (
+            "把 `.v-theme--dark` 当选择器用了。宿主的 Vuetify 主题名是 "
+            "plain / glass（明暗靠改主题对象的 dark 布尔值），"
+            "类名永远是 .v-theme--plain，`.v-theme--dark` 从不出现，"
+            "这些规则在真机上是死代码：\n  "
+            + "\n  ".join(offenders)
+            + "\n应改为组件自己挂 `.mb-dark` 类 + `.mb-root.mb-dark` 选择器"
+        )
+
+    def test_dark_entry_only_mb_dark(self):
+        """
+        `--mb-bg` 只有两个来源：亮色基线 `.mb-root`、暗色 `.mb-root.mb-dark`。
+
+        精确到「只有这两条、暗色的那条只能是 `.mb-root.mb-dark`」。
+
+        「唯一」很重要：如果同时留一条 `.v-theme--plain .mb-root { --mb-bg }`
+        之类的暗色分支，将来宿主改主题名就会二次失效，而且失效同样是静默的。
+        但如果这里只写「不许出现 `.mb-dark` 以外的暗色入口」又太松——
+        亮色基线本来就该在 `.mb-root` 上，不能一起禁掉。
+        所以判据是「覆盖 --mb-bg 的选择器集合必须恰好等于这两条」。
+        """
+        css = (FRONTEND / "src" / "styles" / "tokens.css").read_text(encoding="utf-8")
+
+        # 解析选择器前必须先剥注释。
+        # 不剥的话 `[^{}]+` 会把选择器上方的说明文字一起吞进来，而注释里正
+        # 写着 `.mb-root.mb-dark`——于是任何错误选择器都能靠注释「证明」自己
+        # 是对的。这一点实测过：塞 `.v-theme--dark .mb-root { --mb-bg: ... }`
+        # 进去，不剥注释时这条测试照样绿。
+        code = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+
+        # 所有定义 --mb-bg 的选择器 = 主题变量的全部入口
+        entries = [
+            " ".join(sel.split())
+            for sel in re.findall(r"([^{};]+)\{[^{}]*--mb-bg\s*:", code)
+        ]
+        assert entries, "没找到定义 --mb-bg 的规则，tokens.css 结构可能变了"
+
+        dark_entries = [s for s in entries if ".mb-dark" in s]
+        assert dark_entries == [".mb-root.mb-dark"], (
+            f"暗色入口应恰好只有一条 `.mb-root.mb-dark`，实际是 {dark_entries}"
+        )
+
+        # 亮色基线必须存在且不带任何主题类条件
+        light_entries = [s for s in entries if ".mb-dark" not in s]
+        assert light_entries == [".mb-root"], (
+            f"亮色变量的唯一入口应是 `.mb-root`，实际是 {light_entries}；"
+            "多出来的入口会让明暗切换出现来源不明的第三条路径"
+        )
+
+    def test_no_dark_theme_class_in_build_output(self):
+        """
+        产物里也不许出现 `v-theme--dark`。
+
+        源码干净但产物脏，说明某处（比如 node_modules 里带进来的样式）
+        又把主题类写进去了。产物才是宿主真正加载的东西。
+        """
+        dirty = []
+        for path in sorted(DIST_ASSETS.glob("*.css")) + sorted(DIST_ASSETS.glob("*.js")):
+            if "v-theme--dark" in path.read_text(encoding="utf-8", errors="ignore"):
+                dirty.append(path.name)
+        assert not dirty, (
+            f"产物里出现了 v-theme--dark：{dirty}；"
+            "宿主没有这个类，这些规则不会生效"
+        )
+
+    def test_components_derive_dark_from_theme_object(self):
+        """
+        三个组件都必须从 `useTheme()` 读 dark 布尔值，不能靠类名判断。
+
+        判据必须是 `global.current.value.dark`——它与主题叫什么无关。
+        写 `global.name === 'dark'` 同样会失效，因为宿主主题名是 plain/glass。
+        """
+        for name in ("Page", "Config", "Dashboard"):
+            code = (FRONTEND / "src" / "components" / f"{name}.vue").read_text(encoding="utf-8")
+            assert "useTheme" in code, f"{name}.vue 没有 import useTheme，无法得知明暗"
+            assert "current" in code and ".dark" in code, (
+                f"{name}.vue 没有读主题对象的 dark 字段；"
+                "不能用主题名判断（宿主名字是 plain/glass）"
+            )
+            assert "mb-dark" in code, f"{name}.vue 没有在根节点挂 mb-dark 类"
+            # 主题名判据是错的，明确禁止
+            assert not re.search(r"global\s*\.\s*name\s*===?\s*['\"]dark", code), (
+                f"{name}.vue 用主题名判断明暗。宿主主题名是 plain / glass，"
+                "永远不会等于 'dark'，这个判断恒为 false"
+            )

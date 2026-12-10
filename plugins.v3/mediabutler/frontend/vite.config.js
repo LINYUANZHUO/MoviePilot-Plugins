@@ -40,24 +40,26 @@ import { defineConfig } from 'vite'
  * 只看选择器的**目标元素**，也就是最后一段复合选择器——那才是样式
  * 真正落到的东西。祖先部分无论写了什么，改的都是自己元素的外观。
  *
- * 先把主题类（`.v-theme--dark` / `.v-theme--light`）从目标里剥掉：
- * 它们是宿主的主题开关，用来做条件判断是合法写法，不算「改宿主样式」。
- *
- * | 选择器                              | 目标（剥主题类后） | 判定 |
- * | ----------------------------------- | ------------------ | ---- |
- * | `.v-btn`                            | `.v-btn`           | 剔除 |
- * | `.mb-root .v-btn`                   | `.v-btn`           | 剔除 |
- * | `.v-theme--dark .mb-root`           | `.mb-root`         | 保留 |
- * | `.mb-root.v-theme--dark`            | `.mb-root`         | 保留 |
- * | `.v-theme--dark .mb-btn--primary`   | `.mb-btn--primary` | 保留 |
- * | `.v-btn .mb-root`                   | `.mb-root`         | 保留 |
+ * | 选择器                        | 目标      | 判定 |
+ * | ----------------------------- | --------- | ---- |
+ * | `.v-btn`                      | `.v-btn`  | 剔除 |
+ * | `.mb-root .v-btn`             | `.v-btn`  | 剔除 |
+ * | `.v-theme--plain .mb-root`    | `.mb-root`| 保留 |
+ * | `.mb-root.mb-dark`            | `.mb-root`| 保留 |
+ * | `.mb-root.mb-dark .mb-btn`    | `.mb-btn` | 剔除（宿主类在主体） |
+ * | `.v-btn .mb-root`             | `.mb-root`| 保留 |
  *
  * 文档第 4 节给的判据是 `rule.selector.includes('.v-')`，我们**没有**照抄，
- * 因为那是错的：它会把 `.v-theme--dark .mb-root { --mb-bg: ... }` 整条删掉，
- * 暗色模式下插件仍是亮色底，白纸贴在黑界面上。构建不报错，产物里只是静静
- * 少一段。0.0.7 的线上产物就是这样，`#14130f` 在 dist 里出现 0 次。
- * 这是实测结论，不是风格偏好；`test_dark_theme_variables_survive_build`
- * 是这条的守门员。
+ * 因为那是错的：它会把 `.mb-root .v-btn { color: var(--v-theme-on-surface) }`
+ * 这种「给宿主按钮换配色」的规则也一并删掉（未必是想要的），
+ * 更早的 0.0.7 更是把整段暗色变量删没了，`#14130f` 在 dist 里出现 0 次，
+ * 暗色宿主上插件仍是白纸。这是实测结论，不是风格偏好；
+ * `test_dark_theme_variables_survive_build` 是这条的守门员。
+ *
+ * 顺带说明为什么还要剥主题类：`.v-theme--plain` / `.v-theme--glass` 这类
+ * 前缀是宿主的主题名，用来做条件判断合法，不算「改宿主样式」。
+ * 注意宿主主题名随版本可能变，**任何依赖具体主题名的选择器都不要写**，
+ * 明暗判据见 tokens.css 顶部（用组件自己挂的 `.mb-dark`）。
  *
  * @param {string} selector 规则的选择器文本
  * @returns {boolean} 是否需要剔除
@@ -70,8 +72,9 @@ function isVuetifyOwnedSelector(selector) {
     .some(part => {
       // 目标元素 = 最后一段复合选择器
       const target = part.split(/\s+/).pop() || ''
-      // 剥掉主题类，它们只是条件，不是被改的对象
-      const stripped = target.replace(/\.v-theme--(dark|light)/g, '')
+      // 剥掉主题类：`.v-theme--` 后面跟什么名字都不该算「改宿主样式」，
+      // 宿主主题名会变（当前是 plain / glass），所以不写死 dark|light
+      const stripped = target.replace(/\.v-theme--[\w-]+/g, '')
       // 剥完还剩宿主类 → 判定为在改写宿主样式
       return /\.(v-|mdi-)/.test(stripped)
     })
