@@ -222,6 +222,42 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.11 修复窄屏下表格列名被裁断
+
+站点总表平时用 `table-layout: fixed` + 百分比列宽，宽屏下六列排得整齐。但在
+手机宽度（容器实测 287px）按 22/15/15/13/21/14 分下去，最窄的「签到」列只剩
+37px，而表头 `white-space: nowrap` 需要 50px 以上：
+
+| 表头 | 需要宽度 | 固定布局给到的 |
+| --- | --- | --- |
+| 不登录封号 | 66px | 43px |
+| MoviePilot | 71px | 40px |
+
+`fixed` 布局**不会溢出**——它直接把文字裁掉。用户看到的是「不登录封」和
+「MoviePil」，既读不懂，也看不出自己被裁了。这比横向滚动糟糕得多：
+滚动条至少是个可见的信号。
+
+修法是在 `@media (max-width: 640px)` 下让表格改回 `auto` 布局，各列按内容
+取宽（实测 373px），超出容器的部分交给 Vuetify 自带的
+`.v-table__wrapper { overflow-x: auto }` 承接。
+
+两处容易漏的细节：
+
+1. **百分比列宽必须逐列显式清掉**。`auto` 布局下 `width: 22%` 不会失效，
+   它退化成「建议宽度」，仍会把「站点」列压窄、长域名断成多行。
+2. **「站点」列要封顶**。它是站名 + 域名两行，不封顶会独占半张表
+   （`max-width: 130px`）。
+
+同时修了顶部锚点区：窄屏下拉伸成单列时写的是 `grid-template-columns: 1fr`，
+而 `1fr` 等价于 `minmax(auto, 1fr)`——下限是**内容的最小宽度**，不是 0。
+四个指标卡的最小宽度实测 453px，于是单列被撑到 453px，在 403px 的容器里
+横向溢出 50px。改成 `minmax(0, 1fr)` 才会真正跟着容器收缩。
+
+守卫在 `tests/v3/ptrulekeeper/test_page.py`：
+`test_narrow_screen_table_uses_auto_layout`、
+`test_narrow_screen_hero_uses_minmax_zero`。
+两者都做过变异验证（把对应规则改回错误写法，确认 FAILED）。
+
 ### 0.0.10 修复通知去重的两处漏报
 
 去重键自带「档位」，比如 `login:{域名}:{剩余周数}`、`ratio:{域名}:{分享率档位}`。

@@ -526,6 +526,143 @@ def test_style_node_is_first():
     assert blocks[0]["component"] == "style"
 
 
+# ---------------------------------------------------------------- 窄屏布局
+
+
+def _media_blocks() -> list:
+    """取出 ``_PAGE_CSS`` 里每个 ``@media`` 块的（条件, 块内 CSS）。
+
+    这里不做通用的 CSS 解析，只按花括号配平切块——够用，且改坏了会立刻
+    在下面的断言里露出来。
+    """
+    css = re.sub(r"/\*.*?\*/", "", page._PAGE_CSS, flags=re.S)
+    blocks: list = []
+    for match in re.finditer(r"@media([^{]+)\{", css):
+        depth, start = 1, match.end()
+        i = start
+        while i < len(css) and depth:
+            if css[i] == "{":
+                depth += 1
+            elif css[i] == "}":
+                depth -= 1
+            i += 1
+        blocks.append((match.group(1).strip(), css[start:i - 1]))
+    return blocks
+
+
+def test_narrow_screen_media_query_exists():
+    """必须有窄屏分支：宽屏那套六列表格在手机上会把列名裁掉。"""
+    conditions = [cond for cond, _ in _media_blocks()]
+    assert any("max-width" in cond for cond in conditions), \
+        "没有窄屏媒体查询，手机宽度下表格列名会被裁断"
+
+
+def test_narrow_screen_table_uses_auto_layout():
+    """
+    窄屏下六列表格必须改回 ``table-layout: auto``。
+
+    这是一个真实缺陷：宽屏用「fixed + 百分比列宽」，287px 容器按
+    22/15/15/13/21/14 分配，最窄一列只剩 37px，而「不登录封号」表头
+    ``nowrap`` 需要 66px、「MoviePilot」需要 71px。fixed 布局不会溢出，
+    它**直接把文字裁掉**——用户看到「不登录封」和「MoviePil」，
+    既读不懂也不知道被裁了，比横向滚动糟糕得多。
+
+    改回 auto 后各列按内容取宽（实测 373px），超出部分交给 Vuetify 自带
+    的 ``.v-table__wrapper { overflow-x: auto }``。
+    """
+    narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
+    assert narrow, "没有窄屏媒体查询"
+    joined = "\n".join(narrow)
+
+    tables = re.findall(r"\.ptrk-table--sites[^{]*\{([^}]*)\}", joined)
+    assert tables, "窄屏分支里没有管 .ptrk-table--sites 的规则"
+    assert any("table-layout" in rule and "auto" in rule for rule in tables), \
+        "窄屏下表格仍是 fixed 布局，列名会被裁断而不是滚动"
+
+    # fixed 的百分比列宽必须逐列清掉：auto 布局下它们会退化成「建议宽度」，
+    # 仍会把「站点」列压到 22%、把「不登录封号」压到 15%，长域名断成多行。
+    #
+    # 判据必须**逐列**确认，不能只查「有没有某条 width: auto」——第一版写成
+    # ``"nth-child" in joined and "width: auto" in joined``，只要有一条残留
+    # 规则命中就算过，于是只留 2 列、删掉其余 4 列也照样通过。变异验证当场
+    # 抓到了这条假绿。
+    #
+    # 注意 CSS 里六列是**合写在一个选择器组**里的，不能按「一列一块」找：
+    # 先按逗号拆开选择器组，再逐条看它后面那个声明块里有没有 width: auto。
+    cleared: set = set()
+    for selectors, body_text in re.findall(r"([^{}]+)\{([^}]*)\}", joined):
+        if "width: auto" not in body_text:
+            continue
+        for sel in selectors.split(","):
+            match = re.search(r"td:nth-child\((\d)\)", sel)
+            if match and "ptrk-table--sites" in sel:
+                cleared.add(int(match.group(1)))
+    missing = [i for i in range(1, 7) if i not in cleared]
+    assert not missing, (
+        f"第 {missing} 列的百分比列宽没在窄屏下清掉；auto 布局下它们仍会被"
+        f"当成建议宽度，对应列会被压窄、长域名断成多行"
+    )
+
+
+def test_narrow_screen_site_column_has_width_floor():
+    """
+    窄屏下「站点」列必须有宽度下限，否则域名会被逐字断成竖排。
+
+    这条是上一条的**必要补充**，不是锦上添花。改成 ``table-layout: auto``
+    之后出现了新的破坏：这一列的内容是「站名 + 域名」两行，而域名带
+    ``overflow-wrap: anywhere``，最小内容宽度接近 0。浏览器的分配规则是
+    「按最小内容宽度起步，再把余量按比例分」，于是把最窄的宽度分给了它——
+    实测只剩 40px，``pt1.example.com`` 断成 ``pt1`` / ``.ex`` / ``am`` /
+    ``ple`` / ``co`` / ``m`` 六行。行高翻三倍，且完全读不出来。
+
+    这比被修掉的老问题（列名被裁成「不登录封」）更难读，所以判据必须
+    同时要求 min-width 存在且**足够宽**——只查「有 min-width」不够，
+    写 ``min-width: 20px`` 也能过，而那等于没修。
+    """
+    narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
+    joined = "\n".join(narrow)
+
+    rules = re.findall(
+        r"\.ptrk-table--sites table td:nth-child\(1\)\s*\{([^}]*)\}", joined)
+    assert rules, "窄屏下没给「站点」列设宽度约束，域名会被逐字断成竖排"
+    body = rules[0]
+
+    floor = re.search(r"min-width:\s*(\d+)px", body)
+    assert floor, "「站点」列没有 min-width，auto 布局会把最窄的宽度分给它"
+    # .75rem 下 pt13.example.com 实测 107px，加左右各 8px padding 需要 123px。
+    # 下限低于 120 就放不下常见域名，仍会断行。
+    assert int(floor.group(1)) >= 120, (
+        f"「站点」列 min-width 只有 {floor.group(1)}px，放不下常见域名"
+        f"（pt13.example.com 需要约 123px），仍会被断行"
+    )
+
+    # max-width 必须严格大于 min-width：相等时浏览器按 min-width 处理，
+    # 封顶静默失效，这一列会按 min-content 语义跑成半张表宽。
+    cap = re.search(r"max-width:\s*(\d+)px", body)
+    assert cap, "「站点」列没有 max-width，长站点名会独占半张表"
+    assert int(cap.group(1)) > int(floor.group(1)), (
+        f"max-width {cap.group(1)}px 不大于 min-width {floor.group(1)}px，"
+        "封顶会失效"
+    )
+
+
+def test_narrow_screen_hero_uses_minmax_zero():
+    """
+    窄屏单列必须写 ``minmax(0, 1fr)``，不能写 ``1fr``。
+
+    ``1fr`` 等价于 ``minmax(auto, 1fr)``，下限是**内容的最小宽度**。
+    这里的内容最小宽度由四个指标卡决定，实测 453px，于是单列被撑到 453px，
+    在 403px 的容器里横向溢出 50px——页面上就是一条横向滚动条。
+    只有把下限显式写成 0，列宽才会真正跟着容器收缩。
+    """
+    narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
+    joined = "\n".join(narrow)
+    hero = re.findall(r"\.ptrk-hero\s*\{([^}]*)\}", joined)
+    assert hero, "窄屏分支里没有管 .ptrk-hero 的规则"
+    assert "minmax(0,1fr)" in hero[0].replace(" ", ""), \
+        "窄屏 hero 用了 1fr，会被内容最小宽度撑出横向滚动"
+
+
 def test_detail_mode_also_carries_style():
     """
     单站详情模式同样必须带 style 节点。

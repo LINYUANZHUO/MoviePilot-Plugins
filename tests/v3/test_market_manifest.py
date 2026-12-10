@@ -97,7 +97,7 @@ def test_version_never_goes_backwards(plugin_id: str) -> None:
     - **首位 MAJOR**：功能完善、准备正式上线的版本。
 
     这个仓库目前两个插件都还在末位递增阶段（MediaButler 0.0.17、
-    PTRuleKeeper 0.0.10），没有到 1.0.0。
+    PTRuleKeeper 0.0.11），没有到 1.0.0。
     """
     current = PLUGINS[plugin_id].plugin_version
     for index_name in ("package.v3.json", "package.json"):
