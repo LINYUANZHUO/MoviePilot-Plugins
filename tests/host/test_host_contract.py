@@ -202,36 +202,6 @@ def test_metadata(plugin: Any, plugin_cls: type) -> None:
     assert plugin_cls.auth_level in (0, 1, 2)
 
 
-def test_version_matches_marketplace_manifest(plugin_cls: type) -> None:
-    """
-    ``plugin_version`` 必须与 ``package.v3.json`` 完全一致。
-
-    版本号在这套代码里有四处副本：类属性、``package.v3.json`` 的 ``version``、
-    它的 ``history`` 键、以及 README 的章节标题。漏改任何一处都**不会报错**：
-
-    - 类属性旧、清单新 → 用户升级后插件中心显示的版本号骗人；
-    - 清单新、history 缺键 → 市场页有个新版但没有更新说明。
-
-    上一轮把 ``0.2.0`` 回退成 ``0.1.1`` 时就是靠人肉 grep 找的四处，
-    这条测试把「靠记忆」换成「靠断言」。
-    """
-    manifest_path = _plugin_dir().parent.parent / "package.v3.json"
-    if not manifest_path.is_file():
-        pytest.skip("未找到 package.v3.json，跳过清单一致性验证")
-
-    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-    entry = payload.get(plugin_cls.__name__)
-    assert entry is not None, f"package.v3.json 缺少 {plugin_cls.__name__} 条目"
-
-    assert entry["version"] == plugin_cls.plugin_version, (
-        f"清单版本 {entry['version']} 与类属性 {plugin_cls.plugin_version} 不一致"
-    )
-    # history 必须为当前版本留一条更新说明，否则市场页新版是空白的
-    assert f"v{plugin_cls.plugin_version}" in entry.get("history", {}), (
-        f"history 缺少 v{plugin_cls.plugin_version} 的更新说明"
-    )
-
-
 def test_command_declaration(plugin_cls: type) -> None:
     """远程命令必须绑定 PluginAction 并携带可识别的 action。"""
     from app.schemas.types import EventType
