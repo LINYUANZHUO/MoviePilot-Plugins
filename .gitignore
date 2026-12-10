@@ -60,3 +60,15 @@ plugins_data/
 # 前端依赖与本地验收截图不提交
 plugins.v3/*/frontend/node_modules/
 plugins.v3/*/frontend/.shots/
+
+# 本地调试产物（dump 出来的组件树、量宽 JSON、headless 截图）
+#
+# `tests/` 下这些文件是为了「看一眼界面长什么样」临时生成的：把页面 JSON
+# dump 出来、用无头浏览器截图量宽。它们没有断言、不进测试逻辑，但会污染
+# `git status`，而且一旦有人 `git add -A` 就会把几张 png 和几兆 JSON 提交进
+# 仓库——仓库体积只增不减，删了也还在历史里。
+#
+# 约定：调试产物一律以 `_` 开头，规则按前缀挡住。测试文件必须 `test_*.py`，
+# 所以这个前缀不会误伤任何真实用例。
+tests/**/_*
+

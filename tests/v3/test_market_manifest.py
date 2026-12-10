@@ -263,3 +263,32 @@ def test_readme_does_not_hardcode_test_counts(plugin_id: str) -> None:
         "请改成只写「怎么跑」，数量由 pytest --collect-only 现查——"
         "写死的数字每次加用例都要人肉同步，而错的数字比没有数字更误导。"
     )
+
+
+def test_no_debug_scripts_pretending_to_be_tests() -> None:
+    """
+    ``tests/`` 下不允许出现「不写断言、只做副作用」的调试脚本。
+
+    写界面时临时 dump 一份组件树、存一张截图是正常手段，问题出在**命名**：
+    叫 ``test_zz_dump_tmp.py`` 就会被 pytest 收集成一条正式用例，计进总数。
+    它不验证任何行为，却让「316 项通过」这个数字里混进假项——而它自己还
+    会写文件（实测往测试目录里落了一个 9.8KB 的 ``_dump_tree.json``）。
+
+    判断标准不是文件名，而是**有没有 assert**。没有 assert 的函数不是测试，
+    无论叫什么。真要留下调试工具，去掉 ``test_`` 前缀、放到 ``tests/`` 之外，
+    或用 ``_`` 前缀（``.gitignore`` 已忽略 ``tests/**/_*``）。
+    """
+    suspects: list[str] = []
+    for path in REPO_ROOT.joinpath("tests").rglob("test_*.py"):
+        text = path.read_text(encoding="utf-8")
+        # 去掉注释与 docstring 后统计 assert 关键字，避免「文档里提到 assert」算数
+        code = re.sub(r'"""(?:.|\n)*?"""', "", text)
+        code = re.sub(r"'''(?:.|\n)*?'''", "", code)
+        code = re.sub(r"#.*", "", code)
+        if "assert " not in code:
+            suspects.append(str(path.relative_to(REPO_ROOT)).replace("\\", "/"))
+
+    assert not suspects, (
+        f"这些 test_*.py 里一条 assert 都没有，是被 pytest 当成测试收集的调试脚本："
+        f"{suspects}。请改成真测试、改名去掉 test_ 前缀，或移到 tests/ 之外。"
+    )
