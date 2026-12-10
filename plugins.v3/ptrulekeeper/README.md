@@ -222,6 +222,129 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.13 域名匹配与智能助手的两处语义修正
+
+#### 一、域名匹配：从「谁先命中」改成「最长后缀 + 单向」
+
+##### 症状
+
+同一个站点，在两个用户环境下可能匹配到不同的规则。更具体的说：
+
+| 场景 | 现象 |
+|---|---|
+| 库里有 `example.com` 与 `pt.example.com` 两条规则 | 查询 `a.pt.example.com`，答案取决于**用户先录哪个站** |
+| 库里只有 `pt.example.com`，查询 `example.com` | 拿子域的规则回答母域的问题 |
+| 内置 `pt.btschool.club` 有 336 小时保种，用户录了 `btschool.club` | 336 小时跟着搬过去，而那是两个不同的站 |
+
+##### 根因
+
+`ruleset._find_suffix()` 原来是这样写的：
+
+```python
+for known, rule in rules.items():
+    if domain.endswith("." + known) or known.endswith("." + domain):
+        return rule        # 谁先命中返回谁
+```
+
+**两个错误叠在一起**：
+
+1. **没有最长优先。** `a.pt.example.com` 同时满足 `endswith(".example.com")` 和
+   `endswith(".pt.example.com")`，取哪个取决于字典遍历顺序，也就是用户的录入顺序。
+2. **允许反向匹配。** `known.endswith("." + domain)` 这半句让「库里存子域、查询母域」
+   也命中。这是把更具体的结论套到范围更大的名字上。
+
+这套写法在仓库里有 **5 份副本**：`ruleset._find_suffix`、`collector.build_views`
+（两处）、`collector._attach_user_data`、`builtin.match_builtin`。现在统一到
+新模块 `domains.py`，只此一份。
+
+##### 为什么这不是"小概率"问题
+
+`build_ruleset()` 拿到后缀命中后会**合并两条规则并删掉 `base`**。于是：
+
+- 内置 `pt.btschool.club` 会因为用户录了 `btschool.club` 而整条从结果里消失；
+- 合并时母站的 `hr_mode=FULL` / `hr_seed_hours=336` 流进子站，而 `field_sources`
+  把它标成 `builtin`——界面上是一个用户"确认过"的独立站，实际带着母站的保种要求。
+
+用户照此操作就是 H&R。这正是 README 开头写的「比不采集更危险」那类错误。
+
+##### 改法
+
+**一、单向。** 只有「库里有父域、查询的是子域」才匹配。反向一律不认——那不是同一
+站点的两种写法，而是两个站。
+
+**二、最长优先。** 取匹配到的最长父域。同长度时取字典序最小者，保证结果与遍历
+顺序无关。
+
+**三、不再跨域名合并。** `build_ruleset` 只合并**域名完全相同**的两条。后缀匹配回答
+的是"哪条规则管得到这个域名"，不是"这两个域名是同一个站"——把查找当成同一性判断
+是这次缺陷的深层原因。代价是父子域名同时存在时页面上有两行，但两行都真实；错误的
+合并则完全看不出来。
+
+**四、多候选时放弃认领。** MP 里同时配了 `pt.example.com` 和 `bt.example.com`、
+库里只有 `example.com` 时，无法判断哪个才是那条规则说的站。早先取「最长、同长取字典
+序最小」，结果是 `bt.example.com` 被认领（b 在 p 前），页面把母站标成已接入，而真正
+相关的 `pt.example.com` 另起一行写着"该补录规则"——结论恰好反了。现在多候选一律不
+认领，全都走"MP 有、规则库没有"那一行。
+
+##### 一并修正的其他两处
+
+**内置 `hdhome` 的域名写成了裸标签。** 内置 10 条里 9 条是完整域名，只有高清家园
+写成 `hdhome`（无点）。后果是 `find_rule("hdhome.org")` 走后缀匹配永远命中不了——
+真实环境下这条规则等于不存在，而且页面会显示成两行重复。已改为 `hdhome.org`
+（依据：宿主 `app/modules/indexer/rss.py` 里写的就是这个域名）。
+
+**`match_builtin` 里的裸子串匹配。** 原来还有一句 `if known in target`，于是
+`hdhomedepot.com`、`notm-team.iox.com` 都会被认成内置站点。这个函数目前只有测试在
+调，但留着就是定时炸弹，一并去掉。
+
+##### 测试
+
+新增 `tests/v3/ptrulekeeper/test_domains.py`，覆盖方向性、最长优先、认领歧义、
+合并语义、内置域名规范性。变异验证 7 项全部被抓到：
+
+| 变异 | 抓到的用例 |
+|---|---|
+| 后缀匹配恢复双向 | `test_parent_is_not_child_of_its_own_subdomain` 等 4 条 |
+| 去掉最长优先 | `test_result_independent_of_order` 等 3 条 |
+| 多候选也挑一个 | `test_two_candidates_claim_nothing` 等 2 条 |
+| 恢复跨域合并 | `test_child_rule_does_not_inherit_parent_hr` |
+| 内置 hdhome 改回裸标签 | `test_builtin_domains_are_fqdns` |
+| 恢复裸子串匹配 | `test_lookalike_domain_does_not_match` 两条 |
+| 第二段恢复用子域判断跳过 | `test_ambiguous_children_are_all_listed` |
+
+#### 二、智能助手：不再把「没资料」说成「没要求」
+
+`agent.py` 740 行、三套工具，此前在 `tests/v3/` 里**零引用**——宿主契约测试只有
+三条冒烟断言（能实例化、能返回 JSON、名称不冲突），证明不了工具说的话对不对。而
+工具输出直接进模型上下文，模型再转述给用户；一处语义错，用户听到的就是一句听着
+很确定、实际没有依据的话。
+
+手工测出三处，都已修：
+
+**「分享率」汇总恒返回空数组。** `_concept_distribution` 的分支表里没有「分享率」，
+落到 `else: continue`。用户问"哪些站要求分享率"，工具返回
+`{"definition": "...", "sites_summary": []}`——模型据此回答"没有站点有此要求"。
+插件只是没实现这一项，不是查了发现没有。现已补上分支。
+
+**「盒子」与「联盟连坐」的 `None` 与 `False` 混在一起。** `_concept_values` 对空规则
+返回 `{"allowed": None, "note": ""}`，`None` 进模型上下文很容易被读成"否"——用户问
+"这个站能用盒子吗"，模型答"不能"，而真实情况是插件没有这项资料。H&R 那条分支做对
+了（有 `unknown` 分支），这两条现在照同样方式处理。`_rule_to_dict` 里的 `box` 字段
+同一问题，一并修。
+
+**空汇总的歧义没有解释。** 即使分支补齐，"一个站都没填"时仍然返回 `[]`。空数组本身
+有两种读法：「所有站都没这项要求」和「插件没有这项资料」。现在空汇总会附一句
+`sites_summary_note`，明确要求模型说明这是后者。
+
+顺带修了站点定位：`ExplainPtRuleTool` 原来用子串匹配后取第一个，用户问「学校」时
+拿到哪个站取决于规则库顺序。现在分四级（域名全等 → 中文名全等 → 整段后缀 →
+子串），同一级内命中多个则返回 `None`，让用户说具体域名——猜错站点的代价是报出
+一套不属于那个站的 H&R 要求。
+
+新增两个测试文件：`test_agent.py`（53 条，纯函数与数据质量语义）、
+`test_agent_tools.py`（18 条，注入假宿主后真正跑三个 `run()`）。变异验证 6 项全部
+被抓到。
+
 ### 0.0.12 把「原文已核对」的释义挪到页面最顶部
 
 这段说明原本在页面最底部：

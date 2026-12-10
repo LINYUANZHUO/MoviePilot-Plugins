@@ -1,0 +1,64 @@
+name: Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  # 允许手动触发——改动宿主契约测试时不必先推一个空提交
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 同一分支的新推送取消上一次未跑完的任务：插件仓库的测试只需最新结果
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 是本插件代码实际用到的语法下限（只用 Optional/Dict 这类 typing，
+        # 没有 match、没有 PEP 695 泛型语法），3.13 是当前开发和验证的版本。
+        # 宿主 pyproject 写的是 >=3.14，但插件是被 import_module 加载的普通模块，
+        # 不必跟宿主的最小版本一致；跨版本跑是为了抓出「本地能跑、用户机上
+        # SyntaxError」这类问题——插件装到 3.11 用户机上直接加载失败，
+        # 而本地 3.13 全绿。
+        python: ["3.11", "3.13"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: requirements-test.txt
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-test.txt
+
+      - name: Run tests
+        # 不带 -q：pytest.ini 里已有 addopts = -q，再叠一层会连失败详情
+        # 都只剩一行，CI 日志里看不出是哪个断言挂的。
+        run: python -m pytest --no-header -p no:cacheprovider -o addopts=""
+
+      - name: Check no debug artifacts committed
+        # tests/ 下的 `_` 前缀文件是本地产物，被 .gitignore 挡住。
+        # 这里再查一遍，防止有人用 `git add -f` 强行提交几张截图。
+        run: |
+          if git ls-files 'tests/**/_*' | grep -q .; then
+            echo "测试目录里混进了本地调试产物："
+            git ls-files 'tests/**/_*'
+            exit 1
+          fi

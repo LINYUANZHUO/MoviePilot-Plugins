@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from typing import Dict, List
 
+from .domains import longest_parent, normalize_domain
 from .models import (
     CheckinMode,
     Confidence,
@@ -92,7 +93,11 @@ BUILTIN_RULES: List[SiteRule] = [
     ),
     # ---------------------------------------------------------------- 高清家园
     _rule(
-        domain="hdhome",
+        # 必须是完整域名。原先写成裸标签 ``hdhome``，于是 find_rule("hdhome.org")
+        # 走后缀匹配永远命中不了（"hdhome.org" 不以 ".hdhome" 结尾，反方向也
+        # 在 0.0.13 被去掉），这条内置规则在真实环境里等于不存在。
+        # 域名依据：宿主 app/modules/indexer/rss.py 里写的就是 hdhome.org。
+        domain="hdhome.org",
         name="高清家园",
         hr_mode=HrMode.PARTIAL,
         hr_seed_hours=336.0,
@@ -327,23 +332,25 @@ def match_builtin(domain: str, site_name: str = "") -> SiteRule | None:
     """
     按域名或站点名匹配内置规则。
 
-    域名匹配采用"包含"而非全等，因为 MoviePilot 里的域名可能是 ``pt.example.com``
-    而预置库只记 ``example.com``。同时支持按中文名兜底，因为用户手填的域名常不准。
+    域名匹配走「全等 → 最长父域」两步，与 :mod:`ruleset` 的查找保持一致。
+    原先这里还多一句 ``if known in target``（裸子串包含），后果是
+    ``pthdhome.org``、``hdhomedepot.com``、``notm-team.iox.com`` 都会被认成
+    内置站点——把别人的规则安到一个不相干的站上，比查不到危险得多。
+
+    同时支持按中文名兜底，因为用户手填的域名常不准。
 
     :param domain: 站点域名
     :param site_name: 站点名称，用于域名匹配失败时兜底
     :return: 匹配到的规则副本；未匹配返回 None
     """
-    target = (domain or "").lower().strip()
+    target = normalize_domain(domain)
     if target:
-        # 先试全等，再试后缀包含（避免 sub.a.com 误匹配 a.com 之外的站）
-        if target in BUILTIN_INDEX:
-            return BUILTIN_INDEX[target].model_copy(deep=True)
-        for known, rule in BUILTIN_INDEX.items():
-            if target == known or target.endswith("." + known) or known.endswith("." + target):
-                return rule.model_copy(deep=True)
-            if known and known in target:
-                return rule.model_copy(deep=True)
+        exact = BUILTIN_INDEX.get(target)
+        if exact is not None:
+            return exact.model_copy(deep=True)
+        parent = longest_parent(target, BUILTIN_INDEX)
+        if parent is not None:
+            return BUILTIN_INDEX[parent].model_copy(deep=True)
 
     name = (site_name or "").strip()
     if name:

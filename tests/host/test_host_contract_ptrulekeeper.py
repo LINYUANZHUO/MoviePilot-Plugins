@@ -43,6 +43,7 @@ from app.sdk.plugin import _PluginBase
 # payload 必须在 __init__ 之前装好——后者 `from .payload import report_payload`。
 _SUBMODULES = (
     "models",
+    "domains",
     "builtin",
     "ruleset",
     "storage",

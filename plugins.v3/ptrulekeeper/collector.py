@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.sdk.logging import logger
 
+from .domains import sole_child
 from .models import SiteRule, SiteView
 
 
@@ -166,6 +167,11 @@ def build_views(
     """
     views: List[SiteView] = []
     seen: set[str] = set()
+    # 真正被某条规则认领走的 MP 域名。不能用「是不是规则域名的子域」来判断，
+    # 那会把没被认领的兄弟站也一起吞掉：库里有 example.com、MP 里有
+    # pt.example.com 和 bt.example.com 时，两个都是子域，但一个都没被认领
+    # （sole_child 见多候选就放弃），此时两行都必须留在页面上。
+    claimed_mp: set[str] = set()
 
     # MP 站点域名归一化，便于与规则库匹配
     mp_by_domain: Dict[str, Dict[str, Any]] = {}
@@ -179,12 +185,14 @@ def build_views(
         key = domain.lower()
         seen.add(key)
         mp = mp_by_domain.get(key)
-        # 域名不完全相等时，尝试后缀匹配（预置库记 example.com，MP 里可能是 pt.example.com）
+        # 域名不完全相等时尝试后缀匹配（预置库记 example.com，MP 里可能是 pt.example.com）。
+        # **只认「MP 里的域名是规则域名的子域」这一个方向**：反方向意味着
+        # 拿 pt.example.com 的规则去认领 example.com 这个站，那是另一个站。
         if mp is None:
-            for mp_domain, candidate in mp_by_domain.items():
-                if mp_domain.endswith("." + key) or key.endswith("." + mp_domain):
-                    mp = candidate
-                    break
+            child = sole_child(key, mp_by_domain)
+            if child is not None:
+                mp = mp_by_domain[child]
+                claimed_mp.add(child)
 
         view = SiteView(
             domain=domain,
@@ -205,10 +213,8 @@ def build_views(
     # 2. 再补充 MP 有但没有规则资料的站点
     if include_mp_only:
         for domain, site in mp_by_domain.items():
-            if domain in seen:
-                continue
-            # 后缀匹配也算已有
-            if any(domain.endswith("." + s) or s.endswith("." + domain) for s in seen):
+            # 已被第一段认领的跳过；`seen` 里是规则域名，不能用它做子域判断
+            if domain in seen or domain in claimed_mp:
                 continue
             view = SiteView(
                 domain=domain,
@@ -239,11 +245,12 @@ def _attach_user_data(
     key = view.domain.lower()
     data = user_data.get(key)
     if data is None:
-        # 后缀匹配兜底
-        for known, candidate in user_data.items():
-            if known.endswith("." + key) or key.endswith("." + known):
-                data = candidate
-                break
+        # 单向后缀兜底：用户数据记 a.pt.example.com，规则记 example.com 时能对上；
+        # 反方向不对——把 example.com 的账号数据挂到 pt.example.com 这一行上，
+        # 会让用户看着一个站的等级和分享率，实际是另一个站的。
+        child = sole_child(key, user_data)
+        if child is not None:
+            data = user_data[child]
     if data is None and mp_site:
         mp_domain = (mp_site.get("domain") or "").lower()
         data = user_data.get(mp_domain)

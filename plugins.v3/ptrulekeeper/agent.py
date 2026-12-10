@@ -210,10 +210,14 @@ class _RuleToolBase:
 
         # 刷流与盒子
         data["brush_allowed"] = rule.brush_allowed
-        data["box"] = {
-            "allowed": rule.box_allowed,
-            "note": rule.box_note,
-        }
+        # 盒子这里不能直接吐 None。``allowed: null`` 进了模型上下文，
+        # 很容易被读成「否」，而它真实的含义是「插件没有这项资料」。
+        # 与 hr / seeding / checkin / login 的写法保持一致。
+        data["box"] = (
+            {"allowed": rule.box_allowed, "note": rule.box_note}
+            if rule.box_allowed is not None or rule.box_note
+            else {"allowed": None, "unknown": "未查到盒子使用要求"}
+        )
         if rule.upload_limit_note:
             data["upload_limit"] = rule.upload_limit_note
 
@@ -535,13 +539,8 @@ if MoviePilotTool is not object:
             views, _ = self._load()
             keyword = (site or "").strip()
             if keyword and views:
-                matched = [
-                    v for v in views
-                    if keyword.lower() in v.domain.lower()
-                    or keyword.lower() in (v.name or "").lower()
-                ]
-                if matched:
-                    view = matched[0]
+                view = _pick_view(views, keyword)
+                if view is not None:
                     payload["site"] = view.display_name()
                     payload["site_values"] = _concept_values(view.rule, name)
                     if view.rule is not None:
@@ -550,7 +549,17 @@ if MoviePilotTool is not object:
                     payload["site_not_found"] = f"没有找到站点「{keyword}」。"
             elif views:
                 # 没指定站点时，给出所有相关站点的分布，让模型能回答"哪些站这样"
-                payload["sites_summary"] = _concept_distribution(views, name)
+                summary = _concept_distribution(views, name)
+                payload["sites_summary"] = summary
+                if not summary:
+                    # 空数组本身有歧义：可能是「所有站都没这项要求」，也可能是
+                    # 「本插件没有这项资料」。不解释清楚，模型会按前一种理解回答，
+                    # 说出一个插件从未验证过的结论。宁可让模型补一句不确定。
+                    payload["sites_summary_note"] = (
+                        f"没有任何站点的资料里填了「{name}」这一项。"
+                        "这**不代表**所有站点都没有这项要求，只代表本插件没有相关资料。"
+                        "回答时请说明这一点，不要把「没资料」说成「没要求」。"
+                    )
 
             return self._json(payload)
 
@@ -624,6 +633,50 @@ def _fuzzy_concept(name: str) -> str:
     )
 
 
+def _pick_view(views: List[SiteView], keyword: str) -> Optional[SiteView]:
+    """
+    按关键词定位站点，精确的匹配优先。
+
+    原先的写法是「子串命中就取第一个」，于是「学校」这种关键词在规则库里
+    同时有 ``pt.btschool.club`` 和 ``btschool.club`` 时，拿到哪个站取决于
+    规则库的遍历顺序——用户问同一个问题，插件答案可能是两个不同站点。
+
+    这里分四级，逐级放宽，前一级有结果就不看后一级：
+
+    1. 域名全等（``btschool.club`` 查 ``btschool.club``）
+    2. 中文名全等（``学校`` 查 ``学校``）
+    3. 域名整段后缀（``btschool`` 查 ``pt.btschool.club``）
+    4. 子串包含（最后的兜底，用户可能只记得名字的一部分）
+
+    同一级内命中多个时返回 ``None``——猜错站点的代价是说出一套错误的 H&R
+    要求，比回答"没找到，请给具体域名"糟糕得多。
+    """
+    text = (keyword or "").strip().lower()
+    if not text:
+        return None
+
+    def _unique(matched: List[SiteView]) -> Optional[SiteView]:
+        return matched[0] if len(matched) == 1 else None
+
+    exact_domain = [v for v in views if v.domain.lower() == text]
+    if exact_domain:
+        return _unique(exact_domain)
+
+    exact_name = [v for v in views if (v.name or "").strip().lower() == text]
+    if exact_name:
+        return _unique(exact_name)
+
+    suffix = [v for v in views
+              if v.domain.lower().endswith("." + text) or v.domain.lower().startswith(text + ".")]
+    if suffix:
+        return _unique(suffix)
+
+    return _unique([
+        v for v in views
+        if text in v.domain.lower() or text in (v.name or "").lower()
+    ])
+
+
 def _concept_values(rule: Optional[SiteRule], concept: str) -> Dict[str, Any]:
     """取某个站点在某个概念上的具体数值。"""
     if rule is None:
@@ -667,12 +720,22 @@ def _concept_values(rule: Optional[SiteRule], concept: str) -> Dict[str, Any]:
         return data or {"unknown": "未查到分享率要求"}
 
     if concept == "盒子":
+        # 「未查到」必须与「查到了，不允许」区分开。
+        # 原先直接返回 {"allowed": None, "note": ""}，None 进模型上下文后
+        # 很容易被读成「否」——用户问「这个站能用盒子吗」,模型答「不能」，
+        # 而真实情况是插件没有这项资料。H&R 那条分支做对了（有 unknown），
+        # 这里照同样的方式处理。
+        if rule.box_allowed is None and not rule.box_note:
+            return {"unknown": "未查到盒子使用要求"}
         return {
             "allowed": rule.box_allowed,
             "note": rule.box_note,
         }
 
     if concept == "联盟连坐":
+        # coalition_risk 是 Optional[bool]，None 同样代表「没查到」。
+        if rule.coalition_risk is None:
+            return {"unknown": "未查到联盟连坐风险"}
         return {
             "coalition_risk": rule.coalition_risk,
             "note": rule.special_note,
@@ -723,6 +786,17 @@ def _concept_distribution(views: List[SiteView], concept: str) -> List[Dict[str,
             item["allowed"] = rule.box_allowed
             if rule.box_note:
                 item["note"] = rule.box_note
+        elif concept == "分享率":
+            # 「分享率」在概念字典里有、单站查询也支持，但原先这里没有对应
+            # 分支，落到 else: continue —— 汇总恒返回 []。
+            # 模型拿到空数组会据此回答「没有站点对分享率有要求」，那是编的：
+            # 插件只是没实现这一项，不是查了发现没有。
+            if rule.seed_min_ratio is None and rule.hr_ratio_escape is None:
+                continue
+            if rule.seed_min_ratio is not None:
+                item["min_ratio"] = rule.seed_min_ratio
+            if rule.hr_ratio_escape is not None:
+                item["hr_exempt_ratio"] = rule.hr_ratio_escape
         elif concept == "联盟连坐":
             if not rule.coalition_risk:
                 continue

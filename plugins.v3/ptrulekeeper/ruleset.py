@@ -47,6 +47,8 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.sdk.logging import logger
 
 from .builtin import BUILTIN_RULES, DATA_UPDATED_AT, DATA_VERSION
+from .domains import longest_parent
+from .domains import normalize_domain as _normalize_domain
 from .models import Confidence, HrMode, RuleSource, SiteRule
 
 # 合并时不参与"值覆盖"的元字段：它们是描述而非规则内容
@@ -85,20 +87,12 @@ def _is_filled(value: Any) -> bool:
 
 def normalize_domain(domain: str) -> str:
     """
-    域名归一化：去空白、转小写、去协议与路径、去 www 前缀。
+    域名归一化。实现在 :mod:`domains`，此处转发。
 
-    用户从浏览器地址栏复制过来的常带 ``https://`` 和尾部斜杠，
-    MoviePilot 站点表里却只有裸域名。不归一化就匹配不上。
+    保留这个转发是为了不让 ``ruleset.normalize_domain`` 的调用方全改一遍；
+    实际逻辑只有一份，在 ``domains.normalize_domain``。
     """
-    text = (domain or "").strip().lower()
-    for prefix in ("https://", "http://", "//"):
-        if text.startswith(prefix):
-            text = text[len(prefix):]
-    text = text.split("/")[0].split("?")[0].split("#")[0]
-    text = text.split(":")[0]
-    if text.startswith("www."):
-        text = text[4:]
-    return text.strip(".")
+    return _normalize_domain(domain)
 
 
 def merge_rule(
@@ -306,15 +300,24 @@ def build_ruleset(
         domain = normalize_domain(rule.domain or raw_domain)
         if not domain:
             continue
+        # 只合并域名完全相同的两条。**不做跨域名的后缀合并。**
+        #
+        # 原先这里是 `result.get(domain) or _find_suffix(result, domain)`，
+        # 即「库里有 example.com，用户录入 pt.example.com，就把两条合并成一条」。
+        # 那是把一个查找操作当成了同一性判断：后缀匹配只说明「这条规则可能
+        # 管得到那个域名」，不说明「这两个域名是同一个站」。
+        #
+        # 后果实测：内置 example.com 是 FULL / 72h，用户新建一个独立子站
+        # pt.example.com 填 NONE，合并后 72h 仍然在，field_sources 标成 builtin，
+        # 界面上是一个用户"确认过"的独立站，实际带着母站的保种要求。
+        # 用户照此操作就是 H&R。
+        #
+        # 代价是父子域名同时存在时页面上会有两行。那是可接受的：两行都真实，
+        # 用户一眼能看出哪个该核对。错误的合并则完全看不出来。
         base = result.get(domain)
-        if base is None:
-            base = _find_suffix(result, domain)
         merged = merge_rule(base, rule)
         if merged is None:
             continue
-        # 后缀匹配命中的低优先级规则要从旧 key 下移除，否则会重复展示
-        if base is not None and base.domain != merged.domain:
-            result.pop(normalize_domain(base.domain), None)
         result[domain] = merged
 
     # 统一做一次时效性判定
@@ -329,14 +332,29 @@ def _find_suffix(rules: Dict[str, SiteRule], domain: str) -> Optional[SiteRule]:
     在已有规则里找域名后缀匹配的那条。
 
     用于处理 ``example.com`` 与 ``pt.example.com`` 这类差异。
-    只做整段后缀匹配（要求点号分隔），避免 ``myteam.io`` 被 ``team.io`` 误匹配。
+
+    ## 两个必须守住的约束
+
+    **一、单向**。只有「库里有父域、查询的是子域」才匹配。反方向
+    （库里存 ``pt.example.com``，查询 ``example.com``）不匹配——那不是
+    同一个站点的两种写法，而是两个不同的站。原先这里写成
+    ``a.endswith("." + b) or b.endswith("." + a)``，于是内置的
+    ``pt.btschool.club`` 会去回答 ``btschool.club`` 的查询，把一个具体子域
+    的 336 小时保种要求套到范围更大的母域上。
+
+    **二、最长优先**。库里有 ``example.com`` 和 ``pt.example.com`` 两条时，
+    ``a.pt.example.com`` 两个都命中。原先按字典顺序取第一个命中，于是
+    **结果取决于用户先录哪个站**：父域先录得到母站规则，子域先录得到子站
+    规则。这比"选错"更糟，因为它意味着同样的数据在不同环境下给出不同答案。
+
+    :param rules: 规则库
+    :param domain: 要查询的域名（已归一化）
+    :return: 匹配到的规则；没有则 None
     """
-    for known, rule in rules.items():
-        if domain == known:
-            return rule
-        if domain.endswith("." + known) or known.endswith("." + domain):
-            return rule
-    return None
+    parent = longest_parent(domain, rules)
+    if parent is None:
+        return None
+    return rules[parent]
 
 
 def find_rule(rules: Dict[str, SiteRule], domain: str, site_name: str = "") -> Optional[SiteRule]:
