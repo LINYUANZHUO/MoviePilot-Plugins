@@ -846,6 +846,72 @@ class TestStatGrid:
                 f"标签「{node['text']}」缺少 text-no-wrap，窄屏会竖排"
             )
 
+    def test_value_is_right_of_label(self):
+        """
+        统计卡必须是「左文字、右数值」的水平两栏。
+
+        原先三行竖排（图标+标签 / 数字 / 说明）时，四张并排的卡片竖向堆了
+        三层纯装饰结构，把详情页首屏的竖向空间吃掉一大块。改成两栏后左列
+        文字、右列数字，行数从三行降到两行。
+
+        这里断言**顺序**而不是「两栏都存在」：只查 ``flex-grow-1`` 和
+        ``flex-shrink-0`` 是否出现，改回三行竖排时两个类名照样都在，
+        用例不会失败——那就等于没有守卫。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        cards = [
+            n for n in _walk(tree)
+            if n.get("component") == "VCard" and "健康分" in _texts(n)
+        ]
+        assert len(cards) == 1, f"应只有一张健康分卡，实际 {len(cards)}"
+
+        # 卡内那个 justify-space-between 的横排容器就是两栏本体
+        row = next(
+            n for n in _walk(cards[0])
+            if "justify-space-between" in str((n.get("props") or {}).get("class"))
+        )
+        left, right = row["content"]
+        assert "flex-grow-1" in left["props"]["class"], (
+            f"左栏应是自适应宽度的文字块：{left['props']['class']}"
+        )
+        assert "flex-shrink-0" in right["props"]["class"], (
+            f"右栏应是不被压缩的数值块：{right['props']['class']}"
+        )
+
+        # 文字在左、数值在右——位置断言，不是存在断言
+        assert "健康分" in _texts(left), "标签应落在左栏"
+        assert "健康分" not in _texts(right), "左栏标签不该跑到右栏"
+        assert "65" in _texts(right), f"数值应落在右栏，实际右栏是：{_texts(right)}"
+        assert "65" not in _texts(left), "数值不该留在左栏"
+
+    def test_left_column_can_shrink(self):
+        """
+        左栏要 ``min-width: 0``，否则长说明文字会把右栏数值挤出卡片。
+
+        ``flex`` 子项的 ``min-width`` 默认是 ``auto``，即内容的最小宽度。
+        中文的最小内容宽度是一个汉字，但说明文字（如「严重 1 · 注意 2」）
+        整体作为不可断行片段时仍会撑住宽度。``flex-grow-1`` 只决定「怎么
+        分剩余空间」，不解除最小宽度的限制，两个都要写。
+
+        ``min-width`` 必须落在**左栏**（``row["content"][0]``）上。之前用
+        「树里第一个带 flex-grow-1 的节点」去找，把左右两栏对调后那个节点
+        依然存在，用例照样通过——那是假绿，等于没守。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        card = next(
+            n for n in _walk(tree)
+            if n.get("component") == "VCard" and "健康分" in _texts(n)
+        )
+        row = next(
+            n for n in _walk(card)
+            if "justify-space-between" in str((n.get("props") or {}).get("class"))
+        )
+        left = row["content"][0]
+        style = str((left.get("props") or {}).get("style") or "")
+        assert "min-width" in style.replace(" ", ""), (
+            f"左栏缺 min-width:0，长文案会把数值挤出去：style={style!r}"
+        )
+
 
 class TestTrendRendering:
     """

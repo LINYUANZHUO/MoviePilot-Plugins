@@ -151,25 +151,47 @@ def _section(title: str, children: List[dict], hint: str = "") -> Dict[str, Any]
 
 def _stat(label: str, value: str, meta: str, color: str, icon: str) -> Dict[str, Any]:
     """
-    一张紧凑统计卡。
+    一张紧凑统计卡：**左侧文字、右侧数字**。
 
-    版式照搬官方 ``autosignin``：图标 + 小号标签、加粗数字、灰色补充说明。
-    三行的字号与间距差是「看着精致」的关键，不是随手排的：
-    标签 .75rem/600、数字 1.25rem/700、小字 .72rem，行距 8px 与 4px
-    （这里用 Vuetify 的 text-caption / text-h6 / mb-1 / mt-1 等价表达）。
+    ## 为什么改成左右两栏
+
+    原先是三行竖排（图标+标签 / 数字 / 说明）。三行里有相当一部分是纯装饰
+    性的竖向堆叠——行与行之间没有信息层次，只是把同一个数字拆成三层。而详情
+    页首屏本来就要塞采集时间、数据完整性警示、异常表，首屏能看到几行异常，
+    直接取决于这一块占多高。
+
+    改成左右两栏后压到两行：左列是标签（上）与说明（下），右列是图标与数字。
+    原先的三行里，行与行之间是**垂直**堆叠的纯装饰，改成水平并列后不占额
+    外高度，四张卡并排省出的竖向空间足够异常表多露一行。
+
+    ## 字号
+
+    标签 ``text-caption``（.75rem/500）、数字 ``text-h6``（1.25rem/700）、
+    说明 ``text-caption``。数字比标签大两档以上才看得出「这是主角」，
+    而说明压到与标签同级、用弱化色，避免和数字抢注意力。
 
     ## 标签为什么要 ``text-no-wrap``
 
     标签在 ``d-flex`` 里，而 flex 子项的 ``min-width`` 默认是 ``auto``，
     也就是**内容的最小宽度**——中文的最小内容宽度只有一个汉字。窄屏
     （``cols=6`` 的半宽卡）下，「近况整理」会被压成四行单字，
-    与表格里「级别」竖排是同一个成因。数字与说明是块级单独一行，不受影响。
+    与表格里「级别」竖排是同一个成因。
+
+    :param label: 卡片标题，如「健康分」
+    :param value: 主数值，如「60」
+    :param meta: 副标题，如「存在明显问题」；空串表示不显示
+    :param color: Vuetify 语义色名
+    :param icon: mdi 图标名
     """
-    bottom: Dict[str, Any] = (
-        _text(meta, "text-caption text-medium-emphasis mt-1")
-        if meta
-        else {"component": "div", "props": {"class": "mt-1"}}
-    )
+    left: List[Dict[str, Any]] = [
+        _text(
+            label,
+            "text-caption font-weight-medium text-medium-emphasis text-no-wrap",
+        )
+    ]
+    if meta:
+        left.append(_text(meta, "text-caption text-medium-emphasis mt-1"))
+
     return {
         "component": "VCard",
         "props": {"variant": "tonal"},
@@ -180,21 +202,38 @@ def _stat(label: str, value: str, meta: str, color: str, icon: str) -> Dict[str,
                 "content": [
                     {
                         "component": "div",
-                        "props": {"class": "d-flex align-center ga-2 mb-1"},
+                        "props": {
+                            "class": "d-flex align-center justify-space-between ga-2"
+                        },
                         "content": [
+                            # 左侧：标签 + 说明，占满剩余宽度
                             {
-                                "component": "VIcon",
-                                "props": {"size": "x-small", "color": color, "icon": icon},
+                                "component": "div",
+                                "props": {"class": "flex-grow-1", "style": "min-width: 0"},
+                                "content": left,
                             },
-                            _text(
-                                label,
-                                "text-caption font-weight-medium "
-                                "text-medium-emphasis text-no-wrap",
-                            ),
+                            # 右侧：图标 + 数字。flex-shrink-0 防止被左侧长文案挤瘦，
+                            # 数字一旦被压就会换行成两截，比拥挤更难读。
+                            {
+                                "component": "div",
+                                "props": {"class": "d-flex align-center ga-1 flex-shrink-0"},
+                                "content": [
+                                    {
+                                        "component": "VIcon",
+                                        "props": {
+                                            "size": "small",
+                                            "color": color,
+                                            "icon": icon,
+                                        },
+                                    },
+                                    _text(
+                                        value,
+                                        f"text-h6 font-weight-bold text-{color} text-no-wrap",
+                                    ),
+                                ],
+                            },
                         ],
-                    },
-                    _text(value, f"text-h6 font-weight-bold text-{color}"),
-                    bottom,
+                    }
                 ],
             }
         ],
@@ -222,13 +261,19 @@ def _align_props(kind: Optional[str]) -> Dict[str, str]:
     """
     把对齐要求转成组件 props。
 
-    **为什么用内联 ``style`` 而不是 ``text-right`` 类**：官方 v3 插件里
-    用过的对齐类只有 ``text-start``（5 处）与 ``text-center``（8 处），
-    ``text-right`` / ``text-end`` 一次都没出现过。Vuetify 的成对命名是
-    start/end，写 ``text-right`` 大概率静默无效——这类「写了不报错、只是
-    不生效」的坑本项目已经踩过（``show`` 语法、``style`` 作用域、VDataTable）。
-    ``props.style`` 则是官方 ``specialepisodeorder`` 里实际使用过的写法，
-    内联样式也不依赖 Vuetify 版本。
+    **为什么用内联 ``style`` 而不是 ``text-right`` 类**：这条注释原先写的是
+    「官方 v3 插件里 ``text-right`` 一次都没出现过」——那个说法是错的，实测
+    ``plugins.v3/autosports/ui/__init__.py`` 里有 2 处，用途正是把数值右对齐。
+    但这里仍然保留内联 ``style``，理由换了：
+
+    - ``text-right`` 是 Vuetify 从 v2 沿用下来的旧名，官方现在推荐
+      ``text-end``（成对命名 start/end）。前者能用，但属于兼容层，哪天被移除
+      就是静默失效；
+    - 表格单元格的右对齐还要叠加 ``text-body-2`` 这类字号类，
+      ``props.style`` 不参与 class 优先级竞争，行为更可预期。
+
+    ``props.style`` 是官方 ``specialepisodeorder`` 里实际使用过的写法，
+    且不依赖 Vuetify 版本。
 
     :param kind: ``"right"`` 或其他（左对齐）
     :return: 可合并进 ``props`` 的字典；左对齐返回空字典，交给表格默认值
