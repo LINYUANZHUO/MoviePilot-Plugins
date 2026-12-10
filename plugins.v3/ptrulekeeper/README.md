@@ -152,7 +152,17 @@ ptrulekeeper/
 - `get_page()` 的组件树必须含 `style` 节点，否则整页无样式
 - `get_dashboard()` 的 `elements` 必须非空
 
-测试：`MyPlugins/tests/v3/ptrulekeeper/`（322 项单元测试）
+**条件显示要写宿主的 Vue 插值语法**：`{"show": "{{notify}}"}`，表达式里直接写
+model 键名，既没有 `model.` 前缀也没有 JS 的 `!!`。参照官方 `imdbsource`——字段
+`{"model": "mtype"}` 配 `{"show": "{{mtype == 'movies'}}"}`。写错了不报错，
+只是条件静默失效：该隐藏的控件一直在，用户填了不生效的配置还以为生效了。
+`page._show_when()` 就是为了让这类错法不可能出现而存在的。
+
+**CSS 是插进宿主主文档 `<head>` 的**，`{"component": "style"}` 的每条选择器都必须
+限定在 `.ptrk` 下。裸选择器（`.v-card` / `html` / `body`）会改到整个主程序界面，
+且关掉插件后仍然生效。
+
+测试：`MyPlugins/tests/v3/ptrulekeeper/`（324 项单元测试）
 宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（31 项，需在宿主环境运行）
 
 ```bash
