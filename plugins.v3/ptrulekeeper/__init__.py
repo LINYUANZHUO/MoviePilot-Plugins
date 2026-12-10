@@ -132,7 +132,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.7"
+    plugin_version = "0.0.8"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -195,6 +195,7 @@ class PTRuleKeeper(_PluginBase):
         """返回插件是否启用。"""
         return self._enabled
 
+    @staticmethod
     def get_render_mode() -> Tuple[str, Optional[str]]:
         """
         声明使用宿主默认的 Vuetify JSON 渲染模式。
@@ -208,14 +209,23 @@ class PTRuleKeeper(_PluginBase):
         根本不存在——宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，
         写 ``text-medium-emphasis`` / ``color="error"`` 就自动跟随明暗。
 
-        **签名不带 self**：宿主既有约定，官方 plugins.v3 下插件都是这么写的。
-        宿主同时按实例方法调（``plugin.get_render_mode()``）和按类属性查
-        （``plugin_cls.get_render_mode()``），带 self 会在后者 TypeError。
+        **``@staticmethod`` 不能省。** 宿主是拿**实例**调的
+        （``plugin_instance.get_render_mode()``，见
+        ``app/api/endpoints/plugin.py`` 的 ``plugin_form`` / ``plugin_page``
+        以及 ``runtime/extensions/plugin/paths.py``）。不写 staticmethod 时
+        签名里又没有 self，实例调用会被塞进一个隐式的 self，直接
 
-        第二个返回值为 None：非 vue 模式下宿主完全不读它（见 MoviePilot
-        ``runtime/extensions/plugin/paths.py`` 里 ``render_mode != "vue"``
-        就直接返回）。官方 lunatvsource 同样是 ``return "vuetify", None``。
-        别写成 ``"dist/assets"``——那会让人以为还有个前端产物要维护。
+            TypeError: get_render_mode() takes 0 positional arguments
+                       but 1 was given
+
+        而这个调用在宿主两个端点的 ``try`` 块**外面**，于是表现为：/page
+        返回 500、前端提示「插件数据加载失败」、日志里**一条 ERROR 都没有**。
+        官方 plugins.v3 全部这么写（如 lunatvsource 第 1259 行有 @staticmethod）。
+
+        第二个返回值为 None：非 vue 模式下宿主完全不读它（见 ``paths.py``
+        里 ``render_mode != "vue"`` 就直接返回）。官方 lunatvsource 同样是
+        ``return "vuetify", None``。别写成 ``"dist/assets"``——那会让人以为
+        还有个前端产物要维护。
         """
         return "vuetify", None
 

@@ -178,13 +178,31 @@ class TestHostContract:
         """
         声明宿主默认的 JSON 渲染模式，且不依赖任何前端产物。
 
-        注意用**类**调用：``get_render_mode`` 的签名不带 self（宿主既有约定，
-        官方 plugins.v3 全部如此），在实例上调用会因为多传一个参数而 TypeError。
+        **两种调用方式都必须能走通**：宿主是用实例调的
+        （``plugin_instance.get_render_mode()``，见
+        ``app/api/endpoints/plugin.py`` 与 ``runtime/extensions/plugin/paths.py``），
+        而 ``_PluginBase`` 里这个 hook 定义成 ``@staticmethod``，所以类调用
+        也得能用。只测其中一种，另一种坏了不会被发现——0.0.7 就是这么漏的：
+        实现漏了 ``@staticmethod``，测试全用 ``type(plugin).get_render_mode()``，
+        于是实例调用静默 TypeError，前端只看到「插件数据加载失败」。
         """
         from pathlib import Path
 
-        mode, dist = type(plugin).get_render_mode()
+        # 1) 宿主的方式：实例调用
+        mode, dist = plugin.get_render_mode()
         assert mode == "vuetify", "本插件用宿主默认的 JSON 渲染模式"
+
+        # 2) 类调用（契约测试与基类签名约定的方式）
+        assert type(plugin).get_render_mode() == (mode, dist)
+
+        # 3) 方法必须是 staticmethod，否则实例调用会多收一个隐式 self
+        assert isinstance(
+            type(plugin).__dict__.get("get_render_mode"), staticmethod
+        ), (
+            "get_render_mode 必须是 @staticmethod。少了它，宿主按实例调用时"
+            "会把 self 塞进无 self 的签名里，抛 TypeError——而该调用在宿主"
+            "端点的 try 块之外，前端只会报「数据加载失败」，日志里没有 ERROR。"
+        )
 
         # 非 vue 模式下宿主完全不读第二个返回值。给 None 比给 "dist/assets"
         # 更好——后者会让人以为还有个前端产物要维护，而 dist/ 已经删了。

@@ -182,16 +182,37 @@ def test_render_mode(plugin_cls: type) -> None:
     """
     宿主默认的 Vuetify JSON 渲染模式。
 
-    签名不带 self 是宿主既有约定（官方 plugins.v3 全部如此），
-    所以这里用类直接调用；一旦有人给它补上 self，这一行会 TypeError。
+    ``get_render_mode`` 定义成 ``@staticmethod``（基类即如此），所以类调用
+    与实例调用都要能用。宿主的实际调用点是**实例**：见
+    ``app/api/endpoints/plugin.py`` 的 ``plugin_form`` / ``plugin_page`` 以及
+    ``runtime/extensions/plugin/paths.py``，都是
+    ``plugin_instance.get_render_mode()``。
+
+    0.0.7 曾漏掉 ``@staticmethod``：签名无 self 又不是 staticmethod，实例调用
+    时被塞进一个隐式 self 直接 TypeError。这段代码在宿主端点的 try 块之外，
+    表现是 /page 返回 500、前端提示「插件数据加载失败」、日志里一条 ERROR
+    都没有。所以两种调用方式都要断言。
 
     第二个返回值为 None：非 vue 模式下宿主完全不读它。官方 lunatvsource
     同样是 ``return "vuetify", None``。别写成 "dist/assets"——
     会让人以为还有个前端产物要维护。
     """
+    # 类调用（契约签名约定）
     mode, dist = plugin_cls.get_render_mode()
     assert mode == "vuetify"
     assert dist is None
+
+    # 实例调用（宿主真实用法）
+    instance = plugin_cls()
+    assert instance.get_render_mode() == ("vuetify", None), (
+        "宿主是按实例调用 get_render_mode 的；这里抛 TypeError 就等于"
+        "详情页 500、前端报「数据加载失败」"
+    )
+
+    # 必须是 staticmethod，否则上面的实例调用迟早再坏一次
+    assert isinstance(plugin_cls.__dict__.get("get_render_mode"), staticmethod), (
+        "get_render_mode 必须带 @staticmethod"
+    )
 
 
 def test_render_mode_has_no_frontend_artifact(plugin_cls: type) -> None:
