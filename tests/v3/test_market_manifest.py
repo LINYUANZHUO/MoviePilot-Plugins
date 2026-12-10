@@ -1,0 +1,149 @@
+"""
+两份市场索引的一致性守卫。
+
+仓库里有两份索引：
+
+- ``package.v3.json``：V3 宿主优先读的索引，正常路径走这里；
+- ``package.json``：基础索引，V3 宿主在 ``package.v3.json`` 读不到时才回退。
+
+``_package_version_candidates`` 的候选顺序是 ``["v3", "v2", ""]``，也就是
+``package.v3.json`` → ``package.v2.json`` → ``package.json``。前两个任一命中就
+直接返回，所以只要 v3 索引在，基础索引里的版本号写什么都不影响结果——
+这正是它变成死数据的原因：从 12-09 起两份索引就分叉了，``package.json``
+停在 MediaButler 0.0.6 / PTRuleKeeper 0.0.6，而 v3 索引已经是 0.1.2 / 0.0.9。
+
+后果是「静默的、只在兜底路径上才发作」的版本错位：v3 索引一旦因网络、镜像、
+大小截断等原因读不到，宿主会拿基础索引里的旧版本号去比。用户看到的是
+「已是最新」（因为 0.0.6 < 0.1.2 之外的比较结果取决于宿主实现），
+实际代码却可能是新版本——或者反过来，市场页显示的版本与真实代码不一致。
+
+所以这里把「两份索引的 version 必须一致」钉进测试。README 里的版本表同理：
+它是给人看的，但错位了会误导使用者判断自己装的是哪个版本。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+from plugins.v3.mediabutler import MediaButler
+from plugins.v3.ptrulekeeper import PTRuleKeeper
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+# 插件类 ↔ 市场索引里的键名（注意：键名是插件 ID，不是目录名）
+PLUGINS = {
+    "MediaButler": MediaButler,
+    "PTRuleKeeper": PTRuleKeeper,
+}
+
+# 插件 ID 对应的小写目录名
+PLUGIN_DIRS = {
+    "MediaButler": "mediabutler",
+    "PTRuleKeeper": "ptrulekeeper",
+}
+
+
+def _load(name: str) -> dict:
+    return json.loads((REPO_ROOT / name).read_text(encoding="utf-8"))
+
+
+def _version_key(text: str) -> tuple[int, ...]:
+    """把 ``v0.0.10`` 这种键转成可比较的元组，避免按字符串排成 0.0.1/0.0.10/0.0.2。"""
+    return tuple(int(part) for part in text.lstrip("v").split("."))
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_version_matches_class_attribute(plugin_id: str) -> None:
+    """两份索引里的 version 都要等于代码里的 plugin_version。"""
+    expected = PLUGINS[plugin_id].plugin_version
+    for index_name in ("package.v3.json", "package.json"):
+        declared = _load(index_name)[plugin_id]["version"]
+        assert declared == expected, (
+            f"{index_name} 里 {plugin_id} 的 version 是 {declared}，"
+            f"而代码里是 {expected}。"
+            "两份索引分叉后，一旦 v3 索引读不到，宿主会用旧的版本号判断是否需要更新。"
+        )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_history_covers_current_version(plugin_id: str) -> None:
+    """当前版本的更新说明必须存在于 history，否则市场页有新版但没有说明。"""
+    version = PLUGINS[plugin_id].plugin_version
+    for index_name in ("package.v3.json", "package.json"):
+        history = _load(index_name)[plugin_id]["history"]
+        assert f"v{version}" in history, (
+            f"{index_name} 里 {plugin_id} 的 history 缺 v{version}，"
+            f"现有的键：{sorted(history, key=_version_key)}"
+        )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_base_index_history_is_not_behind_v3(plugin_id: str) -> None:
+    """
+    基础索引的 history 不得落后于 v3 索引。
+
+    只要求「包含」而不要求「完全相等」：基础索引服务于旧代际，允许它裁剪
+    或改写措辞（官方仓库里 package.json 与 package.v3.json 的措辞就有差异）。
+    但基础索引缺了某个版本，等于那条更新说明在兜底路径上凭空消失。
+    """
+    v3_history = _load("package.v3.json")[plugin_id]["history"]
+    base_history = _load("package.json")[plugin_id]["history"]
+    missing = sorted(set(v3_history) - set(base_history), key=_version_key)
+    assert not missing, (
+        f"package.json 里 {plugin_id} 的 history 缺这些版本：{missing}。"
+        "基础索引必须能被独立读懂——它不该只有半截更新记录。"
+    )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_base_index_keeps_v3_flag(plugin_id: str) -> None:
+    """
+    基础索引里的条目要保留 ``v3: true``。
+
+    ``is_plugin_info_compatible`` 对默认索引（``package_version`` 为空）要求
+    显式 ``v3: true``：逐代匹配、显式 False 直接拒绝、都没写就得看
+    ``VERSION_BACKWARD_COMPATIBLE_FLAGS`` 里有没有它。漏了 ``v3: true``
+    的表现是「插件在 V3 宿主上不可用」，且日志里不会说缺了什么。
+    """
+    entry = _load("package.json")[plugin_id]
+    assert entry.get("v3") is True, (
+        f"package.json 里 {plugin_id} 缺少 \"v3\": true，V3 宿主的兜底解析会拒绝它。"
+    )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_readme_version_table_matches(plugin_id: str) -> None:
+    """
+    根 README 的版本表要与代码一致。
+
+    这张表是仓库首页唯一告诉人「当前是哪个版本」的地方，写旧了比不写更糟：
+    照着它去核对已装版本，会得出错误的结论。
+    """
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    row = re.search(
+        r"\|\s*\[[^\]]+\]\(plugins\.v3/[^)]+\)\s*\|\s*`%s`\s*\|\s*([0-9.]+)\s*\|"
+        % re.escape(plugin_id),
+        text,
+    )
+    assert row, f"根 README 的版本表里找不到 {plugin_id} 这一行"
+    assert row.group(1) == PLUGINS[plugin_id].plugin_version, (
+        f"根 README 写的是 {row.group(1)}，代码里是 {PLUGINS[plugin_id].plugin_version}"
+    )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_plugin_dir_uses_lowercase_id(plugin_id: str) -> None:
+    """
+    目录名必须是插件 ID 的小写形式。
+
+    宿主按 ``插件ID.lower()`` 拼源码目录，大小写不符的目录会被静默跳过，
+    表现为「插件在索引里有、但装不上」。
+    """
+    directory = REPO_ROOT / "plugins.v3" / PLUGIN_DIRS[plugin_id]
+    assert directory.is_dir(), f"目录不存在：{directory}"
+    assert directory.name == plugin_id.lower()
+    assert (directory / "__init__.py").is_file()
