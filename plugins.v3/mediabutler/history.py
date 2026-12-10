@@ -18,6 +18,8 @@ from typing import Any, Dict, List, Optional
 
 from app.sdk.logging import logger
 
+from .storage import dump_json, warn_save_failure
+
 # 保留的记录条数。按每天巡检一次算是一个月，足够看出趋势，
 # 又不至于让文件无限增长。
 MAX_POINTS = 30
@@ -120,14 +122,16 @@ class History:
         }
 
     def dump(self, path: Path) -> None:
-        """写入文件；失败只记日志，不能影响巡检本身。"""
+        """
+        写入文件；失败只记日志，不能影响巡检本身。
+
+        原子写：趋势文件写坏会让整个历史丢失，而用户正是靠它判断「62 分是
+        一直如此还是刚从 95 掉下来」。
+        """
         try:
-            path.write_text(
-                json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            dump_json(path, self.to_dict())
         except Exception as err:  # noqa: BLE001 - 趋势丢了不影响本次结论
-            logger.warning(f"影库体检：趋势记录保存失败：{type(err).__name__}: {err}")
+            warn_save_failure("趋势记录", err)
 
     @classmethod
     def load(cls, path: Path) -> "History":

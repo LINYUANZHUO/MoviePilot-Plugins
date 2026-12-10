@@ -88,6 +88,54 @@ def _fail(message: str = "", data: Any = None) -> Dict[str, Any]:
 # 通知去重状态里保留多少天。太短会导致重复提醒，太长会让状态文件膨胀。
 DEDUPE_KEEP_DAYS = 30
 
+# 级别排序，用于判断「这次比上次更严重」。
+#
+# 为什么需要它：同一档位的 dedupe_key 不带级别（如 hr:a.org），warning 涨成
+# critical 时 key 不变。只看 key 的话这是「重复」，但它是**变化**——把最该
+# 预警的那次压下去，等于让用户错过唯一真正重要的提醒。
+SEVERITY_ORDER = {"critical": 3, "warning": 2, "info": 1}
+
+
+def _entry_time(value: Any) -> Optional[datetime]:
+    """
+    从状态条目里取出时间，兼容两种格式。
+
+    - 新格式：``{"at": "2026-12-10 09:00:00", "level": "warning"}``
+    - 旧格式：裸字符串 ``"2026-12-10 09:00:00"``（升级用户盘上就是这个）
+
+    旧格式必须能读：已安装用户的状态文件是旧版写的，读不出来会被当成「无记录」
+    而对全部风险重新通知一遍——那是升级当天最刺眼的回归。
+
+    :param value: 状态里的一条记录
+    :return: 解析成功的时间；无法解析返回 ``None``
+    """
+    if isinstance(value, dict):
+        raw = value.get("at")
+    else:
+        raw = value
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(str(raw)[:19], "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _entry_level(value: Any) -> Optional[str]:
+    """
+    从状态条目里取出级别；旧格式只有时间字符串，返回 ``None``。
+
+    ``None`` 的语义是「不知道上次是什么级别」。调用方据此决定要不要提醒：
+    未知时宁可多提醒一次，因为漏报的代价比重复一条消息大得多。
+
+    :param value: 状态里的一条记录
+    :return: 级别字符串或 ``None``
+    """
+    if isinstance(value, dict):
+        level = value.get("level")
+        return str(level) if level else None
+    return None
+
 # 规则库摘要的发送冷却（秒）。
 #
 # 这个数字不是随手取的。真实事故里同一份摘要在 8 秒内发了 4 次，触发源有三个
@@ -132,7 +180,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.9"
+    plugin_version = "0.0.10"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -848,11 +896,29 @@ class PTRuleKeeper(_PluginBase):
 
     def _undeduped(self, risks: List[Any]) -> List[Any]:
         """
-        滤掉上次已经通知过的风险。
+        滤掉上次已经通知过、且**没有变严重**的风险。
 
-        去重键由 ``alerts`` 生成，包含风险类型、站点和"档位"（如剩余周数）。
-        所以登录剩余 8 天和 1 天是两个不同的键，会各提醒一次——
-        这符合预期：快到期时应该再提醒一遍。
+        去重键由 ``alerts`` 生成，包含风险类型、站点和"档位"（如剩余周数）::
+
+            login:{domain}:{remain // 7}      登录剩余周数
+            ratio:{domain}:{int(value * 10)}  分享率档位（0.1 一档）
+            incomplete:{domain}:{缺字段数}    缺几项关键信息
+
+        所以登录剩 8 天和 1 天是两个不同的键，会各提醒一次——这符合预期：
+        快到期时应该再提醒一遍。
+
+        ## 档位不变时还要看级别
+
+        有些键天然不带档位（``hr:{domain}``、``cred:{domain}``、
+        ``stale:{domain}``），因为它们的"程度"没法用数字分档。这类问题从
+        warning 恶化成 critical 时 key 不变，只看 key 就会当重复压下去，
+        而那是唯一该说话的时刻。所以这里额外比一次级别：**更严重就放行**。
+
+        旧格式状态（只有时间戳、没有级别）按「不知道上次级别」处理，同样放行
+        ——宁可多提醒一次，也不在升级后的第一轮把已知问题全部静默。
+
+        :param risks: 本轮的所有风险项
+        :return: 需要通知的那些
         """
         if self._rules_store is None:
             return list(risks)
@@ -862,26 +928,64 @@ class PTRuleKeeper(_PluginBase):
             return list(risks)
 
         seen = state.get("keys") or {}
+        if not isinstance(seen, dict):
+            seen = {}
         now = datetime.now()
         pending = []
         for risk in risks:
             key = risk.dedupe_key or f"{risk.kind.value}:{risk.site_domain}"
-            stamp = seen.get(key)
-            if not stamp:
+            entry = seen.get(key)
+            if entry is None:
                 pending.append(risk)
                 continue
-            try:
-                last = datetime.strptime(str(stamp)[:19], "%Y-%m-%d %H:%M:%S")
-            except ValueError:
+
+            moment = _entry_time(entry)
+            if moment is None:
+                # 时间读不出来，等于没有可用记录
                 pending.append(risk)
                 continue
+
             # 超过保留期的旧记录视为新风险
-            if (now - last).days >= DEDUPE_KEEP_DAYS:
+            if (now - moment).days >= DEDUPE_KEEP_DAYS:
                 pending.append(risk)
+                continue
+
+            # 档位没变，但级别变严重了——这是变化，不是重复
+            current_level = str(getattr(risk.level, "value", risk.level))
+            previous_level = _entry_level(entry)
+            if previous_level is None:
+                # 旧格式：不知道上次级别，放行（宁可多提醒一次）
+                pending.append(risk)
+                continue
+            if SEVERITY_ORDER.get(current_level, 0) > SEVERITY_ORDER.get(previous_level, 0):
+                pending.append(risk)
+
         return pending
 
     def _remember_notified(self, risks: List[Any]) -> None:
-        """记录已通知的风险键。"""
+        """
+        记录已通知的风险键，连级别一起存。
+
+        ## 为什么级别也要存
+
+        同一档位的 ``dedupe_key`` 不带级别（如 ``hr:a.org``），而级别会随情况
+        变化。原先只存时间戳，于是「warning 变 critical」与「什么都没变」在状态
+        里长得一模一样，都被当成重复压下去——而这正是最该再说一遍的时刻。
+        现在存成 ``{"at": 时间, "level": 级别}``，读的时候能比出来。
+
+        ## 关于「问题消失」
+
+        这里**不**清理「本次没出现」的键。原因：一次检查的输入取决于站点列表与
+        规则库，某个站这次没被检查到（规则被删、账号临时取不到）与「风险真的
+        消失了」在数据上分不出来。误删的代价是下一次重复提醒一次，比漏报轻，
+        但也没必要——真正要防的是「复发被静默」，那由 ``_undeduped`` 的级别
+        比对解决，不靠删记录。
+
+        所以删除只按保留期做：超过 ``DEDUPE_KEEP_DAYS`` 的键说明很久没再出现，
+        可以安全丢掉，避免状态文件无限增长。
+
+        :param risks: 本次**已经成功发出**的风险项
+        """
         if self._rules_store is None:
             return
         try:
@@ -890,20 +994,24 @@ class PTRuleKeeper(_PluginBase):
             if not isinstance(keys, dict):
                 keys = {}
             stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
             for risk in risks:
                 key = risk.dedupe_key or f"{risk.kind.value}:{risk.site_domain}"
-                keys[key] = stamp
+                keys[key] = {
+                    "at": stamp,
+                    "level": str(getattr(risk.level, "value", risk.level)),
+                }
 
             # 清理过期记录，避免状态文件无限增长
             cutoff = datetime.now().timestamp() - DEDUPE_KEEP_DAYS * 86400
-            cleaned: Dict[str, str] = {}
+            cleaned: Dict[str, Any] = {}
             for key, value in keys.items():
-                try:
-                    when = datetime.strptime(str(value)[:19], "%Y-%m-%d %H:%M:%S")
-                except ValueError:
+                moment = _entry_time(value)
+                if moment is None:
+                    # 格式不认识就当过期丢掉：留着也无法参与比对
                     continue
-                if when.timestamp() >= cutoff:
-                    cleaned[key] = str(value)
+                if moment.timestamp() >= cutoff:
+                    cleaned[key] = value
 
             self._rules_store.save_notify_state({
                 "keys": cleaned,

@@ -179,3 +179,39 @@ def test_plugin_dir_uses_lowercase_id(plugin_id: str) -> None:
     assert directory.is_dir(), f"目录不存在：{directory}"
     assert directory.name == plugin_id.lower()
     assert (directory / "__init__.py").is_file()
+
+
+def test_test_file_names_are_unique() -> None:
+    """
+    测试文件名必须全仓库唯一。
+
+    这不是风格问题，是**会让测试静默失效**的结构性隐患。``tests/`` 下所有
+    目录都没有 ``__init__.py``，pytest 因此按「文件名」而非「包路径」来唯一
+    标识模块。两个不同目录下的同名 ``test_dedupe.py`` 会让收集阶段直接报
+    ``import file mismatch`` 并**中断整个会话**：
+
+        ERROR tests/v3/ptrulekeeper/test_dedupe.py
+        imported module 'test_dedupe' has this __file__ attribute: ...
+        !!! Interrupted: 1 error during collection !!!
+
+    危险之处在于它的表现——``pytest -q`` 只会打印一行 ERROR 加
+    ``1 error in 1.08s``，很容易被读成「跑过了」；而如果 CI 只看 exit code，
+    它确实是失败的，但如果谁用 ``| tail -3`` 之类的管道看结果，很可能漏掉。
+    加这条守卫是为了让冲突在**写下的那一刻**就被点名，而不是等到某次
+    「怎么今天一条测试都没跑」的排查。
+
+    真要同名，给对应目录加 ``__init__.py`` 即可——但那样每个目录都要加，
+    不如直接让文件名带上模块含义。
+    """
+    seen: dict[str, list[str]] = {}
+    for path in REPO_ROOT.joinpath("tests").rglob("test_*.py"):
+        seen.setdefault(path.name, []).append(
+            str(path.relative_to(REPO_ROOT)).replace("\\", "/")
+        )
+
+    duplicates = {name: paths for name, paths in seen.items() if len(paths) > 1}
+    assert not duplicates, (
+        "这些测试文件名重复，pytest 收集会直接中断（不是跳过，是整个会话失败）："
+        f"{duplicates}。请改成能体现模块含义的名字，如 test_notify_dedupe.py。"
+    )
+

@@ -33,6 +33,7 @@ from .history import History
 from .models import Report
 from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
 from .render import build_query_answer, build_rich_content, build_summary
+from .storage import dump_json, warn_save_failure
 
 # 巡检结果在插件数据目录中的文件名
 REPORT_FILE = "report.json"
@@ -107,7 +108,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.1.2"
+    plugin_version = "0.1.3"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -498,14 +499,18 @@ class MediaButler(_PluginBase):
         return self.get_data_path() / HISTORY_FILE
 
     def _save_report(self, report: Report) -> None:
-        """把巡检结果写入插件数据目录，不写回源码目录。"""
+        """
+        把巡检结果写入插件数据目录，不写回源码目录。
+
+        原子写（见 ``storage`` 模块）。巡检结果是纯覆盖写、每次全量重算，
+        看起来「写坏了下次就好了」——但两次巡检间隔可能是 6 小时，这期间
+        用户打开详情页看到的是解析失败后的空页面，会以为插件坏了。
+        """
         try:
-            self._report_path().write_text(
-                json.dumps(report.model_dump(mode="json"), ensure_ascii=False),
-                encoding="utf-8",
-            )
+            # 巡检结果不带缩进：它是要被程序读的，不需要人眼看
+            dump_json(self._report_path(), report.model_dump(mode="json"), indent=None)
         except Exception as err:  # noqa: BLE001 - 持久化失败只影响历史展示
-            logger.warning(f"影库体检：巡检结果保存失败：{type(err).__name__}: {err}")
+            warn_save_failure("巡检结果", err)
 
     def _load_report(self) -> Optional[Report]:
         """读取上次巡检结果；文件缺失或格式失效时返回 None。"""

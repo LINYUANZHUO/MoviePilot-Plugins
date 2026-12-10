@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.sdk.logging import logger
 
 from .models import Alert, AlertLevel
+from .storage import dump_json, warn_save_failure
 
 # 严重程度排序，用于判断「这次比上次更严重」
 SEVERITY = {AlertLevel.CRITICAL: 3, AlertLevel.WARNING: 2, AlertLevel.INFO: 1}
@@ -143,14 +144,17 @@ class NotifyState:
         }
 
     def dump(self, path: Path) -> None:
-        """写入状态文件；失败只记日志，不能让通知流程中断。"""
+        """
+        写入状态文件；失败只记日志，不能让通知流程中断。
+
+        用原子写（见 ``storage`` 模块）：这份文件一旦写坏，读取侧会当成「无记录」，
+        冷却窗口全部作废，持续中的异常会重新通知一遍。宁可保留旧状态也不要留下
+        半个新状态。
+        """
         try:
-            path.write_text(
-                json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            dump_json(path, self.to_dict())
         except Exception as err:  # noqa: BLE001 - 状态文件丢失只会导致多提醒一次
-            logger.warning(f"影库体检：去重状态保存失败：{type(err).__name__}: {err}")
+            warn_save_failure("去重状态", err)
 
     @classmethod
     def load(cls, path: Path) -> "NotifyState":
