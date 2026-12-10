@@ -241,22 +241,67 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 取宽（实测 373px），超出容器的部分交给 Vuetify 自带的
 `.v-table__wrapper { overflow-x: auto }` 承接。
 
-两处容易漏的细节：
+### 改完才暴露的第二层问题：「站点」列被压成竖排
+
+第一版只把表格改成 `auto` 布局就去截图，结果出现了比原来更难读的样子：
+`pt1.example.com` 被断成
+
+```
+pt1
+.ex
+am
+ple
+co
+m
+```
+
+六行。原因在这一列的两个性质叠加：
+
+- 内容是**站名 + 域名**两行；
+- 域名带 `overflow-wrap: anywhere`（宽屏固定布局下要靠它防止溢出单元格），
+  所以**最小内容宽度接近 0**。
+
+浏览器的列宽分配是「按最小内容宽度起步，再把余量按比例分」。一个最小宽度
+接近 0 的列，自然就被分到最窄——实测只剩 40px。
+
+修法是给它一个下限，同时保留上限：
+
+```css
+.ptrk-table--sites table td:nth-child(1) { min-width: 128px; max-width: 148px; }
+```
+
+- `min-width: 128px` 对应内容区 112px（减去左右各 8px padding）。这个数字是
+  量出来的，不是拍的：`.75rem` 下 `pt13.example.com` 宽 107px；
+- `max-width` 必须**严格大于** `min-width`。两者相等时浏览器按 `min-width`
+  处理，封顶静默失效，这一列会按 min-content 语义跑成半张表宽。
+
+### 三处容易漏的细节
 
 1. **百分比列宽必须逐列显式清掉**。`auto` 布局下 `width: 22%` 不会失效，
    它退化成「建议宽度」，仍会把「站点」列压窄、长域名断成多行。
-2. **「站点」列要封顶**。它是站名 + 域名两行，不封顶会独占半张表
-   （`max-width: 130px`）。
+2. **「站点」列要兜底和封顶同时给**，理由见上一节。
+3. **量版式前先确认预览器的字号**。本地预览器最初没补 `.text-caption`
+   工具类，域名按 `.8rem` 而不是 `.75rem` 渲染，宽了 7%——本来放得下的一行
+   变成差几个字，于是「多一个 `m` 掉到第三行」这个**假问题**被当成真实缺陷，
+   差点把 `min-width` 一路加上去。
 
 同时修了顶部锚点区：窄屏下拉伸成单列时写的是 `grid-template-columns: 1fr`，
 而 `1fr` 等价于 `minmax(auto, 1fr)`——下限是**内容的最小宽度**，不是 0。
 四个指标卡的最小宽度实测 453px，于是单列被撑到 453px，在 403px 的容器里
 横向溢出 50px。改成 `minmax(0, 1fr)` 才会真正跟着容器收缩。
 
-守卫在 `tests/v3/ptrulekeeper/test_page.py`：
-`test_narrow_screen_table_uses_auto_layout`、
-`test_narrow_screen_hero_uses_minmax_zero`。
-两者都做过变异验证（把对应规则改回错误写法，确认 FAILED）。
+守卫在 `tests/v3/ptrulekeeper/test_page.py`，共四条：
+
+| 用例 | 钉住的错法 |
+| --- | --- |
+| `test_narrow_screen_media_query_exists` | 干脆没有窄屏分支 |
+| `test_narrow_screen_table_uses_auto_layout` | 仍是 `fixed`；或百分比列宽没逐列清掉 |
+| `test_narrow_screen_site_column_has_width_floor` | 缺 `min-width`；`min-width` 过小；`max-width` 等于 `min-width` |
+| `test_narrow_screen_hero_uses_minmax_zero` | 单列写回 `1fr` |
+
+都做过变异验证：把对应规则改回错误写法，六个变异全部 FAILED，恢复后重跑全绿。
+其中「`min-width` 过小」和「`max-width` 等于 `min-width`」这两种是专门补的——
+只断言「存在 `min-width`」的话，写 `min-width: 20px` 也能过，而那等于没修。
 
 ### 0.0.10 修复通知去重的两处漏报
 
