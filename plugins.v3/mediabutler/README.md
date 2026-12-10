@@ -303,6 +303,32 @@ python -m pytest tests/v3/mediabutler --collect-only -q
 而错的数字比没有数字更误导。宿主级契约测试在
 `tests/host/test_host_contract.py`，同样用 `--collect-only` 查。
 
+## 0.0.22：仓库改名的连带修改
+
+GitHub 账号 `yzmdc` 已改名为 `linyz1130`，旧地址现在是 301 跳转，账号本身
+404。跳转是 GitHub 给改名留的临时措施，释放后的用户名一旦被别人注册，
+`raw.githubusercontent.com/yzmdc/...` 指向哪里就不由我们决定了——图标、
+README、索引都有被替换的可能。所以 19 处硬编码全部换掉：
+
+| 位置 | 处数 |
+|---|---|
+| `package.json` | 6（icon ×2、author ×2、plugin_readme ×2） |
+| `package.v3.json` | 6（同上） |
+| `mediabutler/__init__.py` | 3（plugin_icon、plugin_author、author_url） |
+| `ptrulekeeper/__init__.py` | 3（同上） |
+| 根 `README.md` | 1（安装说明里的仓库地址） |
+
+`plugins.v3/ptrulekeeper/__init__.py` 是 CRLF，按字节替换后核对过换行符未变；
+`git diff --numstat` 五份文件都是 N/N 对称，没有整篇重写。
+
+功能一行没动，但**必须升版本**：已装用户的来源绑定键是
+`github:yzmdc/MoviePilot-Plugins`（宿主 TOFU 绑定），仓库改名后市场候选的键
+变成 `github:linyz1130/MoviePilot-Plugins`，两者对不上会被判为「需要选择
+更新来源」，不升版本就收不到任何后续更新。
+
+升级后如果插件卡片提示「需要选择更新来源」，在插件页重新选一次来源即可恢复
+自动更新。
+
 ## 0.0.21：三处「结论与实际不符」
 
 这三条都是排查时实测出来的，不是代码风格问题，共同点是**用户照着做会白忙**。

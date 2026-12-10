@@ -6,8 +6,8 @@
 
 | 插件 | ID | 版本 | 说明 |
 |---|---|---|---|
-| [影库体检](plugins.v3/mediabutler/README.md) | `MediaButler` | 0.0.21 | 巡检订阅进度、整理失败、服务连通性与磁盘余量 |
-| [PT规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.0.15 | 整理 PT 站点规则档案，提醒保号风险 |
+| [影库体检](plugins.v3/mediabutler/README.md) | `MediaButler` | 0.0.22 | 巡检订阅进度、整理失败、服务连通性与磁盘余量 |
+| [PT规则助手](plugins.v3/ptrulekeeper/README.md) | `PTRuleKeeper` | 0.0.16 | 整理 PT 站点规则档案，提醒保号风险 |
 
 两个插件的界面都用宿主默认的 **Vuetify JSON 模式**渲染：后端返回组件树，
 没有任何前端构建产物，也就不需要 npm 工具链。
@@ -22,7 +22,7 @@
 2. 追加本仓库地址，多个地址用英文逗号分隔：
 
 ```
-https://github.com/yzmdc/MoviePilot-Plugins
+https://github.com/linyz1130/MoviePilot-Plugins
 ```
 
 3. 保存后回到插件页刷新，即可在市场中看到本仓库的插件

@@ -222,6 +222,19 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.16 仓库改名的连带修改
+
+GitHub 账号 `yzmdc` 已改名为 `linyz1130`。旧地址 301 跳转、账号 404，而
+跳转是临时的——释放的用户名被别人注册后，图标与 README 地址就不再受控。
+19 处硬编码一并换掉（`package.json`/`package.v3.json` 各 6、两个插件类各 3、
+根 README 1）。
+
+本文件是 CRLF，替换走字节级并复核了换行符；`git diff --numstat` 为 3/3，
+没有整篇重写。
+
+功能未变，但必须升版本：宿主按 `github:所有者/仓库` 记录已装插件的来源绑定，
+仓库改名后新旧键不一致，不升版本则自动更新静默失效。
+
 ### 0.0.15 页面样式移到 styles.py
 
 `page.py` 里那段 `_PAGE_CSS` 有 212 行。它混在组件树代码之间，

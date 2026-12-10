@@ -107,11 +107,11 @@ class MediaButler(_PluginBase):
 
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
-    plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.21"
+    plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/MediaButler.png"
+    plugin_version = "0.0.22"
     plugin_label = "工具,通知,智能助手"
-    plugin_author = "yzmdc"
-    author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
+    plugin_author = "linyz1130"
+    author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
     plugin_config_prefix = "mediabutler_"
     plugin_order = 30
     auth_level = 1
