@@ -108,7 +108,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.24"
+    plugin_version = "0.0.25"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
@@ -585,9 +585,14 @@ class MediaButler(_PluginBase):
             return {"success": False, "message": "已有巡检正在进行", "data": None}
         # 巡检包含抓取与可能的模型调用，放在后台线程执行
         threading.Thread(target=self.inspect, kwargs={"notify": False}, daemon=True).start()
+        # 这条 message 进不了宿主的进度弹窗（``PageRender.vue`` 把弹窗文字写死在
+        # 组件内部，插件无法注入），也不含「是否只读」这层信息，所以只作为
+        # 页面文案的**同义备份**：真正给用户看的是详情页顶部那句说明。
+        # 措辞与 ``page._ACTION_NOTE`` 保持一致，两边不一致时以页面为准。
         return {
             "success": True,
-            "message": "已开始巡检，约十几秒后重新打开本页查看结果",
+            "message": "已在后台开始巡检，约十几秒后重新打开本页查看；"
+                       "只读取数据，不修改任何媒体文件",
             "data": None,
         }
 

@@ -27,6 +27,7 @@ CSS 映射表里有没有 tokens、产物的主题名是不是 ``plain``/``glass
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Set
 
 import pytest
@@ -84,6 +85,11 @@ ALLOWED_COMPONENTS: Set[str] = {
     "td",
     # 操作
     "VBtn",
+    # 样式注入：{"component": "style", "text": CSS} 会被宿主插进主文档 <head>，
+    # 官方 V3 插件（siteuserdetail / autosignin / imdbsource）与同仓库的
+    # PTRuleKeeper 都在用。本插件只用它把标题给操作条让开，选择器全部限定在
+    # ``:has(.mb-action-bar)`` 之下，见 ``page._ACTION_BAR_CSS``。
+    "style",
 }
 
 # 明确不能用、且很容易「顺手就用」的组件
@@ -530,34 +536,108 @@ class TestActionButtons:
         「立即巡检」必须在页面最顶部，而不是滑到底才够得着。
 
         详情页是纵向长快照（四宫格 + 异常 + 存储表 + 服务表），操作栏放底部
-        时要滑过大半屏。断言按**索引**取位：``_buttons`` 只回答「有没有」，
-        位置挪回底部时它依然通过，起不到守卫作用。
+        时要滑过大半屏。
+
+        **按索引取位，但不取 ``tree[0]``**：详情页开头先挂一个 ``style``
+        节点（只往宿主 <head> 塞 CSS，不占版面）。写死索引 0 会把样式节点
+        当成操作条，以后再加任何前置节点也会误报成「按钮不在顶部」。
+        这里先滤掉 style，再看剩下元素里的第一个。
         """
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
         assert tree, "页面不能为空"
+        visual = [n for n in tree if n.get("component") != "style"]
+        assert visual, "去掉样式节点后页面不能为空"
         first_buttons = [
-            btn for btn in _walk(tree[0]) if btn.get("component") == "VBtn"
+            btn for btn in _walk(visual[0]) if btn.get("component") == "VBtn"
         ]
-        assert first_buttons, "首个元素应是带「立即巡检」的操作条"
+        assert first_buttons, "首个可见元素应是带「立即巡检」的操作条"
         labels = " ".join(str(btn.get("text") or "") for btn in first_buttons)
-        assert "立即巡检" in labels, f"首个元素里的按钮不对：{labels}"
+        assert "立即巡检" in labels, f"首个可见元素里的按钮不对：{labels}"
 
-    def test_action_button_right_aligned(self):
+    def test_action_bar_shares_the_close_button_line(self):
         """
-        操作条右对齐，与宿主标题栏的关闭按钮同处一个视觉行。
+        操作条必须与宿主标题栏的关闭按钮**同一水平线**。
 
-        对齐靠 ``justify-end``。写成默认左对齐时页面结构完全合法、按钮也
-        在顶部，只有肉眼看才发现它贴在标题下面——属于「断言对行为无感」的
-        那类失败，必须直接断言类名。
+        0.0.24 只做到「顶部右对齐」，按钮仍在标题下方一行——用户明确指出
+        那不叫同一水平线。0.0.25 改成绝对定位到 ``.v-card``，靠这几个数值
+        与关闭按钮对齐：
+
+        - ``top: 12px`` 对齐关闭按钮的 ``top-3``（Tailwind 的 3 = 12px）
+        - ``height: 48px`` 等于关闭按钮的边长（IconBtn 默认密度下
+          ``--v-btn-height 36px + 12px``），再配合 ``align-center`` 让里面的
+          按钮在 48px 内垂直居中，于是两者的**中心线**重合
+        - ``right: 68px`` = 关闭按钮的 12 + 48，再加 8px 间隙
+
+        这三个数来自宿主实现，宿主改版时会静默失准（页面照常渲染，只差几个
+        像素），所以断言只能锁数值，含义得靠本段说明与截图目检。
+
+        断言直接查 style 字符串而不是渲染结果：JSON 层面没有布局信息，这是
+        能自动化的极限；真实几何已用宿主同构的 DOM 实测（四种视口下按钮与
+        关闭按钮的中心线差值均为 0）。
         """
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
-        props = tree[0].get("props") or {}
-        classes = str(props.get("class") or "")
-        assert "justify-end" in classes, f"操作条没有右对齐：{classes!r}"
+        bar = next(
+            n for n in tree
+            if n.get("component") == "div"
+            and "mb-action-bar" in str((n.get("props") or {}).get("class") or "")
+        )
+        style = str((bar.get("props") or {}).get("style") or "")
+        assert "position: absolute" in style, f"操作条必须绝对定位：{style!r}"
+        assert "top: 12px" in style, f"顶边要与关闭按钮的 top-3 对齐：{style!r}"
+        assert "height: 48px" in style, f"高度要与关闭按钮边长一致：{style!r}"
+        assert "right: 68px" in style, f"右边要让开关闭按钮：{style!r}"
+        # 里面的按钮必须垂直居中，否则 48px 高度只会让它贴顶，中心线对不上。
+        classes = str((bar.get("props") or {}).get("class") or "")
+        assert "align-center" in classes, f"操作条内的按钮要垂直居中：{classes!r}"
+
+    def test_title_is_given_room_for_the_action_bar(self):
+        """
+        标题必须给操作条让出右侧空间，否则长实例名会钻到按钮底下。
+
+        这一条是**截图发现自己改出来的**：把按钮绝对定位到标题同一行之后，
+        按钮就盖住了标题行的右端。实例名短时看不出来（「影库体检」只有四个
+        字），一旦用户给实例起了长名字，文字就压在「立即巡检」上面。
+
+        修法只能靠 CSS：标题属于宿主，插件改不到它的结构，只给卡片内容区加
+        ``padding-right``。断言要检查三件事，缺一条规则就会静默失效：
+        1. 样式节点存在（``build_page`` 的每个分支都得带上）
+        2. 选择器限定在 ``:has(.mb-action-bar)`` 之内（否则会改到宿主其它界面）
+        3. 内边距大到足以让开按钮（数值太小等于没让）
+        """
+        trees = {
+            "有数据": build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题"),
+            "无数据": build_page("MediaButler", None, 0, ""),
+            "未启用": build_page("MediaButler", None, 0, "", enabled=False),
+        }
+        for label, tree in trees.items():
+            styles = [n for n in tree if n.get("component") == "style"]
+            assert styles, f"{label}分支缺少样式节点，标题让位规则不会生效"
+            css = " ".join(str(n.get("text") or "") for n in styles)
+            # 剥掉注释再查选择器：注释里也会出现 .mb-action-bar 字样。
+            body = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+            # 逐条规则检查作用域，而不是「整段里出现过 :has」。后者会假绿：
+            # 只要窄屏那段媒体查询还留着 :has，宽屏那条被删掉也照样通过
+            # （变异验证实测漏网一次）。这里把每条 padding-right 声明连同它
+            # 所在的选择器一起取出来，逐个确认。
+            rules = [
+                (selector or "").strip()
+                for selector, decls in re.findall(r"([^{}]*)\{([^{}]*)\}", body)
+                if "padding-right" in decls
+            ]
+            assert rules, f"{label}分支没有给标题让出空间：{body[:200]!r}"
+            for selector in rules:
+                assert ":has(.mb-action-bar)" in selector, (
+                    f"{label}分支有一条让位规则没有限定作用域，"
+                    f"会改到宿主其它界面：{selector!r}"
+                )
+            # 数值下限：关闭按钮占 60px，操作条本身约 94px，让位必须大于两者之和。
+            reserves = [int(v) for v in re.findall(r"padding-right:\s*(\d+)px", body)]
+            assert reserves, f"{label}分支的让位是相对值，无法校验下限：{body[:200]!r}"
+            assert min(reserves) >= 140, f"{label}分支让位不足，长标题仍会压到按钮：{reserves}"
 
     def test_button_position_same_in_both_branches(self):
         """
-        有数据与无数据两个分支，按钮必须都在索引 0。
+        有数据与无数据两个分支，按钮必须都在**第一个可见元素**里。
 
         只测一支会漏：第一次打开（无记录）时按钮在顶部，跑完一次巡检后
         按钮跳到别的区块里，同一个动作要重新找位置。
@@ -568,9 +648,11 @@ class TestActionButtons:
         }
         for name, tree in trees.items():
             assert tree, f"{name}分支页面为空"
+            visual = [n for n in tree if n.get("component") != "style"]
+            assert visual, f"{name}分支去掉样式节点后为空"
             assert any(
-                btn.get("component") == "VBtn" for btn in _walk(tree[0])
-            ), f"{name}分支的首个元素不是操作条"
+                btn.get("component") == "VBtn" for btn in _walk(visual[0])
+            ), f"{name}分支的首个可见元素不是操作条"
 
     def test_top_level_nodes_are_all_components(self):
         """
@@ -596,21 +678,59 @@ class TestActionButtons:
             ]
             assert not bad, f"{label}分支顶层残留非组件元素：{bad}"
 
-    def test_bottom_keeps_only_the_explanation(self):
+    def test_explanation_follows_the_button(self):
         """
-        底部只留说明文字，按钮不再重复出现。
+        说明文字紧跟在操作条之后，不再放页面底部。
 
-        按钮在两个位置各来一个，用户会以为「上面那个」和「下面这个」不一样。
-        同时守住说明文字还在——它是唯一能解释「点了为什么没变化」的地方，
-        跟按钮分家后更容易被当成冗余删掉。
+        0.0.24 把按钮挪到顶部、说明留在底部，结果说明要滑过整屏才看得到，
+        等于没有。用户提出「写进点击后的弹窗」——查过上游源码**做不到**：
+        宿主的进度弹窗文字写死在组件里（插件无注入点），接口返回的 message
+        也不会变成提示条（只有 feedback='all' 才弹，而宿主代发按钮请求时没
+        设置它）。所以这句话必须由页面承载，而且要紧挨着按钮。
+
+        断言按索引比位置，不靠「树里存在这句话」：位置挪回底部时文字仍在树
+        上，只查存在性的话这条守卫永远不会失败。
         """
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
         assert len(_buttons(tree)) == 1, (
             f"页面里只应有一个操作按钮，实际 {len(_buttons(tree))} 个"
         )
-        tail = json.dumps(tree[-1], ensure_ascii=False)
-        assert "不修改任何媒体文件" in tail, "底部说明文字被删了"
-        assert "VBtn" not in tail, "底部不该再放按钮"
+        visual = [n for n in tree if n.get("component") != "style"]
+        bar_index = next(
+            i for i, n in enumerate(visual)
+            if "mb-action-bar" in str((n.get("props") or {}).get("class") or "")
+        )
+        note = json.dumps(visual[bar_index + 1], ensure_ascii=False)
+        assert "不修改任何媒体文件" in note, (
+            f"操作条后面紧跟的应是说明文字，实际是：{note[:120]}"
+        )
+        # 底部不能再重复一遍：两处都写，用户会读成两件不同的事。
+        tail = json.dumps(visual[-1], ensure_ascii=False)
+        assert "不修改任何媒体文件" not in tail, "说明文字在底部重复了"
+
+    def test_action_note_matches_api_message(self):
+        """
+        页面说明与 ``api_run`` 返回的 message 必须表达同一件事。
+
+        这两处是同一个承诺的两种载体：页面写给人看，message 是接口层面的
+        同义备份（它到不了宿主的进度弹窗，见上一条用例）。0.0.24 时
+        message 只说「重新打开查看」，把「只读取数据」这半句漏了——用户会
+        自己猜「这个按钮会不会动我的文件」。
+        """
+        from plugins.v3.mediabutler import MediaButler
+        from plugins.v3.mediabutler.page import _ACTION_NOTE
+
+        plugin = MediaButler()
+        plugin._enabled = True
+        result = plugin.api_run()
+        assert result["success"] is True
+        for keyword in ("重新打开", "只读取数据", "不修改任何媒体文件"):
+            assert keyword in result["message"], (
+                f"api_run 的 message 少了「{keyword}」：{result['message']!r}"
+            )
+            assert keyword in _ACTION_NOTE, (
+                f"页面说明少了「{keyword}」：{_ACTION_NOTE!r}"
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -848,11 +968,14 @@ class TestDataIsIncomplete:
         注意断言用「第一个元素」，而不是「元素里存在」：后者在顺序改回去时
         依然通过（提示还在，只是位置错了），起不到守卫作用。
 
-        0.0.24 起顶部操作条排在索引 0（控件区，与结论无关），所以这里跳过
+        0.0.24 起顶部操作条排在最前（控件区，与结论无关），所以这里跳过
         操作条再取第一个元素。**跳过的判据是「含 VBtn 的节点」，不是写死
         索引 1**：写死数字在校验本身没错，但下一个人再往顶部加一行时（比如
         再加个「导出」），断言会以「首个元素不是警示」的名义报错，看起来像
         结论顺序坏了，实际只是顶部多了一行控件。
+
+        0.0.25 又在最前挂了 ``style`` 节点（标题让位用的 CSS，不占版面），
+        它既不含 VBtn 也不表达结论，所以要一并滤掉。
         """
         report = sample_report(snapshot_={
             "subscribe_total": 0,
@@ -864,10 +987,20 @@ class TestDataIsIncomplete:
         })
         tree = build_page("MediaButler", report, 60, "存在明显问题")
 
-        content = [
-            node for node in tree
-            if not any(btn.get("component") == "VBtn" for btn in _walk(node))
-        ]
+        # 滤掉三类与「结论次序」无关的节点，再看第一个内容元素：
+        # - 含 VBtn 的：顶部操作条（控件区）
+        # - style：只往宿主 <head> 塞 CSS，不占版面，也不表达任何结论
+        # - 操作条后面那句说明：解释按钮怎么用，同样不是结论
+        # 判据都用「节点是什么」，不写死索引——写死数字后，下次再往顶部加
+        # 任何一行，断言都会以「首个元素不是警示」的名义误报成结论顺序坏了。
+        def _is_chrome(node: Dict[str, Any]) -> bool:
+            if node.get("component") == "style":
+                return True
+            if any(btn.get("component") == "VBtn" for btn in _walk(node)):
+                return True
+            return "不修改任何媒体文件" in json.dumps(node, ensure_ascii=False)
+
+        content = [node for node in tree if not _is_chrome(node)]
         first = json.dumps(content[0], ensure_ascii=False)
         assert "数据可能不完整" in first, (
             f"首个内容元素应是可信度警示，实际是：{first[:120]}"

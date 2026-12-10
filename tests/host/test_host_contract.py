@@ -196,7 +196,7 @@ def test_metadata(plugin: Any, plugin_cls: type) -> None:
     assert plugin.plugin_name == "影库体检"
     # 版本号是第六处副本：不在一起 pytest 里，改版本时最容易漏。漏了不会报错，只有
     # 手动跑契约测试才暴露——0.0.21/0.0.22 两次升级它都还停在 0.0.20 没被发现。
-    assert plugin_cls.plugin_version == "0.0.24"
+    assert plugin_cls.plugin_version == "0.0.25"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert plugin_cls.plugin_icon.endswith(".png")
