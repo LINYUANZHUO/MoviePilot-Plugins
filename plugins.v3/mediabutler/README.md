@@ -305,10 +305,10 @@ python -m pytest tests/v3/mediabutler --collect-only -q
 
 ## 0.0.22：仓库改名的连带修改
 
-GitHub 账号 `yzmdc` 已改名为 `linyz1130`，旧地址现在是 301 跳转，账号本身
-404。跳转是 GitHub 给改名留的临时措施，释放后的用户名一旦被别人注册，
-`raw.githubusercontent.com/yzmdc/...` 指向哪里就不由我们决定了——图标、
-README、索引都有被替换的可能。所以 19 处硬编码全部换掉：
+GitHub 账号改过**两次**名：`linyuanzhuo` → `yzmdc` → `linyz1130`。两个旧地址
+现在都是 301 跳转，账号本身 404。跳转是 GitHub 给改名留的临时措施，释放后的
+用户名一旦被别人注册，`raw.githubusercontent.com/yzmdc/...` 指向哪里就不由
+我们决定了——图标、README、索引都有被替换的可能。所以 19 处硬编码全部换掉：
 
 | 位置 | 处数 |
 |---|---|
@@ -326,8 +326,55 @@ README、索引都有被替换的可能。所以 19 处硬编码全部换掉：
 变成 `github:linyz1130/MoviePilot-Plugins`，两者对不上会被判为「需要选择
 更新来源」，不升版本就收不到任何后续更新。
 
-升级后如果插件卡片提示「需要选择更新来源」，在插件页重新选一次来源即可恢复
-自动更新。
+### 改名后绑定键不会自动迁移（实测）
+
+宿主 `pluginidentity.trusted_source_key` 是一个**字符串**，改名后它不会跟着
+变。`migration.py` 的自动迁移只处理 `binding_basis = legacy_unbound` 的存量
+身份，已绑定的记录一律 `skipped`——宿主无法判断「同一插件出现在另一个仓库」
+是用户换了源，还是有人抢注旧用户名投放了同名插件，这正是 TOFU 的边界。
+
+因此升级到 0.0.22 **并不能**自动修好绑定。表现为下面三条同时出现：
+
+| 界面 | 真实原因 |
+|---|---|
+| 仓库地址仍是旧用户名 | 详情页的地址由 `_trusted_repo_url(identity)` 从数据库**拼接**得出，不发任何请求（`release.py:227`） |
+| 提示「已绑定仓库中暂无可用插件包」 | 已绑定来源与配置市场做 `==` 精确比对，不相等即空（`source.py:875`） |
+| 版本号却是新的 | 版本走 `inspect_source` 的全量库存，读的是 `PLUGIN_MARKET` 配置，**与绑定键无关** |
+
+「版本对、地址错」看着矛盾，其实是两条互不相干的通路。**这时候不要以为是
+缓存，等下去也不会好。**
+
+另外，旧地址的 301 在这条链路上**不生效**：`async_online_candidates` 会先拿
+`PLUGIN_MARKET` 配置做白名单过滤，旧地址不在配置里就直接返回空列表，一次
+网络请求都不发。所以「301 后内容还能读到」并不能救回这个场景。
+
+### 手动修：走换源接口，别只改一个字段
+
+```http
+GET /api/v1/plugin/source/MediaButler            → 取 revision
+POST /api/v1/plugin/source/MediaButler
+{ "repo_url": "https://github.com/linyz1130/MoviePilot-Plugins",
+  "expected_revision": <上面的 revision> }
+```
+
+`PTRuleKeeper` 同样做一次。
+
+不得已要直接改库时，**`trusted_source_key` 与 `payload_source_key` 必须同时
+改**。`PluginIdentity` 有硬性一致性约束（`identity.py:281`）：
+
+```
+只改 trusted -> ValueError: 在线载荷来源必须与可信更新来源一致
+两者同改     -> 通过
+```
+
+只改一个，宿主下次启动构造身份就会失败。
+
+### 还有一个容易误判的地方
+
+卸载插件时宿主**不会**删除 `pluginidentity` 记录（全库没有 `delete_identity`
+调用）。所以「卸载重装」修不好这个状态：包删了、安装清单清了（界面显示
+「安装到本地」），那条旧绑定原地保留，重装时被原样复用，于是出现「按钮说没
+装、却又拿旧绑定卡你」的死锁。**只能换源，不能重装。**
 
 ## 0.0.21：三处「结论与实际不符」
 
