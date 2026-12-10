@@ -162,7 +162,7 @@ model 键名，既没有 `model.` 前缀也没有 JS 的 `!!`。参照官方 `im
 限定在 `.ptrk` 下。裸选择器（`.v-card` / `html` / `body`）会改到整个主程序界面，
 且关掉插件后仍然生效。
 
-测试：`MyPlugins/tests/v3/ptrulekeeper/`（324 项单元测试）
+测试：`MyPlugins/tests/v3/ptrulekeeper/`（326 项单元测试）
 宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（31 项，需在宿主环境运行）
 
 ```bash
@@ -175,6 +175,26 @@ cp MyPlugins/tests/host/host_annotation_shim.py ../MoviePilot/
 cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract_ptrulekeeper.py -p host_annotation_shim
 ```
 
+## 接口
+
+插件声明了 5 个端点，全部挂 `auth: bear`（需登录令牌）。宿主把插件路由挂在
+`/api/v1/plugin` 下，插件自己只写相对路径，最终地址是
+`/api/v1/plugin/PTRuleKeeper/<路径>`：
+
+| 路径 | 方法 | 用途 |
+|---|---|---|
+| `/check` | POST | 立即检查一次并返回结果摘要 |
+| `/digest` | POST | 手动发送规则库摘要（90 秒冷却） |
+| `/export` | POST/GET | 导出**你自己录入或导入**的规则 |
+| `/import` | POST | 导入规则包 |
+| `/report` | GET | 最近一次检查的结构化结果 |
+
+响应一律是宿主的**三键信封** `{success, message, data}`，业务数据放进 `data`。
+多一个或少一个键都会被前端判成 `invalid-envelope`，界面显示"服务器返回了无效响应"。
+
+`/report` 是纯只读数据接口，页面本身不依赖它——它是给外部脚本或智能助手用的。
+检查前调用会返回失败信封，而不是空数据，这样调用方能区分"没检查过"和"检查过但没风险"。
+
 ## 已知限制
 
 - **规则不会自动更新**。站点改了规则，需要你自己重新核对。这是刻意的取舍，
@@ -184,3 +204,45 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 - **登录日期靠你手填**。理由见上文。
 - 分享率阈值是经验值，不同站点要求不同。设得准要看你在站点规则里填的
   `seed_min_ratio`——填了的话提醒里会显示站点实际要求。
+
+---
+
+## 更新记录
+
+### 0.0.9 说清「点了按钮不会自动刷新」
+
+JSON 模式下宿主代发完请求不会重渲染，页面是打开弹窗那一刻算好的快照。
+之前操作栏只写了摘要冷却，用户点「立即检查」看到进度条转一圈、界面纹丝不动，
+只能判断按钮坏了。现在按钮下方明写：检查会真的跑一遍，但要**关掉窗口再打开**
+才看得到新数字。
+
+导出为空也改成按情形给下一步：库里有内置预置就说清"这 N 条全是预置、随插件
+分发"，规则库真的空则指向"先添加站点"。原先一句"没有可导出的规则"会让刚看到
+"46 条规则缺失"的用户以为自己数据丢了。
+
+### 0.0.8 修复 0.0.7 打不开界面的致命错误
+
+0.0.7 的 `get_render_mode` 漏了 `@staticmethod`。签名不带 `self` 是对的，但少
+装饰器它就成了普通实例方法；宿主三处调用都是按**实例**调的
+（`plugin_form` / `plugin_page` / `paths.py`），且都在 `try` 块之外，于是
+
+```
+TypeError: get_render_mode() takes 0 positional arguments but 1 was given
+```
+
+直接冒到 FastAPI：请求 500、前端报「插件数据加载失败」、**日志里一条 ERROR
+都没有**（异常没进插件 logger），看着像"没加载"而不是"报错"。
+
+教训是测试只按类调用（`type(plugin).get_render_mode()`）恰好绕开了出问题的路径。
+现在两处契约测试都断言三件事：实例调用成功、类调用等价、`__dict__` 里必须是
+`staticmethod`。
+
+### 0.0.7 界面定回 Vuetify JSON 模式
+
+中途做过 Vue 联邦版并删除全部前端工程。理由与「影库体检」0.1.0 相同：这类
+界面本质是「读一份快照、画几个数字与表格」，Vue 换来的是构建工具链、CSS 隔离、
+明暗主题判据三套要自己维护的机制——当时修的三个问题（说明文字对比度不足、
+空态容器宽度塌陷、设置弹窗暗色不生效）全是「自己造了一层主题」派生的，
+JSON 模式下根本不存在。
+
+同时删掉了 Vue 专用的 `/config` 端点；`/report` 保留为纯只读数据接口。
