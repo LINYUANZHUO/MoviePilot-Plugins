@@ -209,11 +209,37 @@ class AlertRules:
         return alerts
 
 
+def data_is_incomplete(snapshot: Snapshot) -> bool:
+    """
+    数据是否明显不完整。
+
+    订阅、整理、下载三项同时为 0 且没有采集错误时判为不完整——这通常意味着
+    MoviePilot 的相应数据源读不到，而不是「库里真的一切正常」。
+
+    判据放在 alerts 里而不是 page 里：健康分与详情页都要用它，
+    两处各写一份迟早会不一致。``page.data_is_incomplete`` 保留为兼容入口。
+
+    :param snapshot: 采集快照
+    :return: 是否应视为数据缺失
+    """
+    return (
+        (snapshot.subscribe_total or 0) == 0
+        and (snapshot.transfer_recent or 0) == 0
+        and (snapshot.download_recent or 0) == 0
+        and not snapshot.errors
+    )
+
+
 def health_score(snapshot: Snapshot, alerts: List[Alert]) -> int:
     """
     计算 0-100 的健康分，用于详情页与通知标题的直观呈现。
 
     扣分只依赖已判定的告警，保证同一份数据得出的分数稳定可复现。
+
+    **数据不完整时不给满分**：三项指标全为 0 通常意味着读不到数据，此时若显示
+    「100 分 · 运行良好」，用户会以为一切安好，而实际上我们什么都没看到。
+    这类「假的好消息」比明确报错更伤信任，因此封顶到 60（落在「存在明显问题」
+    区间），让分数与页面上「数据可能不完整」的警告保持一致。
 
     :param snapshot: 采集快照
     :param alerts: 已判定的告警
@@ -224,6 +250,9 @@ def health_score(snapshot: Snapshot, alerts: List[Alert]) -> int:
         score -= {AlertLevel.CRITICAL: 25, AlertLevel.WARNING: 10, AlertLevel.INFO: 2}.get(alert.level, 2)
     # 采集失败说明数据不完整，本身也应降低可信度
     score -= min(len(snapshot.errors), 3) * 3
+    if data_is_incomplete(snapshot):
+        # 不直接判 0：磁盘余量这类指标仍可能是真的，所以只封顶不归零
+        score = min(score, 60)
     return max(0, min(100, score))
 
 

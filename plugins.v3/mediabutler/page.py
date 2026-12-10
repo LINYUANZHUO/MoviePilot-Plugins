@@ -302,16 +302,25 @@ def data_is_incomplete(snapshot: Dict[str, Any]) -> bool:
 
     订阅、整理、下载三项同时为 0 且没有采集错误时判为不完整——这通常意味着
     MoviePilot 的相应数据源读不到，而不是「库里真的一切正常」。
-    与前端 ``report.js::dataIsIncomplete`` 同口径。
+
+    判据本体在 ``alerts.data_is_incomplete``：健康分也要用它，两处各写一份
+    迟早会不一致。这里只是把 dict 形态适配成 ``Snapshot``，供界面层调用。
     """
     if not snapshot:
         return False
-    return (
-        (snapshot.get("subscribe_total") or 0) == 0
-        and (snapshot.get("transfer_recent") or 0) == 0
-        and (snapshot.get("download_recent") or 0) == 0
-        and not snapshot.get("errors")
-    )
+    try:
+        from .alerts import data_is_incomplete as _judge
+        from .models import Snapshot
+
+        return _judge(Snapshot.model_validate({
+            **snapshot,
+            # Snapshot.collected_at 是必填项，界面上传进来的快照偶尔缺它
+            "collected_at": snapshot.get("collected_at") or "",
+        }))
+    except Exception:  # noqa: BLE001 - 判定失败时按「数据完整」处理
+        # 宁可漏掉一条提示，也不能让整页渲染 500：这里是展示层，
+        # 快照理论上来自自己写出的 report.json，异常只可能源于格式漂移。
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -405,6 +414,17 @@ def build_page(
     # ---- 顶部四宫格统计 ----
     missing = sum(1 for a in alerts if a.get("level") == "critical")
     warn = sum(1 for a in alerts if a.get("level") == "warning")
+    rate = snapshot.get("transfer_success_rate")
+    # 成功率必须用 `is None` 判断，不能用 `or 100`：
+    # 0.0 是「本窗口内全部整理失败」，那正是最该报警的情形，
+    # 而 `0.0 or 100` 会把它变成 100 显示成 success——最坏的情况被渲染成最好的。
+    rate_ok = rate is not None and rate >= 80
+    # 没有整理记录时成功率无意义，副标题退回下载条数
+    rate_meta = (
+        f"成功率 {fmt_percent(rate)}%"
+        if rate is not None
+        else f"下载 {fmt_num(snapshot.get('download_recent') or 0)} 条"
+    )
     elements.append(_stat_grid([
         (
             "健康分",
@@ -423,10 +443,8 @@ def build_page(
         (
             "近况整理",
             f"{fmt_num(snapshot.get('transfer_recent') or 0)}",
-            f"成功率 {fmt_percent(snapshot['transfer_success_rate'])}%"
-            if snapshot.get("transfer_success_rate") is not None
-            else f"下载 {fmt_num(snapshot.get('download_recent') or 0)} 条",
-            "warning" if (snapshot.get("transfer_success_rate") or 100) < 80 else "success",
+            rate_meta,
+            "success" if rate_ok else "warning",
             "mdi-swap-horizontal",
         ),
         (
@@ -493,22 +511,33 @@ def build_page(
         })
 
     # ---- 异常明细 ----
-    elements.append(_section(f"异常 {len(alerts)} 项", [
-        _table(
-            ["级别", "异常", "说明"],
-            [
+    if alerts:
+        elements.append(_section(f"异常 {len(alerts)} 项", [
+            _table(
+                ["级别", "异常", "说明"],
                 [
-                    _LEVEL_LABEL.get(str(a.get("level")), "提示"),
-                    str(a.get("title") or "—"),
-                    # detail 同时服务通知与详情页：通知无表格要带数字，
-                    # 这里已有「异常」列，detail 只作为补充说明保留
-                    str(a.get("detail") or "—").replace("\n", "；"),
-                ]
-                for a in alerts
-            ],
-            empty="本次巡检未发现异常",
-        ),
-    ]) if alerts else _alert("本次巡检未发现异常。", "success", "一切正常", "mt-4"))
+                    [
+                        _LEVEL_LABEL.get(str(a.get("level")), "提示"),
+                        str(a.get("title") or "—"),
+                        # detail 同时服务通知与详情页：通知无表格要带数字，
+                        # 这里已有「异常」列，detail 只作为补充说明保留
+                        str(a.get("detail") or "—").replace("\n", "；"),
+                    ]
+                    for a in alerts
+                ],
+            ),
+        ]))
+    elif incomplete:
+        # 数据不完整时不能说「一切正常」：上面刚说过结论可能建立在缺失数据上，
+        # 紧接一句「一切正常」会让人不知道该信哪个——而且是往错的方向信。
+        elements.append(_alert(
+            "三项指标全为 0，无法判断是否存在异常，请先确认数据源正常。",
+            "info",
+            "暂无结论",
+            "mt-4",
+        ))
+    else:
+        elements.append(_alert("本次巡检未发现异常。", "success", "一切正常", "mt-4"))
 
     # ---- 存储余量 ----
     if disks:

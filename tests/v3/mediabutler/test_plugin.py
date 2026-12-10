@@ -242,6 +242,39 @@ class TestHealthScore:
         score = health_score(snapshot, alerts)
         assert 0 <= score <= 100
 
+    def test_incomplete_data_capped(self):
+        """
+        三项指标全为 0 时不能给满分。
+
+        这种情形通常意味着数据源读不到，而「100 分 · 运行良好」会让用户以为
+        一切安好——实际上我们什么都没看到。这类「假的好消息」比报错更伤信任。
+        封顶到 60 是为了让分数与页面上「数据可能不完整」的警告保持同一口径。
+        """
+        empty = make_snapshot(
+            subscribe_total=0, subscribe_active=0, subscribe_missing=0,
+            missing_episodes=0, transfer_recent=0, download_recent=0,
+            transfer_success_rate=None, latest_transfer_at=None, idle_hours=None,
+        )
+        assert health_score(empty, []) <= 60
+
+    def test_incomplete_does_not_zero_out(self):
+        """
+        数据不完整时只封顶、不归零。
+
+        磁盘余量这类指标即使订阅查询全挂也是真的，判 0 分等于把已知的真实问题
+        也一起否定了。所以留一个下限区间，让用户知道"有些能看、有些看不到"。
+        """
+        empty = make_snapshot(
+            subscribe_total=0, subscribe_active=0, subscribe_missing=0,
+            missing_episodes=0, transfer_recent=0, download_recent=0,
+            transfer_success_rate=None, latest_transfer_at=None, idle_hours=None,
+        )
+        assert health_score(empty, []) >= 40
+
+    def test_partial_data_not_capped(self):
+        """只要有一项指标非 0，就不算数据缺失，分数照常按告警扣。"""
+        assert health_score(make_snapshot(subscribe_total=1, subscribe_active=1), []) == 100
+
     @pytest.mark.parametrize("score,expected", [
         (100, "运行良好"), (95, "运行良好"), (80, "基本正常，有需关注项"),
         (70, "基本正常，有需关注项"), (60, "存在明显问题"), (30, "需要立即处理"),

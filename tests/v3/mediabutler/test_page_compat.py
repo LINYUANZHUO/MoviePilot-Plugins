@@ -814,6 +814,62 @@ class TestNoContradiction:
         tree = build_page("MediaButler", report, 100, "运行良好")
         assert "已越线" not in _texts(tree)
 
+    def test_zero_success_rate_is_warning_not_success(self):
+        """
+        整理成功率 0% 必须显示为警示色。
+
+        写 ``rate or 100`` 会把 0.0 变成 100：本窗口内全部整理失败——最该报
+        警的情形——反而被渲染成 success。这类 bug 只在「全失败」时出现，
+        也就是最需要它正确的时候。
+        """
+        report = sample_report(snapshot_={"transfer_success_rate": 0.0})
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+        card = next(
+            n for n in _walk(tree)
+            if n.get("component") == "VCard" and "近况整理" in _texts(n)
+        )
+        value = next(
+            n for n in _walk(card) if "text-h6" in str((n.get("props") or {}).get("class"))
+        )
+        assert "text-warning" in value["props"]["class"], (
+            f"成功率 0% 不能显示成正常：{value['props']['class']}"
+        )
+
+    def test_none_success_rate_is_not_warning(self):
+        """没有整理记录时成功率是 None，此时不该报「成功率偏低」。"""
+        report = sample_report(snapshot_={
+            "transfer_recent": 0, "transfer_success_rate": None,
+        })
+        tree = build_page("MediaButler", report, 100, "运行良好")
+        card = next(
+            n for n in _walk(tree)
+            if n.get("component") == "VCard" and "近况整理" in _texts(n)
+        )
+        assert "成功率" not in _texts(card), "没有整理记录时不该显示成功率"
+        assert "下载" in _texts(card), "此时副标题应退回下载条数"
+
+    def test_incomplete_data_has_no_ok_banner(self):
+        """
+        数据不完整时不能同时显示「一切正常」。
+
+        上面刚说过「结论可能建立在缺失数据上」，紧接一句「一切正常」会让人
+        往错的方向信——而这恰好是最需要用户去查数据源的时候。
+        """
+        report = sample_report(
+            alerts=[],
+            snapshot_={
+                "subscribe_total": 0, "subscribe_active": 0, "subscribe_missing": 0,
+                "missing_episodes": 0, "transfer_recent": 0, "download_recent": 0,
+                "transfer_success_rate": None, "latest_transfer_at": None,
+                "idle_hours": None, "errors": [],
+            },
+        )
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+        text = _texts(tree)
+        assert "数据可能不完整" in text, "该场景必须提示数据缺失"
+        assert "一切正常" not in text, "与数据缺失提示自相矛盾"
+        assert "暂无结论" in text, "应明确说「无法判断」而不是沉默"
+
 
 # ---------------------------------------------------------------------------
 # 文案
