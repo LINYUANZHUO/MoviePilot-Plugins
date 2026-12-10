@@ -748,6 +748,46 @@ class TestDashboard:
         elements = build_dashboard(sample_report(alerts=[]), 100, "运行良好")
         assert "未发现异常" in _texts(elements)
 
+    def test_score_not_shrinkable(self):
+        """
+        分数不能被右侧文字挤窄。
+
+        卡片是 ``d-flex``，flex 子项默认可以收缩到内容最小宽度。中文的最小
+        宽度只有一个汉字，一旦收缩过去，「65」下面那行「存在明显问题」就会
+        被压成逐字竖排。给分数 ``flex-shrink-0``、给右侧块 ``min-width: 0``
+        是官方 ``chatgpt`` 插件的写法。
+        """
+        elements = build_dashboard(SAMPLE_REPORT, 65, "存在明显问题")
+        score_nodes = [
+            n for n in _walk(elements)
+            if n.get("component") == "div" and n.get("text") == "65"
+        ]
+        assert score_nodes, "没找到分数节点"
+        assert "flex-shrink-0" in score_nodes[0]["props"]["class"]
+
+
+class TestStatGrid:
+    """四宫格统计卡：每个标签都不该被压成竖排。"""
+
+    def test_labels_never_wrap(self):
+        """
+        统计卡标签要 ``text-no-wrap``。
+
+        标签在 ``d-flex`` 里，窄屏（``cols=6`` 半宽）下「近况整理」会被压成
+        四行单字——与表格「级别」竖排同一个成因（CJK 最小内容宽度 = 1 字）。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        labels = {"健康分", "订阅", "近况整理", "异常"}
+        found = [
+            n for n in _walk(tree)
+            if n.get("component") == "div" and n.get("text") in labels
+        ]
+        assert len(found) == 4, f"没找齐四个统计卡标签，只找到 {len(found)}"
+        for node in found:
+            assert "text-no-wrap" in node["props"]["class"], (
+                f"标签「{node['text']}」缺少 text-no-wrap，窄屏会竖排"
+            )
+
 
 class TestTrendRendering:
     """
@@ -864,6 +904,54 @@ class TestNoContradiction:
         })
         tree = build_page("MediaButler", report, 100, "运行良好")
         assert "已越线" not in _texts(tree)
+
+    def test_percent_and_mark_are_separate_cells(self):
+        """
+        百分比与「已越线」必须分列，不能拼成一个字符串。
+
+        原先写 ``f"{pct}%（已越线）"``，于是同一列里既有 ``100.0%（已越线）``
+        又有 ``82.6%``：数字宽度差一倍，纵向扫读时小数点对不上位，也看不出
+        哪一列才是可比的量。现在拆成「使用率」+「状态」两列，前者右对齐。
+        """
+        report = sample_report(snapshot_={
+            "storages": [
+                {"name": "主库 / /mnt/c", "device": "sdc1", "total": 1000.0,
+                 "free": 0.0, "percent": 100.0, "low": True},
+                {"name": "仓库 / /mnt/d", "device": "sdd1", "total": 1000.0,
+                 "free": 174.0, "percent": 82.6, "low": False},
+            ],
+        })
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+        texts = _texts(tree)
+        assert "100.0%" in texts
+        assert "82.6%" in texts
+        # 括号形式是旧写法，必须彻底消失：留着就说明还在拼字符串
+        assert "（已越线）" not in texts, "标记应独立成列，不拼进百分比"
+        assert "已越线" in texts
+
+    def test_mark_uses_semantic_color(self):
+        """
+        「已越线」用 ``text-error``，「正常」用弱化色。
+
+        这两者如果同色，一列里就是一堆同样的灰字，用户得逐个读才知道哪块盘
+        有问题——而这正是这张表唯一要回答的问题。
+        """
+        report = sample_report(snapshot_={
+            "storages": [
+                {"name": "主库 / /mnt/c", "device": "sdc1", "total": 1000.0,
+                 "free": 0.0, "percent": 100.0, "low": True},
+                {"name": "仓库 / /mnt/d", "device": "sdd1", "total": 1000.0,
+                 "free": 174.0, "percent": 82.6, "low": False},
+            ],
+        })
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+        cells = {
+            n["text"]: n["props"]["class"]
+            for n in _walk(tree)
+            if n.get("component") == "td" and n.get("text") in ("已越线", "正常")
+        }
+        assert "text-error" in cells["已越线"]
+        assert "text-medium-emphasis" in cells["正常"]
 
     def test_zero_success_rate_is_warning_not_success(self):
         """
@@ -1126,18 +1214,84 @@ class TestTableBuilder:
         assert cell["props"]["colspan"] == 3
         assert cell["text"] == "暂无数据"
 
-    def test_headers_are_text_left(self):
-        """表头左对齐，与单元格对齐方式一致。"""
+    def test_headers_have_no_forced_alignment_class(self):
+        """
+        表头不写对齐类，交给表格默认值。
+
+        这条不是"没测"——是**刻意不写**。官方 v3 插件里出现过的对齐类只有
+        ``text-start`` 与 ``text-center``，``text-right`` / ``text-end`` /
+        ``text-left`` 一次都没有。写未验证的类不会报错，只是静默不生效，
+        本项目已经在 ``show`` 语法和 ``style`` 作用域上踩过同样的坑。
+        需要右对齐时用内联 ``style``（见 ``test_align_per_column``）。
+        """
         table = _table(["a", "b"], [["1", "2"]])
         ths = [n for n in _walk(table) if n.get("component") == "th"]
-        assert len(ths) == 2
-        assert all("text-left" in th["props"]["class"] for th in ths)
+        for th in ths:
+            cls = th["props"]["class"]
+            for bad in ("text-left", "text-right", "text-end"):
+                assert bad not in cls, f"用了未验证的对齐类 {bad}"
 
     def test_cells_stringified(self):
         """非字符串单元格要转字符串，否则宿主拿到数字也可能不渲染。"""
         table = _table(["n"], [[123]])
         td = next(n for n in _walk(table) if n.get("component") == "td")
         assert td["text"] == "123"
+
+    def test_headers_never_wrap(self):
+        """
+        表头一律 ``text-no-wrap``。
+
+        中文的最小内容宽度是**一个汉字**。``VTable`` 是 ``table-layout: auto``，
+        浏览器为容纳「说明」「怎么处理」这类长列，会把「级别」压到 1 字宽，
+        「严重」于是变成上下两个字——真机上看起来就是逐字竖排。
+        这条守卫如果不写，删掉 ``text-no-wrap`` 不会有任何测试报警，
+        只有用户打开页面才看得到。
+        """
+        table = _table(["级别", "异常", "说明"], [["严重", "磁盘不足", "剩 3%"]])
+        ths = [n for n in _walk(table) if n.get("component") == "th"]
+        assert len(ths) == 3
+        for th in ths:
+            assert "text-no-wrap" in th["props"]["class"], (
+                f"表头「{th['text']}」缺少 text-no-wrap，窄屏会被压成竖排"
+            )
+
+    def test_body_cells_wrap_unless_asked(self):
+        """
+        默认不禁止单元格换行。
+
+        长文本列（「说明」里可能是一长串目录名）必须能换行，否则整张表被
+        撑出横向滚动条——那比竖排更难读。所以 ``nowrap`` 只按列显式开启。
+        """
+        table = _table(["a", "b"], [["1", "2"]])
+        tds = [n for n in _walk(table) if n.get("component") == "td"]
+        assert all("text-no-wrap" not in td["props"]["class"] for td in tds)
+
+    def test_nowrap_can_be_enabled_per_column(self):
+        """按列开启：短列不断行，长列照旧换行。"""
+        table = _table(
+            ["级别", "说明"],
+            [["严重", "很长很长的说明文字"]],
+            nowrap=[True, False],
+        )
+        tds = [n for n in _walk(table) if n.get("component") == "td"]
+        assert "text-no-wrap" in tds[0]["props"]["class"], "短列应禁止换行"
+        assert "text-no-wrap" not in tds[1]["props"]["class"], "长列必须允许换行"
+
+    def test_align_per_column(self):
+        """
+        数字列用内联 ``style`` 右对齐。
+
+        不用 ``text-right`` 类：官方 v3 插件里没有这个类，写了大概率静默无效。
+        内联 ``style`` 是 ``specialepisodeorder`` 实际用过的写法。
+        """
+        table = _table(
+            ["项", "数量"],
+            [["a", "100.0%"], ["b", "82.6%"]],
+            align=[None, "right"],
+        )
+        ths = [n for n in _walk(table) if n.get("component") == "th"]
+        assert "text-align: right" in ths[1]["props"].get("style", "")
+        assert "style" not in ths[0]["props"], "左对齐不该写任何样式"
 
 
 # ---------------------------------------------------------------------------

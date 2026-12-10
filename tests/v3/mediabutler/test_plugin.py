@@ -805,6 +805,57 @@ class TestPushDedupe:
         plugin.post_message = boom
         assert plugin._push(self._report([self._disk_alert()]), 75) is False
 
+    def test_send_failure_does_not_consume_cooldown(self, tmp_path):
+        """
+        发送失败**不能**消耗冷却窗口。
+
+        这是真踩到的 bug：原先 ``state.dump()`` 在 ``post_message`` **之前**，
+        于是渠道临时故障一次之后，冷却时间戳已经落盘，用户一条提醒都没收到，
+        接下来 12 小时里这项异常还被当成「已经通知过」继续压下去——同一件事
+        漏报两次，而漏报的正是最该预警的那次。
+
+        改法是只在 ``post_message`` 成功返回后才写盘：失败就等于没发过。
+        """
+        sent = []
+        plugin = self._plugin(tmp_path)
+
+        def boom(**kwargs):
+            raise RuntimeError("渠道不可用")
+
+        plugin.post_message = boom
+        assert plugin._push(self._report([self._disk_alert()]), 75) is False
+
+        # 渠道恢复后，同一条异常必须还能发出去
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+        assert plugin._push(self._report([self._disk_alert()]), 75) is True, (
+            "上次发送失败，本次必须补发；返回 False 说明失败被当成已通知"
+        )
+        assert len(sent) == 1
+
+    def test_suppressed_check_still_persists_cleanup(self, tmp_path):
+        """
+        全被冷却压下时仍要把状态写回。
+
+        ``decide`` 会顺手删掉「本次已不存在」的 key，不写回的话问题重现时
+        会被误判成仍在冷却而漏报。所以「不发消息」这条分支也必须落盘——
+        但不能落成「已通知」。
+        """
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+        plugin._push(self._report([self._disk_alert()]), 75)
+        assert len(sent) == 1
+
+        state_file = tmp_path / "notify_state.json"
+        assert state_file.exists()
+        before = state_file.read_text(encoding="utf-8")
+
+        # 冷却期内重跑：不发消息，但状态文件仍应存在
+        assert plugin._push(self._report([self._disk_alert()]), 75) is False
+        assert len(sent) == 1
+        after = state_file.read_text(encoding="utf-8")
+        assert after == before, "被压下时不该刷新通知时间戳"
+
     def test_state_survives_reload(self, tmp_path):
         """
         去重状态要落盘。

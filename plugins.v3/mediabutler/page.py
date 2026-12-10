@@ -157,6 +157,13 @@ def _stat(label: str, value: str, meta: str, color: str, icon: str) -> Dict[str,
     三行的字号与间距差是「看着精致」的关键，不是随手排的：
     标签 .75rem/600、数字 1.25rem/700、小字 .72rem，行距 8px 与 4px
     （这里用 Vuetify 的 text-caption / text-h6 / mb-1 / mt-1 等价表达）。
+
+    ## 标签为什么要 ``text-no-wrap``
+
+    标签在 ``d-flex`` 里，而 flex 子项的 ``min-width`` 默认是 ``auto``，
+    也就是**内容的最小宽度**——中文的最小内容宽度只有一个汉字。窄屏
+    （``cols=6`` 的半宽卡）下，「近况整理」会被压成四行单字，
+    与表格里「级别」竖排是同一个成因。数字与说明是块级单独一行，不受影响。
     """
     bottom: Dict[str, Any] = (
         _text(meta, "text-caption text-medium-emphasis mt-1")
@@ -181,7 +188,8 @@ def _stat(label: str, value: str, meta: str, color: str, icon: str) -> Dict[str,
                             },
                             _text(
                                 label,
-                                "text-caption font-weight-medium text-medium-emphasis",
+                                "text-caption font-weight-medium "
+                                "text-medium-emphasis text-no-wrap",
                             ),
                         ],
                     },
@@ -210,25 +218,125 @@ def _stat_grid(stats: List[Tuple[str, str, str, str, str]]) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def _table(headers: List[str], rows: List[List[str]], empty: str = "暂无数据") -> Dict[str, Any]:
+def _align_props(kind: Optional[str]) -> Dict[str, str]:
+    """
+    把对齐要求转成组件 props。
+
+    **为什么用内联 ``style`` 而不是 ``text-right`` 类**：官方 v3 插件里
+    用过的对齐类只有 ``text-start``（5 处）与 ``text-center``（8 处），
+    ``text-right`` / ``text-end`` 一次都没出现过。Vuetify 的成对命名是
+    start/end，写 ``text-right`` 大概率静默无效——这类「写了不报错、只是
+    不生效」的坑本项目已经踩过（``show`` 语法、``style`` 作用域、VDataTable）。
+    ``props.style`` 则是官方 ``specialepisodeorder`` 里实际使用过的写法，
+    内联样式也不依赖 Vuetify 版本。
+
+    :param kind: ``"right"`` 或其他（左对齐）
+    :return: 可合并进 ``props`` 的字典；左对齐返回空字典，交给表格默认值
+    """
+    if kind == "right":
+        return {"style": "text-align: right"}
+    return {}
+
+
+def _table_raw(
+    headers: List[str],
+    rows: List[dict],
+    empty: str = "暂无数据",
+    align: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """
+    构造一张表体已自行拼好的表格。
+
+    ``_table`` 只接受纯文本单元格，而有些列需要语义色（如「已越线」要用
+    ``text-error``）——颜色必须落在单元格上，不能靠字符串表达。这类行由调用方
+    直接给出 ``tr`` 节点，这里只负责表头与空态。
+
+    表头同样加 ``text-no-wrap``，理由见 ``_table``。
+
+    :param headers: 表头文字
+    :param rows: 已构造好的 ``tr`` 节点列表
+    :param empty: 无数据时的占位文案
+    :param align: 逐列对齐方式，``"right"`` 表示右对齐；None 表示全部左对齐
+    """
+    ths = []
+    for i, h in enumerate(headers):
+        props: Dict[str, Any] = {"class": "font-weight-bold text-no-wrap"}
+        if align and i < len(align):
+            props.update(_align_props(align[i]))
+        ths.append({"component": "th", "props": props, "text": h})
+    body = list(rows) or [{
+        "component": "tr",
+        "content": [{
+            "component": "td",
+            "props": {"colspan": len(headers), "class": "text-medium-emphasis"},
+            "text": empty,
+        }],
+    }]
+    return {
+        "component": "VTable",
+        "props": {"density": "comfortable", "hover": True},
+        "content": [
+            {"component": "thead", "content": [{"component": "tr", "content": ths}]},
+            {"component": "tbody", "content": body},
+        ],
+    }
+
+
+def _table(
+    headers: List[str],
+    rows: List[List[str]],
+    empty: str = "暂无数据",
+    nowrap: Optional[List[bool]] = None,
+    align: Optional[List[str]] = None,
+) -> Dict[str, Any]:
     """
     构造一张表格。
 
     **不能用 ``VDataTable`` 的 ``headers`` / ``items``**：那是 v2 风格，
     v3 渲染器会静默忽略，页面表现为一张只有表头的空表。官方
     ``mediadirwatcher`` 里有同样的踩坑注释。
+
+    ## 为什么表头默认要 ``text-no-wrap``
+
+    中文的最小内容宽度是**一个汉字**，不是「级别」两个字。``VTable`` 内部
+    是 ``table-layout: auto``，浏览器为了容纳「说明」「怎么处理」这种长文本列，
+    会把「级别」这种短列一路压到 1 字宽——于是「严重」被拆成上下两个字，
+    看起来像竖排。加 ``text-no-wrap`` 把下限抬到「整个词不断行」，
+    长列该换行照旧换行。
+
+    :param headers: 表头文字
+    :param rows: 行数据；单元格会被 ``str()`` 化
+    :param empty: 无数据时的占位文案
+    :param nowrap: 逐列是否禁止单元格换行；None 表示全部允许（默认）。
+        表头不受此项影响，一律禁止换行
+    :param align: 逐列对齐方式，``"right"`` 表示右对齐；None 表示全部左对齐
     """
+    nowrap = list(nowrap) if nowrap is not None else [False] * len(headers)
+
+    def _cell_props(index: int, base: str, head: bool = False) -> Dict[str, Any]:
+        props: Dict[str, Any] = {"class": base}
+        # 表头一律禁止换行：中文最小宽度只有一个汉字，不禁止就会被压成竖排。
+        # 单元格只跟随调用方显式要求——正文长文本该换行时必须让它换行。
+        if head or (index < len(nowrap) and nowrap[index]):
+            props["class"] = f"{props['class']} text-no-wrap".strip()
+        if align and index < len(align):
+            props.update(_align_props(align[index]))
+        return props
+
     ths = [
-        {"component": "th", "props": {"class": "text-left font-weight-bold"}, "text": h}
-        for h in headers
+        {"component": "th", "props": _cell_props(i, "font-weight-bold", head=True),
+         "text": h}
+        for i, h in enumerate(headers)
     ]
     body: List[dict] = []
     for row in rows:
         body.append({
             "component": "tr",
             "content": [
-                {"component": "td", "props": {"class": "text-body-2"}, "text": str(cell)}
-                for cell in row
+                {"component": "td",
+                 "props": _cell_props(i, "text-body-2"),
+                 "text": str(cell)}
+                for i, cell in enumerate(row)
             ],
         })
     if not body:
@@ -555,6 +663,10 @@ def build_page(
                     ]
                     for a in alerts
                 ],
+                # 「级别」只有两个字，「异常」是标题短语——两者都不该断行。
+                # 「说明」是唯一的长文本列，必须允许换行，否则整张表被撑出横向滚动。
+                # 「怎么处理」是完整句子，允许换行但不必强制。
+                nowrap=[True, True, False, False],
             ),
         ]))
     elif incomplete:
@@ -571,23 +683,50 @@ def build_page(
 
     # ---- 存储余量 ----
     if disks:
-        rows = []
+        rows: List[dict] = []
         for disk in disks:
             dirs = "、".join(disk["dirs"]) if disk["dirs"] else "—"
             percent = disk["percent"]
             # 「已越线」不能用固定阈值：采集时已按用户配置的
             # storage_warn_percent 算好 low，这里直接沿用，
             # 否则用户把阈值调成 85% 后页面标记会和异常判定对不上。
-            mark = "（已越线）" if disk.get("low") else ""
-            rows.append([
-                disk["disk"],
-                dirs,
-                f"{fmt_percent(percent)}%{mark}",
-                f"{fmt_gb(disk['free'])} / {fmt_gb(disk['total'])} GB",
-            ])
+            #
+            # 标记单独占一格而不是拼进百分比：「100.0%（已越线）」与「82.6%」
+            # 混在同一列时，数字列被文字撑得一长一短，纵向扫读对不上位。
+            rows.append({
+                "component": "tr",
+                "content": [
+                    {"component": "td", "props": {"class": "text-body-2 text-no-wrap"},
+                     "text": disk["disk"]},
+                    {"component": "td", "props": {"class": "text-body-2"},
+                     "text": dirs},
+                    {"component": "td",
+                     "props": {"class": "text-body-2 text-no-wrap",
+                               "style": "text-align: right"},
+                     "text": f"{fmt_percent(percent)}%"},
+                    {"component": "td",
+                     "props": {
+                         "class": (
+                             "text-body-2 text-no-wrap text-error font-weight-medium"
+                             if disk.get("low")
+                             else "text-body-2 text-no-wrap text-medium-emphasis"
+                         ),
+                     },
+                     "text": "已越线" if disk.get("low") else "正常"},
+                    {"component": "td",
+                     "props": {"class": "text-body-2 text-no-wrap",
+                               "style": "text-align: right"},
+                     "text": f"{fmt_gb(disk['free'])} / {fmt_gb(disk['total'])} GB"},
+                ],
+            })
         elements.append(_section(
             f"存储余量（{len(disks)} 块盘）",
-            [_table(["磁盘", "目录", "使用率", "剩余 / 总量"], rows)],
+            [_table_raw(
+                ["磁盘", "目录", "使用率", "状态", "剩余 / 总量"],
+                rows,
+                # 数字列右对齐：小数点纵向对齐后，100.0% 与 82.6% 一眼可比
+                align=[None, None, "right", None, "right"],
+            )],
             hint="同一磁盘上的多个目录共享容量，已按磁盘归并。",
         ))
 
@@ -680,9 +819,15 @@ def build_dashboard(
             "component": "div",
             "props": {"class": "d-flex align-center ga-3"},
             "content": [
-                _text(f"{score}", f"text-h4 font-weight-bold text-{color}"),
+                # 分数是这张卡的主信息，不能被右侧文字挤窄。flex 子项默认
+                # 可以缩到内容最小宽度，中文最小宽度只有一个字，缩下去就竖排了
+                _text(
+                    f"{score}",
+                    f"text-h4 font-weight-bold text-{color} flex-shrink-0",
+                ),
                 {
                     "component": "div",
+                    "props": {"class": "flex-grow-1", "style": "min-width: 0"},
                     "content": [
                         _text(status, "text-body-2 font-weight-medium"),
                         _text(

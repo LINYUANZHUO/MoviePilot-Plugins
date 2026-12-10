@@ -107,7 +107,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.1.1"
+    plugin_version = "0.1.2"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -437,10 +437,12 @@ class MediaButler(_PluginBase):
             now = datetime.now()
             cooldown = 0.0 if force else float(self._config["notify_cooldown_hours"])
             to_send, suppressed = state.decide(report.alerts, now, cooldown)
-            state.dump(self._dedupe_path())
 
             if report.alerts and not to_send:
-                # 有异常但全在冷却期内：不发消息，但要留日志说明为什么安静
+                # 有异常但全在冷却期内：不发消息，但要留日志说明为什么安静。
+                # 这里要落盘：decide 顺手清理了「本次已不存在」的 key，
+                # 不写回的话问题重现时会被误判成仍在冷却而漏报。
+                state.dump(self._dedupe_path())
                 logger.info(
                     f"影库体检：{len(suppressed)} 项异常均在上次通知的冷却期内，本次不重复推送"
                 )
@@ -469,6 +471,11 @@ class MediaButler(_PluginBase):
                 if rich is not None:
                     kwargs["rich_content"] = rich
             self.post_message(mtype=MessageType.Plugin, title=title, text=text, **kwargs)
+            # 只在真正发出之后才落盘。decide 已经把 at 更新到内存里，
+            # 若在 post_message 之前写盘，一次渠道故障就会把冷却窗口白白消耗掉：
+            # 用户没收到任何提醒，之后 12 小时内这项异常还会被当成「通知过了」
+            # 而继续压下——漏报两次。写在这里，失败就等于没发过，下次照常重试。
+            state.dump(self._dedupe_path())
             return True
         except Exception as err:  # noqa: BLE001 - 通知失败不应影响巡检结果保存
             logger.error(f"影库体检：通知发送失败：{type(err).__name__}: {err}")
