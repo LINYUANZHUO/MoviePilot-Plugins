@@ -338,6 +338,35 @@ def test_page_without_report_shows_guidance():
     assert any("还没有检查过" in t for t in texts)
 
 
+def test_action_bar_explains_no_rereender():
+    """
+    操作栏必须说清「点了之后页面不会自己变」。
+
+    这是 JSON 模式的硬限制：组件树是打开弹窗那一刻算好的快照，宿主代发完
+    请求不会重渲染。用户点了「立即检查」看到进度条转一圈、界面纹丝不动，
+    只会认为按钮坏了——实测反馈就是这样（「点击立即检查显示进度条」，
+    然后就没了下文）。所以操作栏里必须写明要关掉窗口再打开。
+
+    同时守住另两条容易被误读的说明：摘要冷却、导出范围。三者缺一，
+    用户都会去做一轮没必要的排查。
+    """
+    bar = page._action_bar("PTRuleKeeper")
+    notes = [
+        n["text"] for n in bar["content"]
+        if isinstance(n, dict)
+        and (n.get("props") or {}).get("class") == "ptrk-actions__note"
+    ]
+    assert len(notes) == 3, f"应有 3 条说明，实际 {len(notes)} 条：{notes}"
+
+    joined = " ".join(notes)
+    assert "关掉本窗口再打开" in joined, "必须告诉用户检查后要重开窗口才看得到结果"
+    assert "90 秒冷却" in joined, "冷却机制要提前讲清，否则会被当成故障"
+    assert "内置预置" in joined and "导出" in joined, "要说明导出不含预置"
+
+    # 纯文本不解析 Markdown，写了 ** 只会露出星号
+    assert "**" not in joined, "纯文本里不要用 Markdown 粗体标记"
+
+
 def test_stats_row_counts_action_risks_separately():
     """数字条里「需立即处理」只数账号风险，不把资料待补算进去。"""
     report = Report(

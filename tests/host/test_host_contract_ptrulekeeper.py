@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import types
 from pathlib import Path
@@ -170,9 +171,29 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 
 
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
-    """元数据符合发布要求，图标为可解析的完整 URL。"""
+    """
+    元数据符合发布要求，图标为可解析的完整 URL。
+
+    版本号不硬编码具体值——写死的话每次升级都要来改，漏改就是一条假失败
+    （0.0.8 → 0.0.9 就漏过一次）。这里只校验格式：必须是三段式，
+    且与 package.v3.json 清单里声明的一致，这才是真正会出问题的地方。
+    """
     assert plugin.plugin_name == "PT规则助手"
-    assert plugin_cls.plugin_version == "0.0.7"
+
+    version = plugin_cls.plugin_version
+    assert re.fullmatch(r"\d+\.\d+\.\d+", version), (
+        f"版本号必须是三段式，当前是 {version!r}"
+    )
+
+    manifest = json.loads(
+        (_plugin_dir().parents[1] / "package.v3.json").read_text(encoding="utf-8")
+    )
+    declared = manifest["PTRuleKeeper"]["version"]
+    assert version == declared, (
+        f"代码里的版本 {version} 与 package.v3.json 里的 {declared} 不一致；"
+        "两处必须同步，否则插件市场显示的版本与实际问题对不上"
+    )
+
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert "H&R" in plugin.plugin_desc or "保种" in plugin.plugin_desc

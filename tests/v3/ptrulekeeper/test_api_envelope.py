@@ -249,14 +249,34 @@ def test_digest_success_shape() -> None:
     assert "已发送" in body["message"]
 
 
-def test_export_empty_shape() -> None:
-    """无可导出规则时给出可操作的解释，而不是只说失败。"""
+def test_export_empty_but_has_builtin() -> None:
+    """
+    库里有内置预置、但用户没录入任何规则——**这是绝大多数用户的真实状态**。
+
+    用户刚在页面上看到「46 条规则信息缺失」「1 站未记录登录日期」，紧接着点
+    导出得到「没有可导出的规则」，很容易读成"我的数据丢了"。所以文案必须
+    说清：这 N 条都是内置预置，随插件一起分发，等你录入自己的规则才有可导的。
+    """
+    from plugins.v3.ptrulekeeper import PTRuleKeeper
+
+    stats = {"total": 42, "by_source": {"builtin": 42}}
+    body = PTRuleKeeper.api_export(_make_plugin(_current_stats=lambda: stats))
+    assert is_api_response(body)
+    assert body["success"] is False
+    assert "预置" in body["message"], "必须点明这些是内置预置"
+    assert "42" in body["message"], "要报出具体条数，否则用户不知道丢了没有"
+    assert "录入" in body["message"], "要告诉用户之后怎么才能有可导的内容"
+
+
+def test_export_empty_and_empty_library() -> None:
+    """规则库连预置都没有——那是真的没数据，应指向添加站点而不是提预置。"""
     from plugins.v3.ptrulekeeper import PTRuleKeeper
 
     body = PTRuleKeeper.api_export(_make_plugin())
     assert is_api_response(body)
     assert body["success"] is False
-    assert "预置" in body["message"]
+    assert "空" in body["message"]
+    assert "添加站点" in body["message"], "空库要给下一步动作"
 
 
 def test_export_success_shape(monkeypatch) -> None:

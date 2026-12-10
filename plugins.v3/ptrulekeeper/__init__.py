@@ -132,7 +132,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.8"
+    plugin_version = "0.0.9"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -441,10 +441,34 @@ class PTRuleKeeper(_PluginBase):
         return _fail("摘要未发送：插件未启用或通知未开启")
 
     def api_export(self) -> Dict[str, Any]:
-        """导出规则库。"""
+        """
+        导出规则库。
+
+        只导出**用户自己的**规则，内置预置不在范围内。空导出不是错误，但必须
+        说清「为什么是空的、空了该怎么办」——用户刚在页面上看到「46 条规则
+        信息缺失」「1 站未记录登录日期」，紧接着点导出得到「没有可导出的规则」，
+        很容易读成"我的数据丢了"。所以两种情形的文案分开写：
+
+        - 有内置预置但没录入：告诉他预置随插件分发、要导出得先录入自己的
+        - 连预置都没有（规则库空）：那是真的没数据，指向添加站点
+        """
         rules, warnings = self._user_rules()
         if not rules:
-            return _fail("还没有可导出的规则：内置预置不需要导出，只有你自己录入或导入的规则才在导出范围内。")
+            stats = self._current_stats()
+            total = stats.get("total", 0)
+            builtin = stats.get("by_source", {}).get("builtin", 0) if isinstance(
+                stats.get("by_source"), dict
+            ) else 0
+            if total or builtin:
+                return _fail(
+                    f"没有需要导出的规则：库里这 {total or builtin} 条全是内置预置，"
+                    "它们随插件一起分发，导出等于把同一份数据再发一遍。"
+                    "等你录入或导入了自己的规则，这里才有内容可导。"
+                )
+            return _fail(
+                "规则库还是空的：先在 MoviePilot 里添加站点，"
+                "或导入一份规则包，之后才能导出。"
+            )
         text = export_bundle(rules, {"data_version": self._current_stats().get("data_version", "")})
         return _ok(f"已导出 {len(rules)} 条规则", {
             "count": len(rules),
