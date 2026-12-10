@@ -861,3 +861,56 @@ def test_source_explanation_is_split_into_short_lines():
     lines = [x for x in lines if x]
     assert len(lines) >= 2, "长说明必须拆行"
     assert all(len(x) < 80 for x in lines), [len(x) for x in lines]
+
+
+def test_source_explanation_is_at_the_top():
+    """
+    数据来源说明必须排在页面**最前面**，紧跟 style 节点。
+
+    这条不是排版偏好，是因果顺序：这段说明解释的是「原文已核对 / 未核对」，
+    而这两个词在紧接着的可信度条和站点规则表里反复出现。放在页面底部时，
+    用户先读到的是「0% 原文已核对」和一个「未核对」标签，自己形成一个理解
+    （多半是「插件觉得这规则不可信」），滚到底部才看到正确释义（是「你还没
+    亲自对照过站点原文」，与规则本身对不对无关）——第一印象已经形成，
+    说明改变不了判断。
+
+    **判据必须按位置取，不能查「树里存在这个节点」**。原有那条
+    ``test_source_explanation_is_split_into_short_lines`` 用
+    ``next(a for a in alerts if "原文已核对" in str(a))``，位置挪到底部
+    照样通过——移动前我特意跑了一遍全量测试，702 项一条都没失败，
+    正说明这类存在性断言对位置改动完全无感。
+    """
+    blocks = page.build_page(None, {}, [])
+    assert blocks[0]["component"] == "style", "style 必须最先"
+
+    # 页面外面还套着一层 .ptrk 根节点（_page() 的固定结构），所以「最上方」
+    # 指的是**根节点的第一个子节点**，不是 blocks[1]。这里连根节点结构一起
+    # 断言，避免判据自己写错层级还以为在验插件。
+    body = blocks[1]
+    assert body.get("component") == "div" and (
+        (body.get("props") or {}).get("class") == page.ROOT_CLASS), (
+        f"第二个节点应当是 .ptrk 根容器，实际是 {body.get('component')!r}"
+    )
+    first = (body.get("content") or [])[0]
+    assert first.get("component") == "VAlert", (
+        f"页面第一个内容节点应当是来源说明（VAlert），实际是 "
+        f"{first.get('component')!r}"
+    )
+    text = str(first)
+    assert "原文已核对" in text, "最上方那条提示不是来源说明"
+    assert "不访问 PT 站点页面" in text, "来源说明缺少「不访问站点」这句"
+
+    # 还要确认它排在可信度条之前。只断言「第一个是它」不够：将来在它前面
+    # 插一个别的东西（比如采集错误提示）时，那条断言会失败但问题未必是
+    # 位置错误；而可信度条是个稳定的锚点，两者相对顺序才是真正在意的。
+    order: list = []
+    _walk(blocks, order)
+    note_index = next(
+        i for i, n in enumerate(order)
+        if n.get("component") == "VAlert" and "原文已核对" in str(n))
+    meter_index = next(
+        i for i, n in enumerate(order) if n.get("props", {}).get("class") == "ptrk-meter")
+    assert note_index < meter_index, (
+        "来源说明排在了可信度条之后，用户会先看到「原文已核对」的百分比"
+        "和一个没解释的术语"
+    )

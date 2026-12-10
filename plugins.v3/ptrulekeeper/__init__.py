@@ -180,7 +180,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.11"
+    plugin_version = "0.0.12"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
