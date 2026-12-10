@@ -697,18 +697,18 @@ def _empty_page(plugin_id: str, message: str, hint: str) -> List[dict]:
     直接给「怎么办」而不是只说「没有」：官方插件普遍只返回一句
     「暂无数据」，用户看完还是不知道下一步该点什么。
 
-    这里只放一个按钮。**不放「刷新本页」**：JSON 模式没有 JS，宿主代发
-    一个 GET 请求回来后界面不会重新渲染，点了等于没反应——比没有按钮更糟。
-    正确的刷新方式是关掉弹窗再打开，所以文案照直说。
+    按钮与有数据时一样放在顶部右对齐，**两个分支的按钮位置必须一致**：
+    否则用户第一次看到的是顶部按钮、跑到别处，下次数据变了按钮又跳到别的
+    位置，同一个动作在两个状态里要重新找。
+
+    **不放「刷新本页」**：JSON 模式没有 JS，宿主代发一个 GET 请求回来后
+    界面不会重新渲染，点了等于没反应——比没有按钮更糟。正确的刷新方式是
+    关掉弹窗再打开，所以文案照直说。
     """
     return [
+        *_section_top_actions(plugin_id),
         _alert(message, "info", "还没有巡检记录", "mb-4"),
         _text(hint, "text-body-2 text-medium-emphasis mb-4"),
-        _row([
-            _col([
-                _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
-            ], cols=12),
-        ]),
     ]
 
 
@@ -1014,24 +1014,25 @@ def _section_services(snapshot: Dict[str, Any]) -> List[dict]:
 
 def _section_actions(plugin_id: str) -> List[dict]:
     """
-    底部操作栏。
+    底部说明栏。
 
-    不放「刷新」按钮：JSON 模式没有 JS，宿主代发请求回来后界面不会重渲染，
-    点它等于没反应。刷新只能靠关掉弹窗再打开，文案里说清这一步。
+    0.0.24 起按钮移到页面顶部（``_section_top_actions``），这里只留那句必须
+    说明白的话。**不要删这句话**：按钮点下去是后台异步执行，宿主代发请求回来
+    后界面不会重渲染（JSON 模式没有响应式），用户不重新打开本页就看不到结果。
+    按钮在顶部时它离按钮远了，但仍是唯一能解释「为什么点了没变化」的地方。
 
     说明文字必须 flex-grow-1 + min-width: 0：它在 d-flex 行里，flex 子项的
     min-width 默认是 auto（即内容最小宽度），中文的最小内容宽度只有一个
     汉字。不加 min-width: 0 时，窄屏下这段近三十字的说明会被压成一列竖排
-    的单字，把按钮也挤走样——与表格「级别」竖排是同一个成因。
+    的单字——与表格「级别」竖排是同一个成因。
 
-    :param plugin_id: 插件实例 ID，用于拼 API 路径
+    :param plugin_id: 插件实例 ID，保留以兼容旧调用方
     :return: 元素列表
     """
     return [{
         "component": "div",
-        "props": {"class": "d-flex align-center ga-2 mt-6 flex-wrap"},
+        "props": {"class": "d-flex align-center ga-2 mt-4 flex-wrap"},
         "content": [
-            _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
             {
                 "component": "div",
                 "props": {"class": "text-caption text-medium-emphasis flex-grow-1",
@@ -1041,6 +1042,36 @@ def _section_actions(plugin_id: str) -> List[dict]:
             },
         ],
     }]
+
+
+def _section_top_actions(plugin_id: str) -> List[dict]:
+    """
+    页面顶部的操作条，按钮右对齐。
+
+    **为什么放顶部而不是原来那样放底部**：详情页是一份很长的纵向快照
+    （四宫格 + 异常 + 存储表 + 服务表），底部操作栏要滑过大半屏才够得着。
+    顶部右对齐与宿主自己的标题栏、关闭按钮同处一个视觉行，符合这类弹窗的
+    通行布局。
+
+    **为什么必须排在最前**：它是控件区，不属于「结论」。``build_page`` 的
+    顺序约束讲的是结论的呈现次序（先给前提、再看数字、最后看明细），控件
+    不在这个约束内；放最前才真的在顶部。
+
+    这里刻意**不**加一条分隔线或背景色：宿主的 ``.v-card`` 已经给了容器，
+    自绘底色会在明暗主题切换时露出接缝（用 ``color`` 属性跟随主题时又需要
+    额外验证），而这一行本来就不需要强调。
+
+    :param plugin_id: 插件实例 ID，用于拼 API 路径
+    :return: 元素列表
+    """
+    return [{
+        "component": "div",
+        "props": {"class": "d-flex justify-end align-center ga-2 mb-4"},
+        "content": [
+            _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
+        ],
+    }]
+
 
 
 def build_page(
@@ -1058,8 +1089,8 @@ def build_page(
     每个板块的内容都在 ``_section_*`` 里，改一个区块不必在一百多行里翻找。
 
     **元素顺序是有意义的，不要随手调整**：
-    可信度警示必须在四宫格之前（先给前提再看数字），四宫格必须在异常之前
-    （先看分数再看明细），操作栏必须在最后。
+    顶部操作条排在最前（控件区，不属于结论）；然后是可信度警示、四宫格、
+    异常明细（先给前提、再看数字、最后看明细）；底部只留一句执行预期说明。
 
     :param plugin_id: 插件实例 ID，用于拼 API 路径
     :param report: ``Report.model_dump(mode="json")`` 的结果；None 表示尚无记录
@@ -1077,7 +1108,7 @@ def build_page(
         return _empty_page(
             plugin_id,
             "插件启用后会在设定时间自动巡检一次。",
-            "也可以点下面的「立即巡检」手动跑一次，约十几秒后关掉本页再重新打开即可看到结果。",
+            "也可以点右上方的「立即巡检」手动跑一次，约十几秒后关掉本页再重新打开即可看到结果。",
         )
 
     snapshot = report.get("snapshot") or {}
@@ -1086,6 +1117,7 @@ def build_page(
     disks = group_by_disk(snapshot.get("storages") or [])
 
     elements: List[dict] = []
+    elements.extend(_section_top_actions(plugin_id))
     elements.extend(_section_trust_warning(snapshot))
     elements.extend(_section_stat_grid(snapshot, alerts, score, status, trend))
     elements.extend(_section_collect_stamp(snapshot))

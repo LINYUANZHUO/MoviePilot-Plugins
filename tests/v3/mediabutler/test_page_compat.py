@@ -525,6 +525,93 @@ class TestActionButtons:
         tree = build_page("MediaButler", None, 0, "")
         assert "重新打开" in _texts(tree) or "刷新" in _texts(tree)
 
+    def test_action_button_sits_at_the_top(self):
+        """
+        「立即巡检」必须在页面最顶部，而不是滑到底才够得着。
+
+        详情页是纵向长快照（四宫格 + 异常 + 存储表 + 服务表），操作栏放底部
+        时要滑过大半屏。断言按**索引**取位：``_buttons`` 只回答「有没有」，
+        位置挪回底部时它依然通过，起不到守卫作用。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert tree, "页面不能为空"
+        first_buttons = [
+            btn for btn in _walk(tree[0]) if btn.get("component") == "VBtn"
+        ]
+        assert first_buttons, "首个元素应是带「立即巡检」的操作条"
+        labels = " ".join(str(btn.get("text") or "") for btn in first_buttons)
+        assert "立即巡检" in labels, f"首个元素里的按钮不对：{labels}"
+
+    def test_action_button_right_aligned(self):
+        """
+        操作条右对齐，与宿主标题栏的关闭按钮同处一个视觉行。
+
+        对齐靠 ``justify-end``。写成默认左对齐时页面结构完全合法、按钮也
+        在顶部，只有肉眼看才发现它贴在标题下面——属于「断言对行为无感」的
+        那类失败，必须直接断言类名。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        props = tree[0].get("props") or {}
+        classes = str(props.get("class") or "")
+        assert "justify-end" in classes, f"操作条没有右对齐：{classes!r}"
+
+    def test_button_position_same_in_both_branches(self):
+        """
+        有数据与无数据两个分支，按钮必须都在索引 0。
+
+        只测一支会漏：第一次打开（无记录）时按钮在顶部，跑完一次巡检后
+        按钮跳到别的区块里，同一个动作要重新找位置。
+        """
+        trees = {
+            "有数据": build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题"),
+            "无数据": build_page("MediaButler", None, 0, ""),
+        }
+        for name, tree in trees.items():
+            assert tree, f"{name}分支页面为空"
+            assert any(
+                btn.get("component") == "VBtn" for btn in _walk(tree[0])
+            ), f"{name}分支的首个元素不是操作条"
+
+    def test_top_level_nodes_are_all_components(self):
+        """
+        顶层元素必须全是组件 dict，不能残留 list。
+
+        这是 0.0.24 实际踩过的坑：``_section_top_actions`` 返回的是 list，
+        写成 ``[_section_top_actions(...), ...]`` 就得到嵌套 list。宿主按
+        ``component`` 选组件，遇到 list 这一项渲染不出来，而且**不报错**——
+        更麻烦的是 ``_walk`` 会递归进 list，所以「按钮在不在」这类断言照样
+        通过，位置断言还因为取到 list 而失败，看起来像顺序坏了。
+
+        因此守卫直接查类型，不查内容。
+        """
+        for label, tree in (
+            ("有数据", build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")),
+            ("无数据", build_page("MediaButler", None, 0, "")),
+            ("未启用", build_page("MediaButler", None, 0, "", enabled=False)),
+        ):
+            bad = [
+                (index, type(node).__name__)
+                for index, node in enumerate(tree)
+                if not isinstance(node, dict)
+            ]
+            assert not bad, f"{label}分支顶层残留非组件元素：{bad}"
+
+    def test_bottom_keeps_only_the_explanation(self):
+        """
+        底部只留说明文字，按钮不再重复出现。
+
+        按钮在两个位置各来一个，用户会以为「上面那个」和「下面这个」不一样。
+        同时守住说明文字还在——它是唯一能解释「点了为什么没变化」的地方，
+        跟按钮分家后更容易被当成冗余删掉。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert len(_buttons(tree)) == 1, (
+            f"页面里只应有一个操作按钮，实际 {len(_buttons(tree))} 个"
+        )
+        tail = json.dumps(tree[-1], ensure_ascii=False)
+        assert "不修改任何媒体文件" in tail, "底部说明文字被删了"
+        assert "VBtn" not in tail, "底部不该再放按钮"
+
 
 # ---------------------------------------------------------------------------
 # 页面状态
@@ -760,6 +847,12 @@ class TestDataIsIncomplete:
 
         注意断言用「第一个元素」，而不是「元素里存在」：后者在顺序改回去时
         依然通过（提示还在，只是位置错了），起不到守卫作用。
+
+        0.0.24 起顶部操作条排在索引 0（控件区，与结论无关），所以这里跳过
+        操作条再取第一个元素。**跳过的判据是「含 VBtn 的节点」，不是写死
+        索引 1**：写死数字在校验本身没错，但下一个人再往顶部加一行时（比如
+        再加个「导出」），断言会以「首个元素不是警示」的名义报错，看起来像
+        结论顺序坏了，实际只是顶部多了一行控件。
         """
         report = sample_report(snapshot_={
             "subscribe_total": 0,
@@ -771,13 +864,17 @@ class TestDataIsIncomplete:
         })
         tree = build_page("MediaButler", report, 60, "存在明显问题")
 
-        first = json.dumps(tree[0], ensure_ascii=False)
+        content = [
+            node for node in tree
+            if not any(btn.get("component") == "VBtn" for btn in _walk(node))
+        ]
+        first = json.dumps(content[0], ensure_ascii=False)
         assert "数据可能不完整" in first, (
-            f"首个元素应是可信度警示，实际是：{first[:120]}"
+            f"首个内容元素应是可信度警示，实际是：{first[:120]}"
         )
         # 四宫格（健康分）必须排在它后面
         score_index = next(
-            (i for i, node in enumerate(tree) if "健康分" in json.dumps(node, ensure_ascii=False)),
+            (i for i, node in enumerate(content) if "健康分" in json.dumps(node, ensure_ascii=False)),
             None,
         )
         assert score_index is not None, "页面里找不到健康分卡片"
