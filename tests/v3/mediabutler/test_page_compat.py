@@ -711,6 +711,64 @@ class TestDataIsIncomplete:
         tree = build_page("MediaButler", report, 100, "运行良好")
         assert "数据可能不完整" in _texts(tree)
 
+    def test_warning_comes_before_the_score_cards(self):
+        """
+        可信度警示必须排在四宫格**之前**。
+
+        这条提示的作用是「别信下面这些数字」。放在卡片后面时，用户先读到
+        「60 分、0/0、0 条」，第一印象已经形成，再被告知这些数字不可信——
+        提示就变成了事后的免责声明。挪到前面才是先给前提、再看结论。
+
+        注意断言用「第一个元素」，而不是「元素里存在」：后者在顺序改回去时
+        依然通过（提示还在，只是位置错了），起不到守卫作用。
+        """
+        report = sample_report(snapshot_={
+            "subscribe_total": 0,
+            "subscribe_active": 0,
+            "transfer_recent": 0,
+            "download_recent": 0,
+            "errors": [],
+            "idle_hours": 245,
+        })
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+
+        first = json.dumps(tree[0], ensure_ascii=False)
+        assert "数据可能不完整" in first, (
+            f"首个元素应是可信度警示，实际是：{first[:120]}"
+        )
+        # 四宫格（健康分）必须排在它后面
+        score_index = next(
+            (i for i, node in enumerate(tree) if "健康分" in json.dumps(node, ensure_ascii=False)),
+            None,
+        )
+        assert score_index is not None, "页面里找不到健康分卡片"
+        assert score_index > 0, "健康分卡片排在了警示之前"
+
+    def test_warning_includes_idle_hours(self):
+        """提示里要带「距最近一次成功整理已 N 小时」，这是判断依据。"""
+        report = sample_report(snapshot_={
+            "subscribe_total": 0,
+            "subscribe_active": 0,
+            "transfer_recent": 0,
+            "download_recent": 0,
+            "errors": [],
+            "idle_hours": 245,
+        })
+        tree = build_page("MediaButler", report, 60, "存在明显问题")
+        assert "245 小时" in json.dumps(tree, ensure_ascii=False)
+
+    def test_no_warning_when_data_is_fine(self):
+        """数据正常时不该出现警示——否则页面顶部常驻一条黄条。"""
+        report = sample_report(snapshot_={
+            "subscribe_total": 10,
+            "subscribe_active": 8,
+            "transfer_recent": 3,
+            "download_recent": 5,
+            "errors": [],
+        })
+        tree = build_page("MediaButler", report, 90, "运行良好")
+        assert "数据可能不完整" not in json.dumps(tree, ensure_ascii=False)
+
 
 # ---------------------------------------------------------------------------
 # 仪表盘

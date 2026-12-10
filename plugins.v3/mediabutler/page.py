@@ -545,6 +545,22 @@ def build_page(
 
     elements: List[dict] = []
 
+    # ---- 数据可信度警示：放在四宫格**之前** ----
+    #
+    # 这条提示的作用是「别信下面这些数字」，所以必须出现在数字之前。
+    # 放在卡片后面时，用户的阅读顺序是「60 分、0/0、0 条、1 个异常」→ 再被告知
+    # 这些数字不可信，第一印象已经形成了；挪到前面才是先给前提、再看结论。
+    if incomplete:
+        hint = (
+            "订阅、整理、下载三项均为 0，而最近入库时间较早，"
+            "本次结论可能建立在缺失数据上。"
+        )
+        if snapshot.get("idle_hours") is not None:
+            hint += f"距最近一次成功整理已 {round(snapshot['idle_hours'])} 小时。"
+        # mt-1 是给「成为页面第一个元素」准备的：_alert 默认只有下边距，
+        # 贴在最顶上会显得挤。宿主容器本身有 padding，所以只加一档。
+        elements.append(_alert(hint, "warning", "本次数据可能不完整", "mb-3 mt-1"))
+
     # ---- 顶部四宫格统计 ----
     missing = sum(1 for a in alerts if a.get("level") == "critical")
     warn = sum(1 for a in alerts if a.get("level") == "warning")
@@ -597,15 +613,6 @@ def build_page(
     if snapshot.get("latest_transfer_at"):
         stamp += f"，最近入库 {snapshot['latest_transfer_at']}"
     elements.append(_text(stamp, "text-caption text-medium-emphasis mt-1 mb-3"))
-
-    if incomplete:
-        hint = (
-            "订阅、整理、下载三项均为 0，而最近入库时间较早，"
-            "本次结论可能建立在缺失数据上。"
-        )
-        if snapshot.get("idle_hours") is not None:
-            hint += f"距最近一次成功整理已 {round(snapshot['idle_hours'])} 小时。"
-        elements.append(_alert(hint, "warning", "本次数据可能不完整", "mb-3"))
 
     if snapshot.get("errors"):
         detail = "；".join(str(e) for e in snapshot["errors"][:4])
