@@ -289,12 +289,19 @@ pytest MyPlugins/tests/v3/mediabutler
 
 表单字段与 `DEFAULT_CONFIG` 必须一一对应。漏一项的后果不是报错，而是那一项
 永远改不了——用户在设置里找不到，只会以为插件不支持这个设置。
-守卫：`TestFormCoversAllFields` 五项，逐个核对缺失、多余、数字输入类型、
+守卫：`TestFormCoversAllFields`，逐个核对缺失、多余、数字输入类型、
 开关类型与 model 是否带上用户真实配置。
 
-本插件当前 310 项单元测试通过；宿主级契约测试 31 项通过。
-（只写本插件的数字：仓库里还有其它插件，它们的测试数与本插件无关，
-写全量会让每次别的插件改测试都得回来改这里。）
+本插件有自己的测试集，与仓库里其它插件互不相干。想知道当前有多少项、
+某项具体落在哪个文件，用下面这条命令——它按文件列出明细，不用回来抄数字：
+
+```bash
+python -m pytest tests/v3/mediabutler --collect-only -q
+```
+
+这里刻意不写死项数：每次加用例都要回来改，漏改一次就变成错的，
+而错的数字比没有数字更误导。宿主级契约测试在
+`tests/host/test_host_contract.py`，同样用 `--collect-only` 查。
 
 ## 0.1.3：落盘改成原子写
 
@@ -335,8 +342,8 @@ pytest MyPlugins/tests/v3/mediabutler
 失败路径同样有测试：用 `os.fsync` 抛错与「写一半抛 `OSError`」两种方式模拟，
 断言**旧文件一个字都没变**，且不遗留临时文件。
 
-守卫：`tests/v3/mediabutler/test_storage.py` 13 项，另有
-`TestCallSitesUseAtomicWrite` 三条源码扫描，防止新增落盘点时顺手写回
+守卫：`tests/v3/mediabutler/test_storage.py`，另有
+`TestCallSitesUseAtomicWrite` 的源码扫描，防止新增落盘点时顺手写回
 `write_text`（那样测试照样全绿，直到真的写坏一次）。
 
 ## 0.1.2 修复的问题

@@ -162,12 +162,21 @@ model 键名，既没有 `model.` 前缀也没有 JS 的 `!!`。参照官方 `im
 限定在 `.ptrk` 下。裸选择器（`.v-card` / `html` / `body`）会改到整个主程序界面，
 且关掉插件后仍然生效。
 
-测试：`MyPlugins/tests/v3/ptrulekeeper/`（351 项单元测试）
-宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（31 项，需在宿主环境运行）
+测试：`MyPlugins/tests/v3/ptrulekeeper/`
+宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（需在宿主环境运行）
+
+这里不写死测试项数——每次加用例都要回来改，漏改一次就变成错的，
+而错的数字比没有数字更误导。要查当前数量与各文件明细：
+
+```bash
+python -m pytest MyPlugins/tests/v3/ptrulekeeper/ --collect-only -q
+```
 
 版本说明分两层写，别混：`package.v3.json` 的 `history` 是**市场页的发布公告**，
-一句话说清「改了什么、影响是什么」，上限 300 字（有测试守）；下面这种带根因
-和排查过程的详细说明写在本节。市场页上没人读得完一千字，等于没有说明。
+一句话说清「改了什么、影响是什么」，有字数上限（守卫在
+`tests/v3/test_market_manifest.py::test_history_entry_is_concise`，改大改小都在那里）；
+下面这种带根因和排查过程的详细说明写在本节。市场页上没人读得完一千字，
+等于没有说明。
 
 ```bash
 # 单元测试
@@ -240,7 +249,7 @@ stale:{域名}   规则可能过时
 - **读状态失败时放行全部**：原先出错返回空列表，等于一条都不发。改为返回
   全部风险，宁可重复提醒一次，也不能在最需要说话的时候闭嘴。
 
-守卫：`tests/v3/ptrulekeeper/test_notify_dedupe.py` 25 项。原先这两个函数
+守卫：`tests/v3/ptrulekeeper/test_notify_dedupe.py`。原先这两个函数
 一条测试都没有——去重做过头不报错、不崩溃，只会让该说的话一直不说。
 
 ### 0.0.9 说清「点了按钮不会自动刷新」

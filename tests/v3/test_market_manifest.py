@@ -219,3 +219,47 @@ def test_test_file_names_are_unique() -> None:
         f"{duplicates}。请改成能体现模块含义的名字，如 test_notify_dedupe.py。"
     )
 
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_readme_does_not_hardcode_test_counts(plugin_id: str) -> None:
+    """
+    插件 README 里不写死「N 项测试」这类数字。
+
+    这条规矩是被现实教训出来的：两个 README 都写过具体项数，结果
+    ptrulekeeper 写 326 时实际 351、mediabutler 写 297 时实际 310——每次加
+    用例都要回来改，漏改一次数字就变成错的。**错的数字比没有数字更误导**：
+    读者会拿它去核对「是不是装错了版本」，而它本来就是过期值。
+
+    正确的做法是只写怎么跑，数量交给 ``pytest --collect-only``：
+
+        python -m pytest tests/v3/<插件> --collect-only -q
+
+    这条命令按文件列出明细，比一个总数信息量更大，且永远不会过期。
+    """
+    readme = REPO_ROOT / "plugins.v3" / PLUGIN_DIRS[plugin_id] / "README.md"
+    assert readme.is_file(), f"缺少插件 README：{readme}"
+    text = readme.read_text(encoding="utf-8")
+
+    # 匹配「310 项」「13 项」这类写死的统计，但放过「2 项异常」这种产品文案
+    # （那是示例输出里的内容，不是测试数量）。
+    #
+    # 判据要看**同一行**：曾只取前后各 20 字，结果
+    # 「守卫：`test_storage.py` 13 项，另有」漏过了——「守卫」在行首、距离
+    # 超过 20 字，而「13 项」后面紧跟的是「另有」。改成按行取上下文，
+    # 再用「异常」这类产品词做排除。
+    offenders = []
+    for line in text.splitlines():
+        for match in re.finditer(r"(\d+)\s*项", line):
+            number = match.group(1)
+            # 产品文案：「2 项异常」「异常 2 项」都是示例输出，不是测试统计
+            window = line[max(0, match.start() - 12):match.end() + 12]
+            if "异常" in window:
+                continue
+            if any(word in line for word in ("测试", "通过", "守卫", "契约", "用例")):
+                offenders.append(f"{number} 项 → {line.strip()[:60]}")
+    assert not offenders, (
+        f"{readme.name} 里写死了测试数量：{offenders}。"
+        "请改成只写「怎么跑」，数量由 pytest --collect-only 现查——"
+        "写死的数字每次加用例都要人肉同步，而错的数字比没有数字更误导。"
+    )
