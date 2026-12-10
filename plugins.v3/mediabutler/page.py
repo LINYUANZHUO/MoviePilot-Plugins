@@ -712,6 +712,337 @@ def _empty_page(plugin_id: str, message: str, hint: str) -> List[dict]:
     ]
 
 
+def _section_trust_warning(snapshot: Dict[str, Any]) -> List[dict]:
+    """
+    数据可信度警示。**必须排在四宫格之前**。
+
+    这条提示的作用是「别信下面这些数字」，所以它得先出现。放在卡片后面时，
+    用户的阅读顺序是「60 分、0/0、0 条、1 个异常」→ 再被告知这些数字不可信，
+    第一印象已经形成了；挪到前面才是先给前提、再看结论。
+
+    :param snapshot: 采集快照
+    :return: 元素列表；数据完整时为空
+    """
+    if not data_is_incomplete(snapshot):
+        return []
+    hint = (
+        "订阅、整理、下载三项均为 0，而最近入库时间较早，"
+        "本次结论可能建立在缺失数据上。"
+    )
+    if snapshot.get("idle_hours") is not None:
+        hint += f"距最近一次成功整理已 {round(snapshot['idle_hours'])} 小时。"
+    # mt-1 是给「成为页面第一个元素」准备的：_alert 默认只有下边距，
+    # 贴在最顶上会显得挤。宿主容器本身有 padding，所以只加一档。
+    return [_alert(hint, "warning", "本次数据可能不完整", "mb-3 mt-1")]
+
+
+def _section_stat_grid(
+    snapshot: Dict[str, Any],
+    alerts: List[Dict[str, Any]],
+    score: int,
+    status: str,
+    trend: Optional[Dict[str, Any]],
+) -> List[dict]:
+    """
+    顶部四宫格统计：健康分、订阅、近况整理、异常。
+
+    :param snapshot: 采集快照
+    :param alerts: 已判定的告警
+    :param score: 健康分
+    :param status: 健康分的文字标签
+    :param trend: 趋势信息，None 表示记录不足
+    :return: 只含一个统计卡网格的元素列表
+    """
+    missing = sum(1 for a in alerts if a.get("level") == "critical")
+    warn = sum(1 for a in alerts if a.get("level") == "warning")
+    rate = snapshot.get("transfer_success_rate")
+    # 成功率必须用 `is None` 判断，不能用 `or 100`：
+    # 0.0 是「本窗口内全部整理失败」，那正是最该报警的情形，
+    # 而 `0.0 or 100` 会把它变成 100 显示成 success——最坏的情况被渲染成最好的。
+    rate_ok = rate is not None and rate >= 80
+    # 没有整理记录时成功率无意义，副标题退回下载条数
+    rate_meta = (
+        f"成功率 {fmt_percent(rate)}%"
+        if rate is not None
+        else f"下载 {fmt_num(snapshot.get('download_recent') or 0)} 条"
+    )
+    return [_stat_grid([
+        (
+            "健康分",
+            f"{score}",
+            # 趋势信息塞在健康分的副标题里：这是它的自然归属，
+            # 单独占一格会让四宫格变五格、在窄屏上挤成一列
+            _score_meta(status, trend),
+            _score_color(score),
+            "mdi-heart-pulse",
+        ),
+        (
+            "订阅",
+            f"{fmt_num(snapshot.get('subscribe_active') or 0)}/{fmt_num(snapshot.get('subscribe_total') or 0)}",
+            f"缺集 {fmt_num(snapshot.get('missing_episodes') or 0)} 集",
+            "info" if (snapshot.get("missing_episodes") or 0) == 0 else "warning",
+            "mdi-playlist-check",
+        ),
+        (
+            "近况整理",
+            f"{fmt_num(snapshot.get('transfer_recent') or 0)}",
+            rate_meta,
+            "success" if rate_ok else "warning",
+            "mdi-swap-horizontal",
+        ),
+        (
+            "异常",
+            f"{len(alerts)}",
+            f"严重 {missing} · 注意 {warn}",
+            "error" if missing else ("warning" if warn else "success"),
+            "mdi-alert-circle-outline",
+        ),
+    ])]
+
+
+def _section_collect_stamp(snapshot: Dict[str, Any]) -> List[dict]:
+    """
+    采集时间那一行，以及采集失败时的错误提示。
+
+    :param snapshot: 采集快照
+    :return: 元素列表（采集时间始终有，错误提示可能没有）
+    """
+    stamp = f"采集于 {snapshot.get('collected_at') or '—'}"
+    if snapshot.get("latest_transfer_at"):
+        stamp += f"，最近入库 {snapshot['latest_transfer_at']}"
+    elements: List[dict] = [
+        _text(stamp, "text-caption text-medium-emphasis mt-1 mb-3")
+    ]
+    if snapshot.get("errors"):
+        detail = "；".join(str(e) for e in snapshot["errors"][:4])
+        elements.append(_alert(detail, "error", "部分数据未能读取", "mb-3"))
+    return elements
+
+
+def _section_ai_summary(report: Dict[str, Any]) -> List[dict]:
+    """
+    AI 解读：默认折叠，标题只放第一句。
+
+    :param report: 巡检报告
+    :return: 元素列表；没有 AI 结论时为空
+    """
+    ai_text = (report.get("ai_summary") or "").strip()
+    if not ai_text:
+        return []
+    head, sep, rest = ai_text.partition("。")
+    headline = f"{head}。" if sep else head
+    return [{
+        "component": "VExpansionPanels",
+        "props": {"variant": "accordion", "class": "mb-3"},
+        "content": [{
+            "component": "VExpansionPanel",
+            "content": [
+                {
+                    "component": "VExpansionPanelTitle",
+                    "content": [{
+                        "component": "div",
+                        "props": {"class": "d-flex align-center ga-2"},
+                        "content": [
+                            {
+                                "component": "VChip",
+                                "props": {"size": "x-small", "color": "primary",
+                                          "variant": "flat", "class": "flex-shrink-0"},
+                                "text": "AI",
+                            },
+                            # 标题是会长到两三句的正文，在 flex 行里必须
+                            # 解除 min-width: auto 才能正常换行；否则窄屏
+                            # 会被压成一列竖排单字。
+                            {
+                                "component": "div",
+                                "props": {"class": "text-body-2 flex-grow-1",
+                                          "style": "min-width: 0"},
+                                "text": headline,
+                            },
+                        ],
+                    }],
+                },
+                {
+                    "component": "VExpansionPanelText",
+                    "content": [_text(rest.strip() or headline, "text-body-2")],
+                },
+            ],
+        }],
+    }]
+
+
+def _section_alerts(
+    alerts: List[Dict[str, Any]],
+    incomplete: bool,
+) -> List[dict]:
+    """
+    异常明细区块。
+
+    三种状态各有各的说法，**不能让它们互相矛盾**：
+    有异常就列异常；没有异常但数据不完整时只能说「暂无结论」——
+    紧接上面那句「结论可能建立在缺失数据上」来一句「一切正常」，
+    会让人不知道该信哪个，而且是往错的方向信。
+
+    :param alerts: 已判定的告警
+    :param incomplete: 数据是否明显不完整
+    :return: 元素列表
+    """
+    if alerts:
+        return [_section(f"异常 {len(alerts)} 项", [_alert_list(alerts)])]
+    if incomplete:
+        return [_alert(
+            "三项指标全为 0，无法判断是否存在异常，请先确认数据源正常。",
+            "info",
+            "暂无结论",
+            "mt-4",
+        )]
+    return [_alert("本次巡检未发现异常。", "success", "一切正常", "mt-4")]
+
+
+def _section_storage(disks: List[Dict[str, Any]]) -> List[dict]:
+    """
+    存储余量表格。
+
+    :param disks: 已按磁盘归并的余量信息（见 ``group_by_disk``）
+    :return: 元素列表；没有磁盘信息时为空
+    """
+    if not disks:
+        return []
+    rows: List[dict] = []
+    for disk in disks:
+        dirs = "、".join(disk["dirs"]) if disk["dirs"] else "—"
+        percent = disk["percent"]
+        # 「已越线」不能用固定阈值：采集时已按用户配置的
+        # storage_warn_percent 算好 low，这里直接沿用，
+        # 否则用户把阈值调成 85% 后页面标记会和异常判定对不上。
+        #
+        # 标记单独占一格而不是拼进百分比：「100.0%（已越线）」与「82.6%」
+        # 混在同一列时，数字列被文字撑得一长一短，纵向扫读对不上位。
+        rows.append({
+            "component": "tr",
+            "content": [
+                {"component": "td", "props": {"class": "text-body-2 text-no-wrap"},
+                 "text": disk["disk"]},
+                {"component": "td", "props": {"class": "text-body-2"},
+                 "text": dirs},
+                {"component": "td",
+                 "props": {"class": "text-body-2 text-no-wrap",
+                           "style": "text-align: right"},
+                 "text": f"{fmt_percent(percent)}%"},
+                {"component": "td",
+                 "props": {
+                     "class": (
+                         "text-body-2 text-no-wrap text-error font-weight-medium"
+                         if disk.get("low")
+                         else "text-body-2 text-no-wrap text-medium-emphasis"
+                     ),
+                 },
+                 "text": "已越线" if disk.get("low") else "正常"},
+                {"component": "td",
+                 "props": {"class": "text-body-2 text-no-wrap",
+                           "style": "text-align: right"},
+                 "text": f"{fmt_gb(disk['free'])} / {fmt_gb(disk['total'])} GB"},
+            ],
+        })
+    return [_section(
+        f"存储余量（{len(disks)} 块盘）",
+        [_table_raw(
+            ["磁盘", "目录", "使用率", "状态", "剩余 / 总量"],
+            rows,
+            # 数字列右对齐：小数点纵向对齐后，100.0% 与 82.6% 一眼可比
+            align=[None, None, "right", None, "right"],
+        )],
+        hint="同一磁盘上的多个目录共享容量，已按磁盘归并。",
+    )]
+
+
+def _service_chip(item: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    一个服务/下载器状态标签。
+
+    不可用时把失败原因拼进标签（``名称（原因）``）：只显示一个红标签
+    等于让人自己去找原因，而原因通常一两句就能说完。
+
+    :param item: 采集到的服务信息，含 ``name``/``ok``/``detail``
+    :return: VChip 节点
+    """
+    ok = bool(item.get("ok"))
+    detail = item.get("detail") or ""
+    label = str(item.get("name") or "—")
+    if not ok and detail:
+        label += f"（{detail}）"
+    return {
+        "component": "VChip",
+        "props": {
+            "size": "small",
+            "variant": "tonal",
+            "color": "success" if ok else "error",
+            "prepend-icon": "mdi-check-circle" if ok else "mdi-close-circle",
+            "class": "me-2 mb-1",
+        },
+        "text": label,
+    }
+
+
+def _section_services(snapshot: Dict[str, Any]) -> List[dict]:
+    """
+    服务与连接区块：媒体服务器与下载器各一行标签。
+
+    :param snapshot: 采集快照
+    :return: 元素列表；两者都没有时为空
+    """
+    servers = snapshot.get("mediaservers") or []
+    downloaders = snapshot.get("downloaders") or []
+    if not servers and not downloaders:
+        return []
+    chips: List[dict] = []
+    if servers:
+        chips.append(_text("媒体服务器", "text-caption text-medium-emphasis mb-1"))
+        chips.append({
+            "component": "div",
+            "props": {"class": "mb-2"},
+            "content": [_service_chip(s) for s in servers],
+        })
+    if downloaders:
+        chips.append(_text("下载器", "text-caption text-medium-emphasis mb-1"))
+        chips.append({
+            "component": "div",
+            "props": {"class": "mb-2"},
+            "content": [_service_chip(d) for d in downloaders],
+        })
+    return [_section("服务与连接", chips)]
+
+
+def _section_actions(plugin_id: str) -> List[dict]:
+    """
+    底部操作栏。
+
+    不放「刷新」按钮：JSON 模式没有 JS，宿主代发请求回来后界面不会重渲染，
+    点它等于没反应。刷新只能靠关掉弹窗再打开，文案里说清这一步。
+
+    说明文字必须 flex-grow-1 + min-width: 0：它在 d-flex 行里，flex 子项的
+    min-width 默认是 auto（即内容最小宽度），中文的最小内容宽度只有一个
+    汉字。不加 min-width: 0 时，窄屏下这段近三十字的说明会被压成一列竖排
+    的单字，把按钮也挤走样——与表格「级别」竖排是同一个成因。
+
+    :param plugin_id: 插件实例 ID，用于拼 API 路径
+    :return: 元素列表
+    """
+    return [{
+        "component": "div",
+        "props": {"class": "d-flex align-center ga-2 mt-6 flex-wrap"},
+        "content": [
+            _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
+            {
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis flex-grow-1",
+                          "style": "min-width: 0"},
+                "text": "巡检在后台执行，约十几秒后重新打开本页查看；"
+                        "只读取数据，不修改任何媒体文件",
+            },
+        ],
+    }]
+
+
 def build_page(
     plugin_id: str,
     report: Optional[Dict[str, Any]],
@@ -722,6 +1053,13 @@ def build_page(
 ) -> List[dict]:
     """
     构造详情页。
+
+    这里只做**接线**：判断空态与启用状态，然后把各个板块按顺序拼起来。
+    每个板块的内容都在 ``_section_*`` 里，改一个区块不必在一百多行里翻找。
+
+    **元素顺序是有意义的，不要随手调整**：
+    可信度警示必须在四宫格之前（先给前提再看数字），四宫格必须在异常之前
+    （先看分数再看明细），操作栏必须在最后。
 
     :param plugin_id: 插件实例 ID，用于拼 API 路径
     :param report: ``Report.model_dump(mode="json")`` 的结果；None 表示尚无记录
@@ -746,253 +1084,16 @@ def build_page(
     alerts: List[Dict[str, Any]] = report.get("alerts") or []
     incomplete = data_is_incomplete(snapshot)
     disks = group_by_disk(snapshot.get("storages") or [])
-    color = _score_color(score)
 
     elements: List[dict] = []
-
-    # ---- 数据可信度警示：放在四宫格**之前** ----
-    #
-    # 这条提示的作用是「别信下面这些数字」，所以必须出现在数字之前。
-    # 放在卡片后面时，用户的阅读顺序是「60 分、0/0、0 条、1 个异常」→ 再被告知
-    # 这些数字不可信，第一印象已经形成了；挪到前面才是先给前提、再看结论。
-    if incomplete:
-        hint = (
-            "订阅、整理、下载三项均为 0，而最近入库时间较早，"
-            "本次结论可能建立在缺失数据上。"
-        )
-        if snapshot.get("idle_hours") is not None:
-            hint += f"距最近一次成功整理已 {round(snapshot['idle_hours'])} 小时。"
-        # mt-1 是给「成为页面第一个元素」准备的：_alert 默认只有下边距，
-        # 贴在最顶上会显得挤。宿主容器本身有 padding，所以只加一档。
-        elements.append(_alert(hint, "warning", "本次数据可能不完整", "mb-3 mt-1"))
-
-    # ---- 顶部四宫格统计 ----
-    missing = sum(1 for a in alerts if a.get("level") == "critical")
-    warn = sum(1 for a in alerts if a.get("level") == "warning")
-    rate = snapshot.get("transfer_success_rate")
-    # 成功率必须用 `is None` 判断，不能用 `or 100`：
-    # 0.0 是「本窗口内全部整理失败」，那正是最该报警的情形，
-    # 而 `0.0 or 100` 会把它变成 100 显示成 success——最坏的情况被渲染成最好的。
-    rate_ok = rate is not None and rate >= 80
-    # 没有整理记录时成功率无意义，副标题退回下载条数
-    rate_meta = (
-        f"成功率 {fmt_percent(rate)}%"
-        if rate is not None
-        else f"下载 {fmt_num(snapshot.get('download_recent') or 0)} 条"
-    )
-    elements.append(_stat_grid([
-        (
-            "健康分",
-            f"{score}",
-            # 趋势信息塞在健康分的副标题里：这是它的自然归属，
-            # 单独占一格会让四宫格变五格、在窄屏上挤成一列
-            _score_meta(status, trend),
-            color,
-            "mdi-heart-pulse",
-        ),
-        (
-            "订阅",
-            f"{fmt_num(snapshot.get('subscribe_active') or 0)}/{fmt_num(snapshot.get('subscribe_total') or 0)}",
-            f"缺集 {fmt_num(snapshot.get('missing_episodes') or 0)} 集",
-            "info" if (snapshot.get("missing_episodes") or 0) == 0 else "warning",
-            "mdi-playlist-check",
-        ),
-        (
-            "近况整理",
-            f"{fmt_num(snapshot.get('transfer_recent') or 0)}",
-            rate_meta,
-            "success" if rate_ok else "warning",
-            "mdi-swap-horizontal",
-        ),
-        (
-            "异常",
-            f"{len(alerts)}",
-            f"严重 {missing} · 注意 {warn}",
-            "error" if missing else ("warning" if warn else "success"),
-            "mdi-alert-circle-outline",
-        ),
-    ]))
-
-    # ---- 采集时间与数据可信度 ----
-    stamp = f"采集于 {snapshot.get('collected_at') or '—'}"
-    if snapshot.get("latest_transfer_at"):
-        stamp += f"，最近入库 {snapshot['latest_transfer_at']}"
-    elements.append(_text(stamp, "text-caption text-medium-emphasis mt-1 mb-3"))
-
-    if snapshot.get("errors"):
-        detail = "；".join(str(e) for e in snapshot["errors"][:4])
-        elements.append(_alert(detail, "error", "部分数据未能读取", "mb-3"))
-
-    # ---- AI 解读 ----
-    ai_text = (report.get("ai_summary") or "").strip()
-    if ai_text:
-        head, sep, rest = ai_text.partition("。")
-        headline = f"{head}。" if sep else head
-        elements.append({
-            "component": "VExpansionPanels",
-            "props": {"variant": "accordion", "class": "mb-3"},
-            "content": [{
-                "component": "VExpansionPanel",
-                "content": [
-                    {
-                        "component": "VExpansionPanelTitle",
-                        "content": [{
-                            "component": "div",
-                            "props": {"class": "d-flex align-center ga-2"},
-                            "content": [
-                                {
-                                    "component": "VChip",
-                                    "props": {"size": "x-small", "color": "primary",
-                                              "variant": "flat", "class": "flex-shrink-0"},
-                                    "text": "AI",
-                                },
-                                # 标题是会长到两三句的正文，在 flex 行里必须
-                                # 解除 min-width: auto 才能正常换行；否则窄屏
-                                # 会被压成一列竖排单字。
-                                {
-                                    "component": "div",
-                                    "props": {"class": "text-body-2 flex-grow-1",
-                                              "style": "min-width: 0"},
-                                    "text": headline,
-                                },
-                            ],
-                        }],
-                    },
-                    {
-                        "component": "VExpansionPanelText",
-                        "content": [_text(rest.strip() or headline, "text-body-2")],
-                    },
-                ],
-            }],
-        })
-
-    # ---- 异常明细：卡片式 ----
-    if alerts:
-        elements.append(_section(f"异常 {len(alerts)} 项", [_alert_list(alerts)]))
-    elif incomplete:
-        # 数据不完整时不能说「一切正常」：上面刚说过结论可能建立在缺失数据上，
-        # 紧接一句「一切正常」会让人不知道该信哪个——而且是往错的方向信。
-        elements.append(_alert(
-            "三项指标全为 0，无法判断是否存在异常，请先确认数据源正常。",
-            "info",
-            "暂无结论",
-            "mt-4",
-        ))
-    else:
-        elements.append(_alert("本次巡检未发现异常。", "success", "一切正常", "mt-4"))
-
-    # ---- 存储余量 ----
-    if disks:
-        rows: List[dict] = []
-        for disk in disks:
-            dirs = "、".join(disk["dirs"]) if disk["dirs"] else "—"
-            percent = disk["percent"]
-            # 「已越线」不能用固定阈值：采集时已按用户配置的
-            # storage_warn_percent 算好 low，这里直接沿用，
-            # 否则用户把阈值调成 85% 后页面标记会和异常判定对不上。
-            #
-            # 标记单独占一格而不是拼进百分比：「100.0%（已越线）」与「82.6%」
-            # 混在同一列时，数字列被文字撑得一长一短，纵向扫读对不上位。
-            rows.append({
-                "component": "tr",
-                "content": [
-                    {"component": "td", "props": {"class": "text-body-2 text-no-wrap"},
-                     "text": disk["disk"]},
-                    {"component": "td", "props": {"class": "text-body-2"},
-                     "text": dirs},
-                    {"component": "td",
-                     "props": {"class": "text-body-2 text-no-wrap",
-                               "style": "text-align: right"},
-                     "text": f"{fmt_percent(percent)}%"},
-                    {"component": "td",
-                     "props": {
-                         "class": (
-                             "text-body-2 text-no-wrap text-error font-weight-medium"
-                             if disk.get("low")
-                             else "text-body-2 text-no-wrap text-medium-emphasis"
-                         ),
-                     },
-                     "text": "已越线" if disk.get("low") else "正常"},
-                    {"component": "td",
-                     "props": {"class": "text-body-2 text-no-wrap",
-                               "style": "text-align: right"},
-                     "text": f"{fmt_gb(disk['free'])} / {fmt_gb(disk['total'])} GB"},
-                ],
-            })
-        elements.append(_section(
-            f"存储余量（{len(disks)} 块盘）",
-            [_table_raw(
-                ["磁盘", "目录", "使用率", "状态", "剩余 / 总量"],
-                rows,
-                # 数字列右对齐：小数点纵向对齐后，100.0% 与 82.6% 一眼可比
-                align=[None, None, "right", None, "right"],
-            )],
-            hint="同一磁盘上的多个目录共享容量，已按磁盘归并。",
-        ))
-
-    # ---- 服务与连接 ----
-    servers = snapshot.get("mediaservers") or []
-    downloaders = snapshot.get("downloaders") or []
-    if servers or downloaders:
-        chips: List[dict] = []
-
-        def _chip(item: Dict[str, Any]) -> Dict[str, Any]:
-            ok = bool(item.get("ok"))
-            detail = item.get("detail") or ""
-            label = str(item.get("name") or "—")
-            if not ok and detail:
-                label += f"（{detail}）"
-            return {
-                "component": "VChip",
-                "props": {
-                    "size": "small",
-                    "variant": "tonal",
-                    "color": "success" if ok else "error",
-                    "prepend-icon": "mdi-check-circle" if ok else "mdi-close-circle",
-                    "class": "me-2 mb-1",
-                },
-                "text": label,
-            }
-
-        if servers:
-            chips.append(_text("媒体服务器", "text-caption text-medium-emphasis mb-1"))
-            chips.append({
-                "component": "div",
-                "props": {"class": "mb-2"},
-                "content": [_chip(s) for s in servers],
-            })
-        if downloaders:
-            chips.append(_text("下载器", "text-caption text-medium-emphasis mb-1"))
-            chips.append({
-                "component": "div",
-                "props": {"class": "mb-2"},
-                "content": [_chip(d) for d in downloaders],
-            })
-        elements.append(_section("服务与连接", chips))
-
-    # ---- 操作 ----
-    # 不放「刷新」按钮：JSON 模式没有 JS，宿主代发请求回来后界面不会重渲染，
-    # 点它等于没反应。刷新只能靠关掉弹窗再打开，文案里说清这一步。
-    #
-    # 说明文字必须 flex-grow-1 + min-width: 0：它在 d-flex 行里，flex 子项的
-    # min-width 默认是 auto（即内容最小宽度），中文的最小内容宽度只有一个
-    # 汉字。不加 min-width: 0 时，窄屏下这段近三十字的说明会被压成一列竖排
-    # 的单字，把按钮也挤走样——与表格「级别」竖排是同一个成因。
-    elements.append({
-        "component": "div",
-        "props": {"class": "d-flex align-center ga-2 mt-6 flex-wrap"},
-        "content": [
-            _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
-            {
-                "component": "div",
-                "props": {"class": "text-caption text-medium-emphasis flex-grow-1",
-                          "style": "min-width: 0"},
-                "text": "巡检在后台执行，约十几秒后重新打开本页查看；"
-                        "只读取数据，不修改任何媒体文件",
-            },
-        ],
-    })
-
+    elements.extend(_section_trust_warning(snapshot))
+    elements.extend(_section_stat_grid(snapshot, alerts, score, status, trend))
+    elements.extend(_section_collect_stamp(snapshot))
+    elements.extend(_section_ai_summary(report))
+    elements.extend(_section_alerts(alerts, incomplete))
+    elements.extend(_section_storage(disks))
+    elements.extend(_section_services(snapshot))
+    elements.extend(_section_actions(plugin_id))
     return elements
 
 

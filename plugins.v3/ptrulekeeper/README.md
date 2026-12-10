@@ -222,6 +222,47 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.15 页面样式移到 styles.py
+
+`page.py` 里那段 `_PAGE_CSS` 有 212 行。它混在组件树代码之间，
+改样式时要在几百行 dict 里翻找，而且看不出「这段 CSS 管哪些类」。
+
+现在移到 `styles.py`：
+
+| | 之前 | 之后 |
+|---|---|---|
+| `page.py` | 1631 行 | **1417 行** |
+| `styles.py` | — | 235 行（含说明） |
+
+**CSS 内容一字未改**（逐字符比对 12327 字符完全一致），窄屏那两段
+`@media` 原样保留。`page.py` 里保留一行转出：
+
+```python
+from .styles import PAGE_CSS as _PAGE_CSS
+```
+
+这样 `page._PAGE_CSS` 这个访问路径继续有效，样式注入的两处调用点、
+以及按这个名字读样式的既有断言都不用改。
+
+### 为什么单独成文件
+
+样式里有三条容易踩的约束，放在文件顶部比散在 `page.py` 注释里更显眼：
+
+1. **所有选择器必须限定在 `.ptrk` 下**——这段 CSS 会被插进宿主主文档的
+   `<head>`，裸选择器（`.v-card`、`html`、`body`）会改到整个主程序。
+2. **`table-layout` 必须写到内层 `<table>` 上**——`VTable` 的 class 挂在
+   `div.v-table`，直接写 `.ptrk-table { table-layout: fixed }` 静默无效。
+3. **窄屏行为由文件末尾的两段 `@media` 决定**，不是 Vuetify 默认样式。
+   改版式时必须连着媒体查询一起看，否则宽屏正常、手机上塌掉。
+
+### 守卫
+
+`test_css_lives_in_styles_module` 三件事：`page._PAGE_CSS` 必须是
+`styles.PAGE_CSS` 的**同一对象**（`is`，不是内容相等的拷贝）；`page.py`
+里不能再出现超过 60 行的 CSS 字符串常量（AST 扫 `ast.Constant`）；
+`styles.PAGE_CSS` 本身要有实质内容。变异验证：往 `page.py` 里塞回
+100 行 CSS，立刻失败。
+
 ### 0.0.14 通知正文的风险明细逐行缩进
 
 `Risk.to_line()` 原先写的是 `f"\n   {self.detail}"`，只给 detail 的第一行

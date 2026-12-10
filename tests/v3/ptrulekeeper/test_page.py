@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 
 import pytest
@@ -524,6 +525,45 @@ def test_style_node_is_first():
     """style 必须排在最前，否则首帧会先闪一下无样式内容。"""
     blocks = page.build_page(None, {}, [])
     assert blocks[0]["component"] == "style"
+
+
+def test_css_lives_in_styles_module():
+    """
+    CSS 本体放在 ``styles.py``，``page.py`` 只做转出。
+
+    214 行样式混在组件树代码里时，改样式要在几百行 dict 之间翻找，而且
+    看不出「这段 CSS 管哪些类」。搬出去之后 ``page._PAGE_CSS`` 仍然是
+    同一份内容（转出别名），所以调用方与既有断言都不受影响。
+
+    这条守卫防的是**回退**：以后往 ``page.py`` 里再写一段几百行的
+    样式字符串常量时，这里会失败。
+    """
+    import inspect
+
+    from plugins.v3.ptrulekeeper import page as page_module
+    from plugins.v3.ptrulekeeper import styles as styles_module
+
+    # 页面用的就是 styles 里那份，不是副本
+    assert page_module._PAGE_CSS is styles_module.PAGE_CSS, (
+        "page._PAGE_CSS 应当是 styles.PAGE_CSS 的别名，而不是另一份拷贝"
+    )
+
+    # page.py 里不该再出现超过 60 行的样式字符串常量
+    page_src = inspect.getsource(page_module)
+    long_strings = [
+        node for node in ast.walk(ast.parse(page_src))
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.strip().startswith("/*")
+        and node.value.count("\n") > 60
+    ]
+    assert not long_strings, (
+        f"page.py 里又出现了长 CSS 常量（{len(long_strings)} 段），"
+        "请放进 styles.py"
+    )
+
+    # styles.py 自己也要有实质内容
+    assert styles_module.PAGE_CSS.count("\n") > 100, "styles.PAGE_CSS 看起来不完整"
 
 
 # ---------------------------------------------------------------- 窄屏布局

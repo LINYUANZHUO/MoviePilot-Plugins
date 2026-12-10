@@ -604,6 +604,39 @@ class TestPageStates:
         tree = build_page("MediaButler", report, 65, "存在明显问题")
         assert not [n for n in _walk(tree) if n.get("component") == "VExpansionPanels"]
 
+    def test_ai_headline_can_shrink(self):
+        """
+        AI 折叠标题在 flex 行里必须带 ``min-width: 0``。
+
+        标题是「整体看磁盘最严重。」这类整句中文，旁边还有个 ``AI`` 标签。
+        flex 子项的 ``min-width`` 默认是 ``auto``，中文的最小内容宽度只有一个
+        汉字，窄屏下这句会被压成一列竖排单字，把 AI 标签挤变形。
+
+        断言按**位置**取：标题必须是 flex 行里的第二个子节点（第一个是标签）。
+        用「找第一个带 flex-grow-1 的节点」会漏——标签换成 flex-grow-1 时
+        断言照样通过，而版式已经错了。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        rows = [
+            n for n in _walk(tree)
+            if "d-flex" in str((n.get("props") or {}).get("class"))
+            and len(n.get("content") or []) == 2
+            and (n["content"][0].get("props") or {}).get("size") == "x-small"
+        ]
+        assert rows, "应找到「AI 标签 + 标题」这一行"
+
+        chip, headline = rows[0]["content"]
+        assert chip.get("component") == "VChip"
+        chip_class = str((chip.get("props") or {}).get("class") or "")
+        assert "flex-shrink-0" in chip_class, "AI 标签不该被挤压"
+
+        head_class = str((headline.get("props") or {}).get("class") or "")
+        head_style = str((headline.get("props") or {}).get("style") or "")
+        assert "flex-grow-1" in head_class, f"标题应占满剩余宽度：{head_class}"
+        assert "min-width" in head_style.replace(" ", ""), (
+            f"标题缺 min-width:0，窄屏会竖排：style={head_style!r}"
+        )
+
 
 # ---------------------------------------------------------------------------
 # 磁盘归并

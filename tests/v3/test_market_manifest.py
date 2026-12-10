@@ -96,8 +96,8 @@ def test_version_never_goes_backwards(plugin_id: str) -> None:
     - **中间位 MINOR**：阶段性小版本，**需要维护者确认**后才进；
     - **首位 MAJOR**：功能完善、准备正式上线的版本。
 
-    这个仓库目前两个插件都还在末位递增阶段（MediaButler 0.0.19、
-    PTRuleKeeper 0.0.14），没有到 1.0.0。
+    这个仓库目前两个插件都还在末位递增阶段（MediaButler 0.0.20、
+    PTRuleKeeper 0.0.15），没有到 1.0.0。
     """
     current = PLUGINS[plugin_id].plugin_version
     for index_name in ("package.v3.json", "package.json"):
