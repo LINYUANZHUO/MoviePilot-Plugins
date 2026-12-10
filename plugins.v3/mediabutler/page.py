@@ -145,6 +145,158 @@ def _section(title: str, children: List[dict], hint: str = "") -> Dict[str, Any]
 
 
 # ---------------------------------------------------------------------------
+# 异常列表：卡片式，而非四列表格
+# ---------------------------------------------------------------------------
+
+# 卡片默认展开的条数。手机上一条异常的说明加处理建议就占满一屏，
+# 六条全展开要滚动好几屏才能看到存储区块——而那往往才是用户真正要看的。
+_ALERT_OPEN_LIMIT = 3
+
+
+def _alert_color(level: Any) -> str:
+    """告警级别对应的语义色。"""
+    return {"critical": "error", "warning": "warning"}.get(str(level), "info")
+
+
+def _alert_card(alert: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    一条异常 = 一张卡片。**替代原先的四列表格。**
+
+    ## 为什么不能继续用表格
+
+    表格有「级别 / 异常 / 说明 / 怎么处理」四列，其中后两列是长文本。
+    ``table-layout: auto`` 在窄屏下会把两列中文短列压到 44px（一个汉字宽），
+    却让「异常」列独占 351px，长文本列反而被挤到 44px——实测 485px 视口时
+    表格宽 511px（横向溢出）、单行高 533px（一条异常占满一屏）。宽屏下
+    四列都好（表格 1153px、行高 53px），所以问题**只在窄屏发作**。
+
+    JSON 模式下拿不到媒体查询：宿主渲染的是我们返回的组件树，结构在返回时
+    就定了。所以只能换结构——把「一行四列」改成「竖向堆叠的卡片」，让长文本
+    无论屏宽都占满整行。
+
+    ## 版式
+
+    ::
+
+        [严重] 订阅「某部动画」已停滞 30 天        ← 级别标签 + 标题
+        说明  采集到的详情…                        ← 前缀 + 长文本
+        处理  到订阅页面确认…                      ← 前缀 + 长文本
+
+    每行都是「前缀 + 整行文本」的两栏，前缀 ``text-no-wrap`` 固定宽度，
+    正文 ``flex-grow-1`` + ``min-width: 0`` 占满剩余宽度并允许换行。
+    这样无论屏宽多少，正文都能用满可用宽度。
+
+    :param alert: 单条告警字典
+    :return: 一张 VCard
+    """
+    level = alert.get("level")
+    color = _alert_color(level)
+    label = _LEVEL_LABEL.get(str(level), "提示")
+    title = str(alert.get("title") or "—")
+    detail = str(alert.get("detail") or "").replace("\n", "；").strip()
+    hint = str(alert.get("hint") or "").strip()
+
+    def _line(prefix: str, text: str) -> Dict[str, Any]:
+        """前缀 + 整行正文。前缀不换行、正文占满剩余宽度。"""
+        return {
+            "component": "div",
+            "props": {"class": "d-flex ga-2 mt-1"},
+            "content": [
+                {
+                    "component": "div",
+                    "props": {"class": "text-caption text-medium-emphasis text-no-wrap",
+                              "style": "width: 32px; flex-shrink: 0"},
+                    "text": prefix,
+                },
+                {
+                    "component": "div",
+                    "props": {"class": "text-body-2 flex-grow-1",
+                              "style": "min-width: 0"},
+                    "text": text,
+                },
+            ],
+        }
+
+    body: List[dict] = []
+    if detail:
+        body.append(_line("说明", detail))
+    if hint:
+        body.append(_line("处理", hint))
+
+    return {
+        "component": "VCard",
+        "props": {"variant": "outlined", "class": "mb-2"},
+        "content": [{
+            "component": "VCardText",
+            "props": {"class": "pa-3"},
+            "content": [{
+                "component": "div",
+                "props": {"class": "d-flex align-start ga-2"},
+                "content": [
+                    {
+                        "component": "VChip",
+                        "props": {"size": "x-small", "color": color, "variant": "flat",
+                                  "class": "text-no-wrap flex-shrink-0"},
+                        "text": label,
+                    },
+                    {
+                        "component": "div",
+                        "props": {"class": "text-body-2 font-weight-medium flex-grow-1",
+                                  "style": "min-width: 0"},
+                        "text": title,
+                    },
+                ],
+            }] + body,
+        }],
+    }
+
+
+def _alert_list(alerts: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+    异常列表：严重与注意始终展开，提示类折叠起来。
+
+    ## 为什么要分级
+
+    一条异常的「说明 + 处理」在手机上就占满一屏。六条全平铺要滚动好几屏，
+    而用户最常看的是「有没有严重问题」——不该让提示类把它挤下去。
+
+    严重与注意不折叠：需要动手的问题多一次点击就少一次处理。提示类默认
+    收起，展开是一次低成本操作，收起省下的滚动却是每次都要付的。
+
+    :param alerts: 已按级别排序的告警列表
+    :return: 卡片列表，必要时带一个折叠区
+    """
+    urgent = [a for a in alerts if str(a.get("level")) in ("critical", "warning")]
+    minor = [a for a in alerts if str(a.get("level")) not in ("critical", "warning")]
+
+    children: List[dict] = [_alert_card(a) for a in urgent]
+
+    if minor:
+        children.append({
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion", "class": "mt-1"},
+            "content": [{
+                "component": "VExpansionPanel",
+                "content": [
+                    {
+                        "component": "VExpansionPanelTitle",
+                        "content": [_text(
+                            f"另有 {len(minor)} 条提示（不影响正常使用）",
+                            "text-caption text-medium-emphasis",
+                        )],
+                    },
+                    {
+                        "component": "VExpansionPanelText",
+                        "content": [_alert_card(a) for a in minor],
+                    },
+                ],
+            }],
+        })
+
+    return {"component": "div", "content": children}
+
+
+# ---------------------------------------------------------------------------
 # 统计卡片：复刻 autosignin 的紧凑四宫格
 # ---------------------------------------------------------------------------
 
@@ -683,10 +835,18 @@ def build_page(
                                 {
                                     "component": "VChip",
                                     "props": {"size": "x-small", "color": "primary",
-                                              "variant": "flat"},
+                                              "variant": "flat", "class": "flex-shrink-0"},
                                     "text": "AI",
                                 },
-                                _text(headline, "text-body-2"),
+                                # 标题是会长到两三句的正文，在 flex 行里必须
+                                # 解除 min-width: auto 才能正常换行；否则窄屏
+                                # 会被压成一列竖排单字。
+                                {
+                                    "component": "div",
+                                    "props": {"class": "text-body-2 flex-grow-1",
+                                              "style": "min-width: 0"},
+                                    "text": headline,
+                                },
                             ],
                         }],
                     },
@@ -698,29 +858,9 @@ def build_page(
             }],
         })
 
-    # ---- 异常明细 ----
+    # ---- 异常明细：卡片式 ----
     if alerts:
-        elements.append(_section(f"异常 {len(alerts)} 项", [
-            _table(
-                ["级别", "异常", "说明", "怎么处理"],
-                [
-                    [
-                        _LEVEL_LABEL.get(str(a.get("level")), "提示"),
-                        str(a.get("title") or "—"),
-                        # detail 同时服务通知与详情页：通知无表格要带数字，
-                        # 这里已有「异常」列，detail 只作为补充说明保留
-                        str(a.get("detail") or "—").replace("\n", "；"),
-                        # hint 只在这里出现，不进通知：通知里摆一堆操作指引会盖过结论本身
-                        str(a.get("hint") or "—"),
-                    ]
-                    for a in alerts
-                ],
-                # 「级别」只有两个字，「异常」是标题短语——两者都不该断行。
-                # 「说明」是唯一的长文本列，必须允许换行，否则整张表被撑出横向滚动。
-                # 「怎么处理」是完整句子，允许换行但不必强制。
-                nowrap=[True, True, False, False],
-            ),
-        ]))
+        elements.append(_section(f"异常 {len(alerts)} 项", [_alert_list(alerts)]))
     elif incomplete:
         # 数据不完整时不能说「一切正常」：上面刚说过结论可能建立在缺失数据上，
         # 紧接一句「一切正常」会让人不知道该信哪个——而且是往错的方向信。
@@ -825,13 +965,23 @@ def build_page(
     # ---- 操作 ----
     # 不放「刷新」按钮：JSON 模式没有 JS，宿主代发请求回来后界面不会重渲染，
     # 点它等于没反应。刷新只能靠关掉弹窗再打开，文案里说清这一步。
+    #
+    # 说明文字必须 flex-grow-1 + min-width: 0：它在 d-flex 行里，flex 子项的
+    # min-width 默认是 auto（即内容最小宽度），中文的最小内容宽度只有一个
+    # 汉字。不加 min-width: 0 时，窄屏下这段近三十字的说明会被压成一列竖排
+    # 的单字，把按钮也挤走样——与表格「级别」竖排是同一个成因。
     elements.append({
         "component": "div",
         "props": {"class": "d-flex align-center ga-2 mt-6 flex-wrap"},
         "content": [
             _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
-            _text("巡检在后台执行，约十几秒后重新打开本页查看；只读取数据，不修改任何媒体文件",
-                  "text-caption text-medium-emphasis"),
+            {
+                "component": "div",
+                "props": {"class": "text-caption text-medium-emphasis flex-grow-1",
+                          "style": "min-width: 0"},
+                "text": "巡检在后台执行，约十几秒后重新打开本页查看；"
+                        "只读取数据，不修改任何媒体文件",
+            },
         ],
     })
 

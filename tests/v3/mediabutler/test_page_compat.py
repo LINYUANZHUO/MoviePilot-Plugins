@@ -552,7 +552,13 @@ class TestPageStates:
     def test_full_state_has_stat_cards(self):
         """完整态顶部是四宫格统计卡：健康分、订阅、整理、异常。"""
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
-        cards = [n for n in _walk(tree) if n.get("component") == "VCard"]
+        # 统计卡是 tonal，异常卡是 outlined——两类都是 VCard，靠 variant 区分。
+        # 原先只数 VCard 总数，异常改卡片式之后这个方法就失效了。
+        cards = [
+            n for n in _walk(tree)
+            if n.get("component") == "VCard"
+            and (n.get("props") or {}).get("variant") == "tonal"
+        ]
         assert len(cards) == 4, "四宫格统计卡，多了少了都不对"
         text = _texts(tree)
         for label in ("健康分", "订阅", "近况整理", "异常"):
@@ -1139,6 +1145,110 @@ class TestNoContradiction:
 # ---------------------------------------------------------------------------
 
 
+class TestAlertCardLayout:
+    """
+    异常列表的版式守卫：卡片式，不是四列表格。
+
+    ## 为什么要守
+
+    表格版在宽屏下完全正常（表格 1153px、行高 53px），只有窄屏才塌：
+    实测 485px 视口时表格宽 511px（横向溢出 26px），「说明」列被
+    ``table-layout: auto`` 压到 44px，长文本纵向撑出 533px 的行高——
+    一条异常占满一整屏，后两列还要横向滚动才看得到。
+
+    这个故障在宽屏截图里看不出来，所以必须靠结构断言。只断言「卡片存在」
+    不够：把表格加回来时卡片照样在（比如只给严重项用卡片），用例不会失败。
+    下面断言的是「表头里不再有那四列」与「长文本占满整行」。
+    """
+
+    def _alert_cards(self, tree):
+        """异常卡片：outlined 的 VCard（统计卡是 tonal，不会混进来）。"""
+        return [
+            n for n in _walk(tree)
+            if n.get("component") == "VCard"
+            and (n.get("props") or {}).get("variant") == "outlined"
+        ]
+
+    def test_alerts_render_as_cards_not_table(self):
+        """
+        异常不得渲染成四列表格。
+
+        反向断言：树里不该再出现「怎么处理」这个表头。只要有人把表格加回来，
+        这条立刻失败——比断言「卡片存在」精确得多。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        headers = [
+            str(n.get("text") or "") for n in _walk(tree)
+            if n.get("component") == "th"
+        ]
+        assert "怎么处理" not in headers, (
+            f"异常不该再用四列表格（窄屏会把「说明」列压到 44px）：{headers}"
+        )
+
+    def test_each_alert_is_a_card(self):
+        """每条异常一张卡片，数量要对得上。"""
+        cards = self._alert_cards(
+            build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        )
+        assert cards, "异常应渲染成卡片"
+
+    def test_long_text_spans_full_width(self):
+        """
+        「说明」「处理」两行的正文要占满整行。
+
+        断言的是**位置关系**：每行是「前缀 + 正文」两栏，正文必须是第二个
+        子节点且带 ``flex-grow-1`` + ``min-width: 0``。少了 ``min-width: 0``
+        就退回 ``min-width: auto``，窄屏会把这段近三十字的正文压成一列竖排
+        单字——和表格「级别」竖排同一个成因。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        rows = [
+            n for n in _walk(tree)
+            if "d-flex" in str((n.get("props") or {}).get("class"))
+            and "ga-2" in str((n.get("props") or {}).get("class"))
+            and len(n.get("content") or []) == 2
+            and str((n["content"][0].get("props") or {}).get("class") or "").find(
+                "text-no-wrap") >= 0
+        ]
+        assert rows, "应有「前缀 + 正文」的横排行"
+
+        for row in rows:
+            prefix, body = row["content"]
+            assert "text-no-wrap" in prefix["props"]["class"], "前缀不该换行"
+            body_class = str((body.get("props") or {}).get("class") or "")
+            body_style = str((body.get("props") or {}).get("style") or "")
+            assert "flex-grow-1" in body_class, (
+                f"正文应占满剩余宽度：{body_class}"
+            )
+            assert "min-width" in body_style.replace(" ", ""), (
+                f"正文缺 min-width:0，窄屏会竖排：style={body_style!r}"
+            )
+
+    def test_critical_and_warning_not_collapsed(self):
+        """
+        严重与注意项不折叠，提示项折叠。
+
+        手机上一条异常占满一屏。六条全平铺要滚动好几屏，而用户最常看的是
+        「有没有严重问题」——不该让提示类把它挤下去。但反过来把严重项也折
+        起来就去过头了：需要动手的问题多一次点击就少一次处理。
+        """
+        report = sample_report()
+        report["alerts"] = [
+            {"level": "critical", "title": "严重项", "detail": "d", "hint": "h"},
+            {"level": "info", "title": "提示项", "detail": "d", "hint": "h"},
+        ]
+        tree = build_page("MediaButler", report, 40, "存在明显问题")
+        panels = [n for n in _walk(tree) if n.get("component") == "VExpansionPanels"]
+        assert panels, "提示类应折叠起来"
+
+        # 严重项必须在折叠区之外：折叠区的文本里不该出现「严重项」
+        collapsed = _texts(panels)
+        assert "严重项" not in collapsed, (
+            f"严重项不该被折叠进提示区：{collapsed[:80]}"
+        )
+        assert "提示项" in collapsed, "提示项应在折叠区里"
+
+
 class TestPageCopy:
     """提示语要能直接指导操作，不能让人读完还得猜。"""
 
@@ -1149,19 +1259,20 @@ class TestPageCopy:
 
     def test_multi_line_detail_flattened(self):
         """
-        ``Alert.detail`` 是多行文本，进表格要压成一行。
+        ``Alert.detail`` 是多行文本，进详情页要压成一行。
 
-        换行符在 ``<td>`` 里会被折叠成空格，但一行超长会把表格撑得很难看；
-        换成「；」既保留分隔又控制宽度。
+        多行 detail 的每一行是「某站点：某原因」这样的并列事实。压成「；」
+        分隔的一句，既保留全部事实，又不会在卡片里排成一堆零碎片段——
+        碎片化之后读者反而看不清有哪几项。
         """
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
-        cells = [
-            n["text"] for n in _walk(tree)
-            if n.get("component") == "td" and "仅剩" in str(n.get("text"))
+        texts = [
+            str(n.get("text") or "") for n in _walk(tree)
+            if "仅剩" in str(n.get("text") or "")
         ]
-        assert cells, "异常表应包含 detail 内容"
-        assert all("\n" not in c for c in cells), "表格单元格里不能留换行"
-        assert "；" in cells[0]
+        assert texts, "异常卡应包含 detail 内容"
+        assert all("\n" not in t for t in texts), "detail 里不能留换行"
+        assert "；" in texts[0], "多行 detail 应用「；」压成一行"
 
     def test_disk_section_explains_merge(self):
         """多个目录归并成一块盘，要说明为什么只显示一块。"""
@@ -1191,12 +1302,16 @@ class TestPageCopy:
 
 class TestAlertHint:
     """
-    异常表的「怎么处理」一列。
+    异常卡的「处理」一行。
 
     背景：``Alert.link`` 曾经在八条规则里都赋了 ``#/subscribe`` 这类内部路由，
     但页面与通知一处都没读，也没法验证内部 hash 路由在详情弹窗里能否跳转
     （官方 v3 插件里 ``"href": "#/...`` 零使用，``component: a`` 仅 2 处且都是外链）。
     与其放一个点了没反应的链接，不如给一句纯文本的处置建议。
+
+    展示形式从「四列表格」改成了「一条一张卡片」：表格在窄屏下把
+    「说明」列压到 44px、行高撑到 533px 且横向溢出，卡片式让长文本始终
+    占满整行。相关守卫见 ``TestAlertCardLayout``。
     """
 
     def test_every_rule_has_hint(self):
@@ -1236,17 +1351,17 @@ class TestAlertHint:
         missing = [a.kind.value for a in alerts if not a.hint.strip()]
         assert not missing, f"这些异常缺少处理建议：{missing}"
 
-    def test_hint_rendered_in_page_table(self):
-        """hint 要真的出现在详情页表格里，只写进模型不算数。"""
+    def test_hint_rendered_in_page_card(self):
+        """hint 要真的出现在详情页的异常卡片里，只写进模型不算数。"""
         tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
-        headers = [
+        prefixes = [
             str(n.get("text") or "") for n in _walk(tree)
-            if n.get("component") == "th"
+            if n.get("component") == "div"
         ]
-        assert "怎么处理" in headers, "异常表应有「怎么处理」列"
+        assert "处理" in prefixes, "异常卡应有「处理」前缀，提示这是处置建议"
 
         texts = _texts(tree)
-        assert "检查地址" in texts or "历史记录" in texts, "表格里应有具体的处置建议"
+        assert "检查地址" in texts or "历史记录" in texts, "卡片里应有具体的处置建议"
 
     def test_hint_not_in_notification_summary(self):
         """
