@@ -1,735 +1,953 @@
 """
-影库体检 Vue 联邦界面的契约测试。
+影库体检界面契约测试（Vuetify JSON 模式）。
 
-0.0.7 起插件改用 Vue 联邦渲染，界面不在 Python 里，而在
-``frontend/src/components/`` 下。渲染模式一换，此前的「Vuetify JSON
-组件白名单」「首屏像素高度」这类断言全部失去意义——它们测的是宿主渲染器
-对 JSON 的处理，而宿主现在根本不读那些 JSON。
+0.0.7~0.0.11 的界面在 ``frontend/src/components/`` 下，靠 Module Federation
+远程加载，那些测试断言的是构建产物：``remoteEntry.js`` 是否暴露三个入口、
+CSS 映射表里有没有 tokens、产物的主题名是不是 ``plain``/``glass``。
+0.1.0 改回宿主默认的 ``vuetify`` JSON 模式后，这些都失去意义——现在
+**没有前端产物**，界面就是 ``page.py`` 里拼出来的 dict 树，由宿主渲染。
 
-所以这个文件重新定义了要守住的东西：
+所以这个文件重新定义要守住的东西，全部针对 JSON 树本身：
 
-1. **渲染模式与产物**：声明了 vue 就必须真的提交 dist/assets/remoteEntry.js，
-   且 exposes 里 Page 与 Config 都在。少一个，对应界面就是空白页。
-2. **样式不外泄**：插件 CSS 一旦出现全局选择器，会把宿主整个界面一起改掉。
-3. **前后端同口径**：磁盘按设备号归并、数据完整性判断，前端各有一份实现，
-   必须与后端规则一致。这两条都是踩过的坑，不能因为「搬到了 JS」就失守。
-4. **文案不矛盾**：提示条说数据缺失时，AI 不能一边说运行正常。
+1. **渲染模式必须声明 vuetify**：写错成 vue 而产物已删，界面直接空白。
+2. **表单字段必须与 ``DEFAULT_CONFIG`` 一一对应**：漏一项，用户在设置里
+   就永远改不了那一项，而且界面上看不出"少了个设置"。
+3. **组件必须在宿主已注册的集合内**：JSON 模式没有编译期检查，
+   写了没注册的组件名，渲染出来是一个空白占位，控制台最多一行 warn。
+4. **表格必须用 VTable 手写 thead/tbody**：``VDataTable`` 的
+   ``headers``/``items`` 是 v2 写法，v3 渲染器静默忽略，页面只剩空表头。
+5. **按钮必须走声明式 API 事件**：``events.click.api`` 由宿主代发请求，
+   比 ``onclick`` 内联 JS 字符串可靠——不用拼引号、不用自己找 ``window``。
+6. **界面不能自相矛盾**：显示"一切正常"的同时列出异常，或磁盘已越线
+   却标着正常，比空白更伤用户信任。
+
+这些用例都直接调 ``page.py`` 的构建函数，不启动宿主、不读前端文件。
 """
 
 from __future__ import annotations
 
 import json
-import re
-from pathlib import Path
+from typing import Any, Dict, List, Set
 
 import pytest
 
-from plugins.v3.mediabutler.ai import PROMPT_TEMPLATE, _situation
-from plugins.v3.mediabutler.models import Alert, AlertKind, AlertLevel, Snapshot
+from plugins.v3.mediabutler.page import (
+    DEFAULT_CONFIG,
+    _table,
+    build_dashboard,
+    build_form,
+    build_page,
+    data_is_incomplete,
+    fmt_gb,
+    fmt_num,
+    fmt_percent,
+    group_by_disk,
+)
 
-PLUGIN_DIR = Path(__file__).resolve().parents[3] / "plugins.v3" / "mediabutler"
-FRONTEND = PLUGIN_DIR / "frontend"
-DIST_ASSETS = PLUGIN_DIR / "dist" / "assets"
+# ---------------------------------------------------------------------------
+# 宿主已注册的组件白名单
+#
+# 只收「官方 v3 插件里真实出现过」的组件，且逐个在 MoviePilot-Plugins 里
+# 找到了使用点。JSON 模式一旦写出未注册的组件名，宿主不会报错，只会渲染
+# 成空白——这种错误肉眼极难发现，必须靠白名单挡住。
+#
+# 参考：seedstats（统计卡 + VTable）、certmanager（表单 + 危险操作）、
+# autosubv2（VExpansionPanels + VTable）、imdbsource（VExpansionPanels）、
+# mediadirwatcher（VTable 手写示例）。
+# ---------------------------------------------------------------------------
+ALLOWED_COMPONENTS: Set[str] = {
+    # 布局
+    "VRow",
+    "VCol",
+    "VCard",
+    "VCardText",
+    "div",
+    # 表单
+    "VForm",
+    "VSwitch",
+    "VTextField",
+    "VSelect",
+    # 展示
+    "VAlert",
+    "VChip",
+    "VIcon",
+    "VTable",
+    "VExpansionPanels",
+    "VExpansionPanel",
+    "VExpansionPanelTitle",
+    "VExpansionPanelText",
+    # 原生表格标签：VTable 的插槽内容必须手写
+    "thead",
+    "tbody",
+    "tr",
+    "th",
+    "td",
+    # 操作
+    "VBtn",
+}
+
+# 明确不能用、且很容易「顺手就用」的组件
+FORBIDDEN_COMPONENTS: Dict[str, str] = {
+    "VDataTable": (
+        "v3 渲染器不认 headers/items（v2 写法），会渲染成只有表头的空表；"
+        "改用 VTable + 手写 thead/tbody"
+    ),
+    "VDataTableServer": "理由同 VDataTable，且需要服务端分页协议，本插件没有",
+    "VProgressLinear": "官方 v3 插件里零使用，是否注册无法验证，不赌未验证组件",
+}
 
 
-def _make_snapshot(**kwargs) -> Snapshot:
-    """构造一个默认正常的快照，用关键字覆盖需要测试的字段。"""
-    base = dict(
-        collected_at="2026-12-09 11:34:23",
-        subscribe_total=42,
-        subscribe_active=6,
-        subscribe_missing=2,
-        missing_episodes=3,
-        download_recent=11,
-        transfer_recent=24,
-        transfer_success_rate=87.5,
-        latest_transfer_at="2026-12-09 08:12:00",
-        idle_hours=3.0,
-    )
-    base.update(kwargs)
-    return Snapshot(**base)
+# ---------------------------------------------------------------------------
+# 样例数据
+# ---------------------------------------------------------------------------
+
+# 一份「什么都有」的巡检结果：异常、AI 解读、两块盘（其中一块两个目录）、
+# 一个连不上的下载器、一条采集错误。用它跑完整态，能覆盖 page.py 里
+# 除「空 / 未启用」之外的每一条分支。
+SAMPLE_REPORT: Dict[str, Any] = {
+    "snapshot": {
+        "collected_at": "2026-12-10 09:00:00",
+        "subscribe_total": 12,
+        "subscribe_active": 4,
+        "subscribe_missing": 2,
+        "missing_episodes": 7,
+        "download_recent": 9,
+        "transfer_recent": 15,
+        "transfer_success_rate": 73.3,
+        "latest_transfer_at": "2026-12-10 08:10:00",
+        "idle_hours": 1.0,
+        "mediaservers": [{"name": "Emby", "ok": True, "detail": ""}],
+        "downloaders": [
+            {"name": "qBittorrent", "ok": False, "detail": "连接被拒绝"},
+        ],
+        "storages": [
+            {
+                "name": "主库 / /mnt/a/media",
+                "device": "sda1",
+                "total": 1000.0,
+                "free": 80.0,
+                "percent": 92.0,
+                "low": True,
+            },
+            {
+                "name": "备份 / /mnt/a/backup",
+                "device": "sda1",
+                "total": 1000.0,
+                "free": 60.0,
+                "percent": 94.0,
+                "low": True,
+            },
+            {
+                "name": "仓库 / /mnt/b/media",
+                "device": "sdb1",
+                "total": 2000.0,
+                "free": 900.0,
+                "percent": 55.0,
+                "low": False,
+            },
+        ],
+        "errors": [],
+    },
+    "alerts": [
+        {
+            "kind": "storage_low",
+            "level": "critical",
+            "title": "磁盘余量不足",
+            "detail": "/media 仅剩 80.0 GB\n再撑 3 天",
+            "dedupe_key": "k1",
+            "link": None,
+        },
+        {
+            "kind": "transfer_failed",
+            "level": "warning",
+            "title": "3 条整理失败",
+            "detail": "最近 24 小时有 3 条失败",
+            "dedupe_key": "k2",
+            "link": None,
+        },
+    ],
+    "summary": "健康分 65\n磁盘告急",
+    "ai_summary": "整体看磁盘最严重。其次是整理失败。其余正常。",
+}
 
 
-# ---------------------------------------------------------------- 渲染模式与产物
+def sample_report(**overrides: Any) -> Dict[str, Any]:
+    """复制一份样例并按需覆盖；``snapshot`` 内部字段用 ``snapshot_`` 前缀覆盖。"""
+    snapshot_extra = overrides.pop("snapshot_", None)
+    report = json.loads(json.dumps(SAMPLE_REPORT))
+    report.update(overrides)
+    if snapshot_extra:
+        report["snapshot"].update(snapshot_extra)
+    return report
 
-class TestRenderModeArtifacts:
+
+# ---------------------------------------------------------------------------
+# 遍历工具
+# ---------------------------------------------------------------------------
+
+
+def _walk(node: Any):
     """
-    渲染模式声明与产物必须一致。
+    深度遍历**组件树**，只产出带 ``component`` 的节点。
 
-    这是最容易出低级事故的一组：声明 vue 但忘了提交 dist，宿主请求
-    remoteEntry.js 得到 404，界面表现为一片空白而不是报错，
-    用户只会以为「插件坏了」。
+    子节点只沿 ``content`` 走，不进 ``props`` / ``events``——那里的 dict 是
+    组件参数（如 ``events.click`` 的 API 描述），不是待渲染的节点。
+    早先版本把所有 dict 都当节点遍历，结果把 ``{"api": ..., "method": ...}``
+    也当成节点，报了一堆假错误。
     """
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk(item)
+        return
+    if not isinstance(node, dict):
+        return
+    if "component" in node:
+        yield node
+    yield from _walk(node.get("content") or [])
 
-    def test_remote_entry_exists(self):
-        """联邦入口必须存在，否则整个 Vue 界面加载不了。"""
-        assert (DIST_ASSETS / "remoteEntry.js").is_file(), (
-            f"缺少联邦入口 {DIST_ASSETS / 'remoteEntry.js'}；"
-            "改完前端后要执行 npm run build 并提交 dist 目录"
-        )
 
-    def test_exposes_page_config_and_dashboard(self):
-        """
-        remoteEntry 必须同时暴露 Page / Config / Dashboard。
+def _components(tree: Any) -> List[str]:
+    """收集树里出现的全部组件名（保持出现顺序，便于报错时定位）。"""
+    return [node["component"] for node in _walk(tree)]
 
-        Vue 模式下宿主在三个不同文件里按名加载，缺哪个对应界面就空白：
 
-        - PluginDataDialog.vue    → './Page'
-        - PluginConfigDialog.vue  → './Config'（get_form 返回空 schema 时）
-        - DashboardElement.vue    → './Dashboard'
+def _texts(tree: Any) -> str:
+    """
+    把树里所有可见文字拼成一个大字符串，用于文案断言。
 
-        这三处失败都只打一行 console.error，不报错、不崩溃，
-        界面表现为局部空白，肉眼极难归因。所以必须在产物层面锁死。
-        """
-        entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
-        assert "./Page" in entry, "remoteEntry 未暴露 ./Page，详情页会空白"
-        assert "./Config" in entry, "remoteEntry 未暴露 ./Config，设置弹窗会空白"
-        assert "./Dashboard" in entry, (
-            "remoteEntry 未暴露 ./Dashboard，首页仪表盘卡片会空白。"
-            "Vue 模式下宿主不渲染 get_dashboard() 的 elements，只加载这个组件"
-        )
+    ``VAlert`` 的正文在 ``props.text``、标题在 ``props.title``，只读节点的
+    ``text`` 字段会漏掉所有提示语。
+    """
+    parts: List[str] = []
+    for node in _walk(tree):
+        value = node.get("text")
+        if isinstance(value, str):
+            parts.append(value)
+        props = node.get("props")
+        if isinstance(props, dict):
+            for key in ("text", "title", "label", "messages"):
+                prop = props.get(key)
+                if isinstance(prop, str):
+                    parts.append(prop)
+    return "\n".join(parts)
 
-    def test_plugin_version_matches_frontend(self):
-        """插件版本与前端 package.json 必须一致，否则排查问题时会看错产物。"""
+
+def _models(tree: Any) -> Set[str]:
+    """收集表单里所有 ``props.model`` 绑定的键名。"""
+    return {
+        node["props"]["model"]
+        for node in _walk(tree)
+        if isinstance(node.get("props"), dict) and "model" in node["props"]
+    }
+
+
+def _buttons(tree: Any) -> List[Dict[str, Any]]:
+    """收集树里所有 VBtn 节点。"""
+    return [node for node in _walk(tree) if node.get("component") == "VBtn"]
+
+
+# ---------------------------------------------------------------------------
+# 渲染模式
+# ---------------------------------------------------------------------------
+
+
+class TestRenderMode:
+    """``get_render_mode()` 必须声明 vuetify，否则界面空白。"""
+
+    def test_declares_vuetify(self):
+        """0.1.0 起走宿主默认的 JSON 渲染。"""
         from plugins.v3.mediabutler import MediaButler
 
-        pkg = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
-        assert pkg["version"] == MediaButler.plugin_version
+        assert MediaButler.get_render_mode() == ("vuetify", "dist/assets")
 
-    def test_expose_sources_exist(self):
-        """vite 配置里 expose 的每个源文件都必须真实存在。"""
-        config = (FRONTEND / "vite.config.js").read_text(encoding="utf-8")
-        pairs = re.findall(
-            r"'\./([A-Za-z]+)':\s*'\./src/components/([A-Za-z]+\.vue)'", config
-        )
-        assert pairs, "vite 配置里没解析到任何 expose"
-        for _, filename in pairs:
-            assert (FRONTEND / "src" / "components" / filename).is_file(), (
-                f"vite 配置暴露了 {filename}，但文件不存在"
+    def test_not_vue(self):
+        """
+        必须不是 vue。
+
+        声明 vue 后宿主不再渲染 get_page/get_form/get_dashboard 的 JSON，
+        改为加载联邦入口；而 ``frontend/`` 与 ``dist/`` 已在 0.1.0 删除，
+        写 vue 的结果是三个界面全白，只打一行 console.error。
+        """
+        from plugins.v3.mediabutler import MediaButler
+
+        assert MediaButler.get_render_mode()[0] != "vue"
+
+    def test_callable_without_instance(self):
+        """
+        必须能按类调用（不带 self）。
+
+        宿主用实例调、契约测试用类调；签名若写成 ``def get_render_mode(self)``，
+        类调用会 TypeError。这条曾被踩过，钉死。
+        """
+        from plugins.v3.mediabutler import MediaButler
+
+        assert MediaButler.get_render_mode() is not None
+
+    def test_dist_dir_removed(self):
+        """产物目录应当真的不存在，避免留半套 Vue 让人误以为还能切回去。"""
+        from pathlib import Path
+
+        import plugins.v3.mediabutler as pkg
+
+        root = Path(pkg.__file__).resolve().parent
+        assert not (root / "dist").exists(), "0.1.0 已改回 JSON 模式，不应残留 dist/"
+        assert not (root / "frontend").exists(), "0.1.0 已改回 JSON 模式，不应残留 frontend/"
+
+
+# ---------------------------------------------------------------------------
+# 表单
+# ---------------------------------------------------------------------------
+
+
+class TestFormCoversAllFields:
+    """
+    表单字段与 ``DEFAULT_CONFIG`` 必须一一对应。
+
+    漏一项的后果不是报错，而是「这一项永远改不了」——用户在设置里找不到，
+    只会以为插件不支持。多了键的后果更隐蔽：``model`` 绑了不存在的键，
+    宿主保存时会把它塞进配置，``normalize_config`` 又会静默丢掉。
+    """
+
+    def test_schema_is_not_empty(self):
+        """JSON 模式下 get_form 必须真的返回 schema。"""
+        schema, model = _bare_plugin({"enabled": True}).get_form()
+        assert schema, "JSON 模式下返回空 schema 会让设置弹窗变成一片空白"
+
+    def test_every_config_key_is_in_form(self):
+        """每个配置项都要有对应控件。"""
+        schema, _ = build_form(), None
+        bound = _models(schema)
+        missing = set(DEFAULT_CONFIG) - bound
+        assert not missing, f"这些配置项在表单里没有控件，用户改不了：{sorted(missing)}"
+
+    def test_no_extra_model_binding(self):
+        """不能绑到 DEFAULT_CONFIG 里不存在的键。"""
+        extra = _models(build_form()) - set(DEFAULT_CONFIG)
+        assert not extra, f"表单绑了配置里没有的键：{sorted(extra)}"
+
+    def test_model_carries_user_values(self):
+        """第二个返回值必须是用户已保存的配置，不是内置默认值。"""
+        _, model = _bare_plugin({"enabled": True, "cron": "0 6 * * *"}).get_form()
+        assert model["cron"] == "0 6 * * *"
+        assert model["enabled"] is True
+        assert set(DEFAULT_CONFIG) <= set(model), "model 缺键会让保存时回退成 None"
+
+    def test_numbers_use_number_input(self):
+        """阈值类字段必须是数字输入框，不能是可自由填文本的输入框。"""
+        by_model = {
+            node["props"]["model"]: node
+            for node in _walk(build_form())
+            if isinstance(node.get("props"), dict) and "model" in node["props"]
+        }
+        for key in ("window_hours", "stalled_days", "idle_hours",
+                    "repeat_failures", "storage_warn_percent"):
+            node = by_model[key]
+            assert node["component"] == "VTextField"
+            assert node["props"].get("type") == "number", f"{key} 应是数字输入"
+
+    def test_switches_for_booleans(self):
+        """开关项必须是 VSwitch，用文本框填 true/false 会一堆手误。"""
+        by_model = {
+            node["props"]["model"]: node
+            for node in _walk(build_form())
+            if isinstance(node.get("props"), dict) and "model" in node["props"]
+        }
+        for key in ("enabled", "notify", "only_when_abnormal", "warn_missing",
+                    "warn_service", "warn_storage", "use_ai", "rich_text",
+                    "score_emoji"):
+            assert by_model[key]["component"] == "VSwitch", f"{key} 应是开关"
+
+
+# ---------------------------------------------------------------------------
+# 组件契约
+# ---------------------------------------------------------------------------
+
+
+class TestV3ComponentContract:
+    """JSON 模式没有编译期检查，组件名写错只会渲染成空白。"""
+
+    @pytest.mark.parametrize("state", ["full", "empty", "disabled", "dashboard"])
+    def test_all_components_are_allowed(self, state):
+        """四种状态下出现的组件都必须在白名单内。"""
+        trees = {
+            "full": lambda: build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题"),
+            "empty": lambda: build_page("MediaButler", None, 0, ""),
+            "disabled": lambda: build_page("MediaButler", None, 0, "", enabled=False),
+            "dashboard": lambda: build_dashboard(SAMPLE_REPORT, 65, "存在明显问题"),
+        }
+        unknown = set(_components(trees[state]())) - ALLOWED_COMPONENTS
+        assert not unknown, f"{state} 用了未验证的组件：{sorted(unknown)}"
+
+    @pytest.mark.parametrize("state", ["full", "empty", "dashboard", "form"])
+    def test_no_forbidden_components(self, state):
+        """禁止使用的组件一个都不能出现。"""
+        trees = {
+            "full": lambda: build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题"),
+            "empty": lambda: build_page("MediaButler", None, 0, ""),
+            "dashboard": lambda: build_dashboard(SAMPLE_REPORT, 65, "存在明显问题"),
+            "form": build_form,
+        }
+        used = set(_components(trees[state]()))
+        for name, reason in FORBIDDEN_COMPONENTS.items():
+            assert name not in used, f"{state} 不能使用 {name}：{reason}"
+
+    def test_table_is_handwritten_not_datatable(self):
+        """
+        表格必须手写表格标签。
+
+        ``VDataTable`` 的 ``headers``/``items`` 在 v3 下被静默忽略，页面
+        表现为「有表头、没内容」——用户会以为数据丢了，其实数据在，只是
+        没渲染。官方 ``mediadirwatcher`` 里有同样的踩坑注释。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        tables = [n for n in _walk(tree) if n.get("component") == "VTable"]
+        assert tables, "存储区块应该有表格"
+        for table in tables:
+            kids = {n.get("component") for n in _walk(table["content"])}
+            assert {"thead", "tbody", "tr", "th", "td"} <= kids, (
+                "VTable 必须手写 thead/tbody/tr/th/td，否则渲染成空表"
             )
 
+    def test_table_has_no_v2_props(self):
+        """VTable 上不能出现 v2 的 headers/items 属性。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        for node in _walk(tree):
+            if node.get("component") == "VTable":
+                props = node.get("props") or {}
+                assert "headers" not in props and "items" not in props
 
-def _config_code() -> str:
-    """
-    读取 vite 配置，但剥掉注释，只留真正会生效的代码。
-
-    这份配置带着大段注释解释「为什么不用 OriginJS 的 generate: false」，
-    直接对全文做字符串断言会把注释当成配置命中，误报。断言要落在代码上。
-    """
-    text = (FRONTEND / "vite.config.js").read_text(encoding="utf-8")
-    # 先去块注释，再去行注释（顺序不能反，否则块注释里的 // 会截断）
-    text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-    text = re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE)
-    return text
-
-
-class TestFederationToolchain:
-    """
-    联邦构建工具链必须与 MoviePilot 官方文档一致。
-
-    官方《前端远程模块开发指南》第 4 节要求用 ``@module-federation/vite``，
-    并且写了三件不能猜的事：``filename: 'assets/remoteEntry.js'``、
-    ``shared`` 用 ``import: false``、``dts: false``。
-
-    为什么值得单独锁一组测试：这三处写错的后果全是**静默**的。
-
-    - ``filename`` 少写 ``assets/`` 前缀 → 产物落到 ``dist/remoteEntry.js``，
-      宿主按 ``dist/assets`` 找得到 404，界面一片空白；
-    - ``shared`` 误用 OriginJS 的 ``generate: false`` → 被新包静默忽略，
-      插件自己打一份 Vue 进去 → 双实例 → 响应式失效而界面看着正常；
-    - 两个联邦包混用 → 同上。
-
-    构建全部成功退出、不报一个错。只能靠查配置和产物。
-    """
-
-    def test_uses_official_federation_plugin(self):
-        """必须用官方文档指定的 @module-federation/vite，不能是 OriginJS。"""
-        config = _config_code()
-        assert "@module-federation/vite" in config, (
-            "文档要求从 '@module-federation/vite' 导入 federation"
-        )
-        # 注释里允许提到旧包（说明迁移原因），但 import 语句不能有它
-        imports = re.findall(r"^\s*import\s+.*$", config, re.MULTILINE)
-        for line in imports:
-            assert "@originjs/vite-plugin-federation" not in line, (
-                f"仍在导入 OriginJS 联邦包：{line.strip()}"
-            )
-
-    def test_originjs_not_in_dependencies(self):
-        """package.json 里不能还留着 OriginJS，否则两个包会互相干扰。"""
-        pkg = json.loads((FRONTEND / "package.json").read_text(encoding="utf-8"))
-        declared = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
-        assert "@originjs/vite-plugin-federation" not in declared, (
-            "依赖里还有 OriginJS 联邦包，应用 @module-federation/vite 之后必须移除"
-        )
-        assert "@module-federation/vite" in declared, "缺少官方联邦构建插件"
-
-    def test_filename_keeps_assets_prefix(self):
+    def test_every_child_has_component(self):
         """
-        filename 必须是 'assets/remoteEntry.js'，不是 'remoteEntry.js'。
+        ``content`` 里的每一项都必须是带 ``component`` 的节点。
 
-        两个包的 filename 基准目录不同：OriginJS 从 ``outDir/assets`` 算起，
-        @module-federation/vite 从 ``outDir`` 根算起。同样写 'remoteEntry.js'，
-        前者落盘 ``dist/assets/remoteEntry.js``，后者落盘 ``dist/remoteEntry.js``。
-        迁移时照抄旧值，产物就会跑到 dist 根上，而 get_render_mode() 返回的是
-        "dist/assets"，宿主直接 404。
+        宿主按 ``component`` 找渲染器；混进一个裸 dict（比如把 ``props`` 内容
+        直接塞进 ``content``）不会报错，只会渲染成一块空白。
         """
-        config = _config_code()
-        m = re.search(r"filename:\s*['\"]([^'\"]+)['\"]", config)
-        assert m, "vite 配置里没找到 federation 的 filename"
-        assert m.group(1) == "assets/remoteEntry.js", (
-            f"filename 是 {m.group(1)!r}，应为 'assets/remoteEntry.js'；"
-            "否则产物落在 dist/ 根上，宿主按 dist/assets 找会 404"
-        )
-
-    def test_shared_uses_import_false(self):
-        """
-        shared 必须用 ``import: false``，不是 OriginJS 的 ``generate: false``。
-
-        迁移指南 Step 5 专门提醒过：``generate: false`` 没有直接对应项，
-        别想当然照搬。写错的字段会被**静默忽略**，结果是插件自己打包一份 Vue，
-        页面里出现两个 Vue 实例——响应式失效但界面看起来完全正常。
-        """
-        config = _config_code()
-        assert "generate: false" not in config, (
-            "shared 里还留着 OriginJS 的 generate: false，"
-            "新包不认这个字段，会被静默忽略导致插件重复打包 Vue"
-        )
-        # 三个共享依赖都要写 import: false
-        assert config.count("import: false") >= 3, (
-            "vue / vuetify / vuetify/styles 三项都要 import: false，"
-            f"当前只出现 {config.count('import: false')} 次"
-        )
-
-    def test_outdir_still_points_to_plugin_dist(self):
-        """产物仍要写到插件根目录的 dist/，与 get_render_mode 的 dist/assets 对齐。"""
-        config = _config_code()
-        assert re.search(r"outDir:\s*['\"]\.\./dist['\"]", config), (
-            "outDir 应保持 '../dist'，否则宿主按插件目录找 dist/assets 会 404"
-        )
-
-    def test_remote_entry_exports_get_and_init(self):
-        """
-        产出的 remoteEntry.js 必须是带 get/init 导出的 ESM 容器。
-
-        宿主 ``federationRuntime.ts`` 用 ``@module-federation/enhanced/runtime``
-        的 loadRemote 加载，它只认 ``get`` / ``init`` 两个导出。缺了宿主会在
-        运行时抛错，而不是在构建时。这里直接查产物文本，比装起来试快得多。
-        """
-        entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
-        exports = re.search(r"export\{([^}]*)\}", entry)
-        assert exports, "remoteEntry.js 里没有 ESM export 声明"
-        body = exports.group(1)
-        assert "as get" in body, "remoteEntry.js 未导出 get，宿主无法加载远程模块"
-        assert "as init" in body, "remoteEntry.js 未导出 init，共享作用域无法初始化"
-
-
-class TestStyleIsolation:
-    """
-    插件样式不能改到宿主界面。
-
-    插件页面嵌在宿主里，任何一条全局选择器（body / html / *）或
-    Vuetify 类名覆盖，都会把整个 MoviePilot 改成另一副样子。
-    构建产物里的 CSS 是最终事实，所以直接查产物。
-    """
-
-    def test_no_global_selectors_in_built_css(self):
-        """构建后的 CSS 里不能出现全局选择器。"""
-        css_files = list(DIST_ASSETS.glob("*.css"))
-        assert css_files, "没有构建产物 CSS"
-        for css in css_files:
-            text = css.read_text(encoding="utf-8")
-            for selector in ("body", "html", "*"):
-                assert not re.search(
-                    rf"(^|[,}}])\s*{re.escape(selector)}\s*[,{{]", text
-                ), f"{css.name} 含全局选择器 {selector!r}，会污染宿主样式"
-
-    def test_no_vuetify_class_overrides(self):
-        """
-        构建后不能出现「主体是 .v-* / .mdi-*」的规则，否则会覆盖宿主主题。
-
-        判据必须看选择器主体，不能只看「出现过 .v-」。
-        这里踩过一个真实坑：早先的 postcss 过滤写成
-        ``selector.includes('.v-')``，把
-        ``.v-theme--dark .mb-root { --mb-bg: ... }``
-        整条删掉了——它含 .v-，但作用对象是插件自己的 .mb-root。
-        结果：暗色模式下插件仍是亮色底，白纸贴在黑界面上，
-        构建不报错，产物里只是静静少了一段。
-        """
-        for css in DIST_ASSETS.glob("*.css"):
-            text = css.read_text(encoding="utf-8")
-            # 逐个规则检查主体，允许「.v-theme--dark .mb-root」这种前缀用法
-            for selector in re.findall(r"([^{}]+)\{", text):
-                for part in selector.split(","):
-                    last = part.strip().split()[-1] if part.strip() else ""
-                    assert not re.match(r"^\.(v-|mdi-)", last), (
-                        f"{css.name} 直接改写了宿主类名：{part.strip()}"
-                    )
-
-    def test_dark_theme_variables_survive_build(self):
-        """
-        暗色主题的 CSS 变量覆盖必须活到构建产物里。
-
-        这条是上面那个坑的守门员：暗色变量写在
-        ``.v-theme--dark .mb-root`` 下，一旦过滤规则写宽了就会整条丢失，
-        而且没有任何报错。只能查产物里 --mb-bg 的暗色取值是否还在。
-        """
-        dark_bg = "#14130f"
-        shallow = "\n".join(
-            css.read_text(encoding="utf-8") for css in DIST_ASSETS.glob("*.css")
-        )
-        assert dark_bg in shallow, (
-            f"构建产物里找不到暗色底 {dark_bg}，说明 "
-            "`.v-theme--dark .mb-root` 规则被 postcss 误删了；"
-            "暗色模式下插件会是亮色底"
-        )
-
-    def test_component_styles_are_scoped(self):
-        """源组件里的样式必须 scoped，避免与宿主类名撞车。"""
-        for vue in (FRONTEND / "src" / "components").glob("*.vue"):
-            text = vue.read_text(encoding="utf-8")
-            if "<style" not in text:
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        for node in _walk(tree):
+            if "content" not in node:
                 continue
-            assert "<style scoped>" in text, f"{vue.name} 的样式没有 scoped"
+            children = node["content"]
+            assert isinstance(children, list), f"{node['component']} 的 content 必须是列表"
+            for child in children:
+                assert isinstance(child, dict), f"{node['component']} 的子节点必须是 dict"
+                assert "component" in child, (
+                    f"{node['component']} 的子节点缺少 component：{child}"
+                )
 
-
-# ---------------------------------------------------------------- 前后端同口径
-
-class TestFrontendLogicMatchesBackend:
-    """
-    前端有自己的一份数据整理逻辑，必须与后端同规则。
-
-    Vue 模式下页面完全由前端渲染，后端不再参与排版，所以
-    「按设备号归并磁盘」这条只在 JS 里实现了。这是曾经出过真实 bug 的地方
-    （两块同型号硬盘容量一致，按容量归并会把 3 块盘说成 2 块），
-    因此必须在源码层锁住规则，而不是靠人工检查。
-    """
-
-    @pytest.fixture(scope="class")
-    @staticmethod
-    def report_js() -> str:
-        """读取前端的数据整理模块源码。"""
-        return (FRONTEND / "src" / "utils" / "report.js").read_text(encoding="utf-8")
-
-    def test_groups_by_device_not_capacity(self, report_js):
-        """归并键必须优先用设备号，容量只能作为退路。"""
-        assert "item.device" in report_js, "归并逻辑没有用到设备号"
-        assert re.search(r"item\.device\s*\n?\s*\?\s*`dev:", report_js), (
-            "归并键必须优先取 device，缺失时才退回容量"
-        )
-
-    def test_same_disk_takes_worst_values(self, report_js):
-        """同盘多目录取最高使用率与最小剩余，不能取平均。"""
-        assert "Math.max(record.percent" in report_js
-        assert "Math.min(record.free" in report_js
-
-    def test_incomplete_rule_uses_same_three_fields(self, report_js):
+    @pytest.mark.parametrize("state", ["full", "empty", "dashboard", "form"])
+    def test_tree_is_json_serializable(self, state):
         """
-        前端判断「数据不完整」的条件必须与后端一致。
+        整棵树必须能被 json.dumps 序列化。
 
-        两边口径不同会出现：后端认为数据不全所以不告警，
-        前端却按完整数据展示，用户看到一份自相矛盾的页面。
+        宿主会把这份结构通过 HTTP 返回，中间要过 JSON 编码；混进 datetime、
+        Enum、set 之类的对象会让整个接口 500，而不是某一处渲染失败。
         """
-        for field in ("subscribe_total", "transfer_recent", "download_recent"):
-            assert field in report_js, f"dataIsIncomplete 缺少字段 {field}"
-        # 有采集错误时不判为「数据不完整」，那条提示已经由错误条承担
-        assert "errors" in report_js, "dataIsIncomplete 必须考虑采集错误"
+        trees = {
+            "full": lambda: build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题"),
+            "empty": lambda: build_page("MediaButler", None, 0, ""),
+            "dashboard": lambda: build_dashboard(SAMPLE_REPORT, 65, "存在明显问题"),
+            "form": build_form,
+        }
+        assert json.dumps(trees[state](), ensure_ascii=False)
 
 
-# ---------------------------------------------------------------- AI 与提示不矛盾
+# ---------------------------------------------------------------------------
+# 操作按钮
+# ---------------------------------------------------------------------------
+
+
+class TestActionButtons:
+    """
+    按钮走声明式 API 事件，而不是 onclick 内联 JS。
+
+    ``events.click.api`` 由宿主代发请求；``onclick`` 要自己拼字符串、转义
+    引号、找 ``window.MoviePilotAPI``，一旦插件改名或接口路径调整就会静默
+    失效（点了没反应，控制台也没有明确报错）。
+    """
+
+    def test_page_has_buttons(self):
+        """完整态必须有可点的操作。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert _buttons(tree), "详情页至少要有一个操作按钮"
+
+    def test_button_click_is_declarative(self):
+        """点击事件必须是 ``{api, method}`` 描述。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        for btn in _buttons(tree):
+            click = (btn.get("events") or {}).get("click")
+            assert isinstance(click, dict), "click 必须是 API 描述对象，不能是字符串"
+            assert "api" in click and "method" in click
+            assert click["method"].lower() == "post"
+
+    def test_api_path_uses_own_plugin_id(self):
+        """
+        API 路径必须带本插件的类名。
+
+        宿主的路径格式是 ``plugin/<PluginClassName>/<path>``；写死别的字符串
+        在改类名后会 404，而且是在用户点击之后才发现。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        for btn in _buttons(tree):
+            api = btn["events"]["click"]["api"]
+            assert api.startswith("plugin/MediaButler/"), f"路径前缀不对：{api}"
+
+    def test_no_inline_onclick_string(self):
+        """树里不能出现字符串形式的 onclick 函数体。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        for node in _walk(tree):
+            click = (node.get("events") or {}).get("click")
+            assert not isinstance(click, str)
+            props = node.get("props") or {}
+            assert "onclick" not in props, "用 events.click 的声明式写法，不要内联 JS"
+
+    def test_empty_state_offers_next_step(self):
+        """没有记录时不能只说「没有」，要给出下一步。"""
+        tree = build_page("MediaButler", None, 0, "")
+        apis = [btn["events"]["click"]["api"] for btn in _buttons(tree)]
+        assert "plugin/MediaButler/run" in apis, "空态必须给「立即巡检」"
+
+    def test_no_useless_refresh_button(self):
+        """
+        不能有「刷新本页」这类按钮。
+
+        JSON 模式没有 JS，宿主代发 GET 回来之后界面不会重新渲染，点它
+        等于没反应——比不提供按钮更糟，用户会以为插件坏了。刷新只能靠
+        关掉弹窗再打开，文案里说清这一点。
+        """
+        for tree in (build_page("MediaButler", None, 0, ""),
+                     build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")):
+            labels = " ".join(str(btn.get("text") or "") for btn in _buttons(tree))
+            assert "刷新" not in labels, f"JSON 模式下刷新按钮无效：{labels}"
+
+    def test_run_button_carries_refresh_instruction(self):
+        """既然没有刷新按钮，文案必须告诉用户怎么看到新结果。"""
+        tree = build_page("MediaButler", None, 0, "")
+        assert "重新打开" in _texts(tree) or "刷新" in _texts(tree)
+
+
+# ---------------------------------------------------------------------------
+# 页面状态
+# ---------------------------------------------------------------------------
+
+
+class TestPageStates:
+    """三种状态各自要给出正确的引导，不能一律返回空列表。"""
+
+    def test_disabled_shows_warning(self):
+        """未启用时提示去设置里启用。"""
+        tree = build_page("MediaButler", None, 0, "", enabled=False)
+        text = _texts(tree)
+        assert "未启用" in text
+        alert = next(n for n in _walk(tree) if n.get("component") == "VAlert")
+        assert alert["props"]["type"] == "warning"
+
+    def test_no_report_shows_guidance(self):
+        """有启用但没记录时，说明会自动巡检一次，并给手动入口。"""
+        tree = build_page("MediaButler", None, 0, "", enabled=True)
+        text = _texts(tree)
+        assert "还没有巡检记录" in text
+        assert "立即巡检" in text
+
+    def test_full_state_has_stat_cards(self):
+        """完整态顶部是四宫格统计卡：健康分、订阅、整理、异常。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        cards = [n for n in _walk(tree) if n.get("component") == "VCard"]
+        assert len(cards) == 4, "四宫格统计卡，多了少了都不对"
+        text = _texts(tree)
+        for label in ("健康分", "订阅", "近况整理", "异常"):
+            assert label in text
+
+    def test_stat_card_shows_fraction(self):
+        """订阅卡是「进行中/总数」，只有分子会让用户以为总数就是 4。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert "4/12" in _texts(tree)
+
+    def test_collected_at_shown(self):
+        """采集时间必须显示，否则用户不知道结论有多新。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert "2026-12-10 09:00:00" in _texts(tree)
+
+    def test_collection_errors_shown(self):
+        """采集降级错误要露出来，否则数据缺失会被当成「一切正常」。"""
+        report = sample_report(snapshot_={"errors": ["订阅接口超时", "下载器查询失败"]})
+        text = _texts(build_page("MediaButler", report, 65, "存在明显问题"))
+        assert "订阅接口超时" in text
+
+    def test_ai_summary_is_collapsed(self):
+        """
+        AI 解读默认折叠，标题只放第一句。
+
+        解读常有十几行，展开摆在页面上会把异常表挤到需要滚动才能看到——
+        而用户打开这一页最先要看的是异常。
+        """
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        panels = [n for n in _walk(tree) if n.get("component") == "VExpansionPanel"]
+        assert panels, "AI 解读应当收进折叠面板"
+        texts = _texts(tree)
+        assert "整体看磁盘最严重。" in texts, "折叠标题应带第一句"
+        for text in _texts(tree).split("\n"):
+            if "其次是整理失败" in text:
+                break
+        else:
+            pytest.fail("完整解读应放在正文里，不能塞进折叠标题")
+
+    def test_no_ai_summary_no_panel(self):
+        """没有 AI 解读时不要渲染一个空折叠面板。"""
+        report = sample_report(ai_summary=None)
+        tree = build_page("MediaButler", report, 65, "存在明显问题")
+        assert not [n for n in _walk(tree) if n.get("component") == "VExpansionPanels"]
+
+
+# ---------------------------------------------------------------------------
+# 磁盘归并
+# ---------------------------------------------------------------------------
+
+
+class TestGroupByDisk:
+    """
+    目录级记录要归并成盘级记录。
+
+    **必须按设备号归并，不能按容量**：同型号硬盘容量完全一致，按容量会把
+    3 块盘说成 2 块，用户会以为只有 2 块告急。
+    """
+
+    def test_merges_by_device(self):
+        """同设备的两个目录合成一条。"""
+        disks = group_by_disk(SAMPLE_REPORT["snapshot"]["storages"])
+        assert len(disks) == 2, "sda1 两个目录 + sdb1 一个目录 → 2 块盘"
+
+    def test_same_capacity_different_device_not_merged(self):
+        """
+        容量相同但不是同一块盘，不能合并。
+
+        这是最容易写错的地方：用 total 做 key 时这条会失败。
+        """
+        storages = [
+            {"name": "a / /x", "device": "sda1", "total": 1000.0,
+             "free": 500.0, "percent": 50.0, "low": False},
+            {"name": "b / /y", "device": "sdb1", "total": 1000.0,
+             "free": 400.0, "percent": 60.0, "low": False},
+        ]
+        assert len(group_by_disk(storages)) == 2
+
+    def test_no_device_falls_back_to_total(self):
+        """旧数据可能没有 device 字段，此时按容量归并，不能每条都算一块盘。"""
+        storages = [
+            {"name": "a / /x", "total": 1000.0, "free": 500.0, "percent": 50.0},
+            {"name": "b / /y", "total": 1000.0, "free": 400.0, "percent": 60.0},
+        ]
+        assert len(group_by_disk(storages)) == 1
+
+    def test_takes_worst_percent_and_least_free(self):
+        """同一块盘取最高使用率、最小剩余——宁严勿松。"""
+        disks = group_by_disk(SAMPLE_REPORT["snapshot"]["storages"])
+        sda = next(d for d in disks if d["disk"])
+        assert sda["percent"] == 94.0, "同盘应取 94.0 而不是 92.0"
+        assert sda["free"] == 60.0
+
+    def test_sorted_by_percent_desc(self):
+        """使用率高的排前面，用户一眼看到最急的那块。"""
+        disks = group_by_disk(SAMPLE_REPORT["snapshot"]["storages"])
+        percents = [d["percent"] for d in disks]
+        assert percents == sorted(percents, reverse=True)
+
+    def test_dirs_collected(self):
+        """归并后要能列出这块盘上的目录，否则用户不知道影响了哪几个库。"""
+        disks = group_by_disk(SAMPLE_REPORT["snapshot"]["storages"])
+        assert any(len(d["dirs"]) == 2 for d in disks)
+
+    def test_empty_input(self):
+        """没有目录时返回空列表而不是抛异常。"""
+        assert group_by_disk([]) == []
+
+
+# ---------------------------------------------------------------------------
+# 数据完整性判定
+# ---------------------------------------------------------------------------
+
+
+class TestDataIsIncomplete:
+    """
+    三项核心指标同时为 0 通常意味着读不到数据，而不是「库里真的一切正常」。
+
+    不提示的话，用户会看到「健康分 100、无异常」，然后发现订阅其实停滞了——
+    这是最伤信任的一种错误：**假的好消息**。
+    """
+
+    def test_all_zero_is_incomplete(self):
+        """订阅/整理/下载全 0，且没有采集错误 → 判为不完整。"""
+        snapshot = {"subscribe_total": 0, "transfer_recent": 0, "download_recent": 0}
+        assert data_is_incomplete(snapshot) is True
+
+    def test_has_data_is_complete(self):
+        """有任何一项非 0 就认为数据可用。"""
+        snapshot = {"subscribe_total": 5, "transfer_recent": 0, "download_recent": 0}
+        assert data_is_incomplete(snapshot) is False
+
+    def test_explicit_errors_mean_known_problem(self):
+        """有采集错误时由错误提示负责，不再重复说「可能不完整」。"""
+        snapshot = {
+            "subscribe_total": 0,
+            "transfer_recent": 0,
+            "download_recent": 0,
+            "errors": ["订阅接口超时"],
+        }
+        assert data_is_incomplete(snapshot) is False
+
+    def test_empty_snapshot_is_not_flagged(self):
+        """空 dict 不判不完整，避免和「没有记录」混淆。"""
+        assert data_is_incomplete({}) is False
+
+    def test_page_shows_warning_when_incomplete(self):
+        """判为不完整时页面上要有明确警示。"""
+        report = sample_report(snapshot_={
+            "subscribe_total": 0,
+            "subscribe_active": 0,
+            "transfer_recent": 0,
+            "download_recent": 0,
+            "errors": [],
+        })
+        tree = build_page("MediaButler", report, 100, "运行良好")
+        assert "数据可能不完整" in _texts(tree)
+
+
+# ---------------------------------------------------------------------------
+# 仪表盘
+# ---------------------------------------------------------------------------
+
+
+class TestDashboard:
+    """仪表盘空间小，只放分数、摘要与最严重的一条异常。"""
+
+    def test_not_empty(self):
+        """
+        JSON 模式下 elements 必须真的有内容。
+
+        0.0.7~0.0.11 的 Vue 模式里宿主一个都不读，当时必须返回空列表；
+        改回 JSON 后如果还留着空列表，卡片会显示成一片空白。
+        """
+        _, _, elements = _bare_plugin({"enabled": True}).get_dashboard("main")
+        assert elements, "JSON 模式下 elements 为空会让仪表盘卡片空白"
+
+    def test_shows_score_and_status(self):
+        """分数与状态文字都要有。"""
+        elements = build_dashboard(SAMPLE_REPORT, 65, "存在明显问题")
+        text = _texts(elements)
+        assert "65" in text and "存在明显问题" in text
+
+    def test_shows_only_worst_alert(self):
+        """只展示最严重的一条，不在小卡片里堆列表。"""
+        elements = build_dashboard(SAMPLE_REPORT, 65, "存在明显问题")
+        text = _texts(elements)
+        assert "磁盘余量不足" in text
+        assert "3 条整理失败" not in text, "仪表盘只放最严重的一条"
+
+    def test_no_alert_shows_ok(self):
+        """没有异常时给正面反馈，不要留空白。"""
+        elements = build_dashboard(sample_report(alerts=[]), 100, "运行良好")
+        assert "未发现异常" in _texts(elements)
+
+    def test_disabled_state(self):
+        """未启用时给一句话，而不是空白。"""
+        elements = build_dashboard(None, 0, "", enabled=False)
+        assert "未启用" in _texts(elements)
+
+    def test_empty_state(self):
+        """没有记录时给一句话。"""
+        assert "尚无巡检记录" in _texts(build_dashboard(None, 0, ""))
+
+    def test_attrs_carry_title(self):
+        """标题与刷新间隔通过 attrs 交给宿主，卡片外壳由宿主画。"""
+        _, attrs, _ = _bare_plugin({"enabled": True}).get_dashboard("main")
+        assert attrs.get("title")
+        assert "refresh" in attrs
+
+
+# ---------------------------------------------------------------------------
+# 不自相矛盾
+# ---------------------------------------------------------------------------
+
 
 class TestNoContradiction:
     """
-    提示条与 AI 解读不能互相打脸。
+    界面内部不能自相矛盾。
 
-    真实截图里出现过：黄色提示条说「结论可能建立在缺失数据上」，
-    紧邻的 AI 面板却说「整体运行基本正常」。修法是让模型也拿到
-    「数据不完整」这个信号，而不是指望它从全 0 的数字里自己猜。
+    「健康分 30、异常 5 项」下面紧接着一句「一切正常」，用户会瞬间不知道该
+    信哪个；比缺一块信息糟得多。
     """
 
-    def _incomplete_snapshot(self) -> Snapshot:
-        """复刻截图那一次的数据：订阅/整理/下载全 0。"""
-        return _make_snapshot(
-            subscribe_total=0, subscribe_active=0, subscribe_missing=0,
-            missing_episodes=0, download_recent=0, transfer_recent=0,
-            transfer_success_rate=None, latest_transfer_at="2026-11-30 10:36:04",
-            idle_hours=219.1,
-        )
+    def test_no_ok_banner_when_alerts_exist(self):
+        """有异常时不能出现「一切正常」。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert "一切正常" not in _texts(tree)
 
-    def test_situation_warns_when_data_incomplete(self):
-        """数据不完整时必须给模型明确情境说明。"""
-        situation = _situation(self._incomplete_snapshot(), [])
-        assert situation, "数据不完整时必须给模型情境说明"
-        assert "运行正常" in situation, "情境说明要显式禁止模型说「运行正常」"
+    def test_ok_banner_when_no_alerts(self):
+        """没有异常时要明确说没有，而不是留白让人猜。"""
+        tree = build_page("MediaButler", sample_report(alerts=[]), 100, "运行良好")
+        assert "未发现异常" in _texts(tree)
 
-    def test_prompt_has_no_conflicting_instruction(self):
-        """模板不能自己写着「没异常就说运行正常」，又靠另一句去否定它。"""
-        assert "如果没有异常就说明运行正常" not in PROMPT_TEMPLATE
-        assert "{situation}" in PROMPT_TEMPLATE
-
-    def test_no_situation_when_data_ok(self):
-        """数据正常且有异常时不必插入情境说明，模型照常分析即可。"""
-        alert = Alert(kind=AlertKind.STORAGE_LOW, level=AlertLevel.CRITICAL,
-                      title="磁盘不足", detail="qb_3", dedupe_key="storage_low")
-        assert _situation(_make_snapshot(), [alert]) == ""
-
-
-# ---------------------------------------------------------------- 详情页组件
-
-class TestPageComponentCopy:
-    """
-    详情页组件里的关键结构。
-
-    这些断言不是「测文案」本身，而是在守几条曾经出过问题的行为：
-    数据不全时不铺开全 0 的参考值、磁盘告警不重复、按钮入口存在。
-    """
-
-    @pytest.fixture(scope="class")
-    @staticmethod
-    def page_vue() -> str:
-        """读取详情页组件源码。"""
-        return (FRONTEND / "src" / "components" / "Page.vue").read_text(encoding="utf-8")
-
-    def test_zero_facts_hidden_when_incomplete(self, page_vue):
-        """数据不可信时不再铺开一整行全 0 的参考值。"""
-        assert "incomplete" in page_vue
-        assert 'v-if="!incomplete"' in page_vue
-
-    def test_ai_panel_collapsible(self, page_vue):
-        """AI 解读默认收起，标题只放第一句。"""
-        assert "aiOpen" in page_vue
-        assert "ai.head" in page_vue
-
-    def test_has_run_button(self, page_vue):
-        """详情页必须有触发巡检的入口。"""
-        assert "runNow" in page_vue
-        assert "/run" in page_vue
-
-    def test_uses_plugin_api_path(self, page_vue):
-        """数据必须通过宿主注入的 api 走插件路由，不能硬编码宿主接口。"""
-        assert "plugin/${pid.value}" in page_vue
-
-    def test_gauge_has_accessible_label(self, page_vue):
-        """刻度尺是纯视觉元素，必须给屏幕阅读器一个等价的文字说明。"""
-        assert "aria-label" in page_vue
-
-    def test_alert_detail_dedup(self, page_vue):
-        """磁盘告警的明细与下方表格重复，页面有表格时改用指路语。"""
-        assert "storage_low" in page_vue
-        assert "存储余量" in page_vue
-
-    def test_four_states_covered(self, page_vue):
-        """加载 / 空 / 错误 / 正常 四种状态都要有，缺一种会露出空白。"""
-        for state in ("loading", "empty", "error"):
-            assert f"state === '{state}'" in page_vue, f"缺少 {state} 状态"
-
-
-# ---------------------------------------------------------------- 设置页组件
-
-class TestConfigComponentCoversAllFields:
-    """
-    设置组件必须覆盖全部配置项。
-
-    Vue 模式下后端不再描述表单结构，配置项只在 Config.vue 里出现一次。
-    漏掉哪一项，用户就再也改不了那一项，而且不会报错。
-    """
-
-    @pytest.fixture(scope="class")
-    @staticmethod
-    def config_vue() -> str:
-        """读取设置组件源码。"""
-        return (FRONTEND / "src" / "components" / "Config.vue").read_text(encoding="utf-8")
-
-    def test_every_default_config_key_is_editable(self, config_vue):
-        """DEFAULT_CONFIG 的每个键都必须在设置组件里出现。"""
-        from plugins.v3.mediabutler.page import DEFAULT_CONFIG
-
-        missing = [key for key in DEFAULT_CONFIG if key not in config_vue]
-        assert not missing, f"设置组件缺少配置项：{missing}（用户将无法修改这些项）"
-
-    def test_emits_save_and_close(self, config_vue):
-        """必须实现宿主约定的 save / close 事件，否则弹窗关不掉也存不了。"""
-        assert "defineEmits" in config_vue
-        for event in ("save", "close"):
-            assert f"'{event}'" in config_vue, f"未声明 {event} 事件"
-
-    def test_accepts_initial_config(self, config_vue):
-        """必须接收 initialConfig，否则打开设置看到的是内置默认值。"""
-        assert "initialConfig" in config_vue
-
-    def test_falls_back_to_backend_config(self, config_vue):
+    def test_disk_mark_follows_collector_low_flag(self):
         """
-        initialConfig 为空时必须回后端取。
+        「已越线」必须跟着采集器算好的 ``low``，不能用固定 90% 阈值。
 
-        直接渲染内置默认值最危险：用户看到的是一份「看起来是自己的、
-        其实全是默认值」的表单，一保存就把真实配置覆盖了。
+        阈值可配（``storage_warn_percent``）；写死 90 的话，用户把阈值改成
+        85% 后，异常表说「磁盘告急」而存储表不标越线，两处对不上。
         """
-        assert "/config" in config_vue
+        report = sample_report(snapshot_={
+            "storages": [
+                {"name": "主库 / /mnt/c", "device": "sdc1", "total": 1000.0,
+                 "free": 120.0, "percent": 88.0, "low": True},
+            ],
+        })
+        tree = build_page("MediaButler", report, 80, "基本正常，有需关注项")
+        assert "已越线" in _texts(tree), "low=True 但 88% < 90 时仍要标越线"
 
-    def test_validates_cron(self, config_vue):
+    def test_no_disk_mark_when_not_low(self):
+        """``low=False`` 时即使百分比很高也不标越线（阈值被用户调高了）。"""
+        report = sample_report(snapshot_={
+            "storages": [
+                {"name": "主库 / /mnt/c", "device": "sdc1", "total": 1000.0,
+                 "free": 50.0, "percent": 95.0, "low": False},
+            ],
+        })
+        tree = build_page("MediaButler", report, 100, "运行良好")
+        assert "已越线" not in _texts(tree)
+
+
+# ---------------------------------------------------------------------------
+# 文案
+# ---------------------------------------------------------------------------
+
+
+class TestPageCopy:
+    """提示语要能直接指导操作，不能让人读完还得猜。"""
+
+    def test_empty_state_says_what_happens_next(self):
+        """说清「启用后会自动巡检一次」，否则用户会一直等。"""
+        tree = build_page("MediaButler", None, 0, "", enabled=True)
+        assert "自动巡检" in _texts(tree)
+
+    def test_multi_line_detail_flattened(self):
         """
-        cron 表达式必须在前端先校验。
+        ``Alert.detail`` 是多行文本，进表格要压成一行。
 
-        后端 CronTrigger.from_crontab 遇到非法表达式会直接放弃注册定时任务，
-        用户收不到任何提示——插件显示已启用，但永远不会自动巡检。
+        换行符在 ``<td>`` 里会被折叠成空格，但一行超长会把表格撑得很难看；
+        换成「；」既保留分隔又控制宽度。
         """
-        assert "cronError" in config_vue
-
-    def test_avoids_host_private_components(self, config_vue):
-        """
-        只用宿主一定会注册的标准 Vuetify 组件。
-
-        VCronField 之类是宿主私有的自定义组件，官方 V3 JSON 表单里出现过，
-        但组件级联邦加载时它是否注册无从验证；用普通文本框加预设标签更稳。
-        """
-        assert "VCronField" not in config_vue, (
-            "不要依赖宿主私有的 VCronField，改用 VTextField + 预设"
-        )
-
-
-class TestThemeFollowing:
-    """
-    三个组件都必须跟随宿主明暗主题。
-
-    这里出过一次真实事故，两个坑叠在一起，而且都**不报错**：
-
-    坑一：`Config.vue` 的 scoped 样式里把颜色写死成 `#1a1917` / `#6b655c` /
-    `#948d82`（都是浅色主题的取值）。暗色宿主里根节点取了暗底，文字仍是近黑色，
-    整页「黑底上糊着更黑的黑」。布局、间距、边框、开关全都正常，只有那几行
-    自己写的文字不变色，看上去像「主题没生效」而不是「颜色写错了」。
-
-    坑二：写死颜色的**原因**是 `Config.vue` 没有 import `tokens.css`。
-    组件用 `var(--mb-*)` 却拿不到变量定义时，Vite 不会把 tokens 算进它的
-    样式依赖，产物里 `./Config` 的 CSS 映射就只有自己那份（不含 tokens），
-    变量取空、颜色全部失效。所以「不导入 tokens」和「写死颜色」是同一个 bug
-    的两面——修掉一面必须同时修另一面。
-
-    这组测试锁住三件事：不许写死颜色、每个用变量的组件必须导入 tokens、
-    产物里每个 expose 的 CSS 映射必须包含 tokens。
-    """
-
-    def test_no_hardcoded_colors_in_components(self):
-        """
-        组件的 scoped 样式里不能写死颜色值。
-
-        写死就等于放弃了明暗切换：这些值只对当前主题有效，换个主题就是错的。
-        颜色一律走 tokens.css 的 CSS 变量。
-        """
-        import re as _re
-
-        hard = []
-        for path in (FRONTEND / "src" / "components").glob("*.vue"):
-            text = path.read_text(encoding="utf-8")
-            style = _re.search(r"<style[^>]*>(.*?)</style>", text, _re.DOTALL)
-            if not style:
-                continue
-            block = style.group(1)
-            for line in block.splitlines():
-                stripped = line.strip()
-                if stripped.startswith(("/*", "*", "//")) or stripped.startswith("*/"):
-                    continue
-                # 只关心颜色属性，且值必须是十六进制或 rgb，var() / inherit / none 放行
-                if not _re.match(r"^(color|background|border[a-z-]*|fill|stroke)\s*:", stripped):
-                    continue
-                if _re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(", stripped):
-                    hard.append(f"{path.name}: {stripped}")
-        assert not hard, (
-            "组件样式里写死了颜色，暗色主题下不会跟随（会变成黑底黑字）：\n  "
-            + "\n  ".join(hard)
-            + "\n应改用 tokens.css 的 var(--mb-*)"
-        )
-
-    def test_components_using_vars_import_tokens(self):
-        """
-        用到 `var(--mb-*)` 的组件必须自己 import tokens.css。
-
-        不导入的话 Vite 不会把 tokens 算作该组件的样式依赖，产物里的 CSS
-        映射就缺这一项，变量取空 → 颜色全部失效。这个失败在开发时看不见
-        （dev server 会加载全部样式），只在联邦产物里出现。
-        """
-        for path in (FRONTEND / "src" / "components").glob("*.vue"):
-            text = path.read_text(encoding="utf-8")
-            if "var(--mb-" not in text:
-                continue
-            assert "styles/tokens.css" in text, (
-                f"{path.name} 用了 var(--mb-*) 但没有 import tokens.css；"
-                "联邦产物里该组件的 CSS 映射不会包含 tokens，变量会取空"
-            )
-
-    def test_every_expose_css_mapping_includes_tokens(self):
-        """
-        产物里每个 expose 的 CSS 映射都必须包含 tokens 那一项。
-
-        这是上一条的产物级验证。`remoteEntry.js` 里形如
-        `__vite__mapDeps([0,2])`，数字是映射表下标。tokens 必须在每个
-        expose 的列表里，否则那个组件加载后拿不到 CSS 变量。
-
-        源码写得对不代表产物对（比如组件通过别的文件间接引用时，
-        Vite 可能把 tokens 归到共享 chunk 而漏掉某个 expose），所以查产物。
-        """
-        import re as _re
-
-        entry = (DIST_ASSETS / "remoteEntry.js").read_text(encoding="utf-8")
-
-        table = _re.search(r"m\.f=\[([^\]]*)\]", entry)
-        assert table, "remoteEntry.js 里没找到 CSS 映射表"
-        files = [s.strip().strip('"') for s in table.group(1).split(",")]
-        token_idx = [i for i, f in enumerate(files) if "tokens" in f]
-        assert token_idx, (
-            f"CSS 映射表里没有 tokens：{files}；"
-            "说明没有任何组件被正确关联到 tokens.css"
-        )
-        tokens = token_idx[0]
-
-        for match in _re.finditer(
-            r'"\./(\w+)":async\(\)=>\{[^}]*?__vite__mapDeps\(\[([0-9,]*)\]\)', entry
-        ):
-            name, deps = match.group(1), match.group(2)
-            idx = [int(x) for x in deps.split(",") if x]
-            assert tokens in idx, (
-                f"./{name} 的 CSS 映射是 {idx}（{files}），"
-                f"不含 tokens 下标 {tokens}；该组件加载后 CSS 变量会是空的"
-            )
-
-
-class TestNoFakeThemeClass:
-    """
-    **不许依赖 `.v-theme--dark` 这个类。宿主根本没有它。**
-
-    这是 0.0.10 修复失败的真根因，值得单独立一组测试。
-
-    事故经过：0.0.10 我把暗色写成 `.v-theme--dark .mb-root`，本地预览
-    截图一片正常，装到宿主里暗色完全没生效，用户报了第二次。
-
-    为什么全绿：宿主 Vuetify 只定义两套主题，名字叫 `plain` 与 `glass`
-    （`MoviePilot-Frontend/src/plugins/vuetify/theme.ts`：
-    `defaultTheme: 'plain'`，`themes: { glass, plain }`）；明暗不是换主题名，
-    而是 `themePalette.ts` 里把主题对象的 `dark` 布尔值改掉。所以 DOM 上的
-    类名**永远**是 `.v-theme--plain` 或 `.v-theme--glass`，从头到尾不存在
-    `.v-theme--dark`。我写的每一条暗色规则都是死代码。
-
-    而我自建的预览环境恰好把主题命名成 `light` / `dark`（Vuetify 默认名），
-    于是 `.v-theme--dark` 在预览里完美命中。**预览环境的配置与宿主不一致时，
-    它能「证明」任何错误的实现是对的**——这是比 bug 本身更贵的教训。
-
-    现在的做法：组件从 `useTheme().global.current.value.dark` 读布尔值
-    （与主题叫什么无关），自己在根节点挂 `.mb-dark`，样式用同元素选择器
-    `.mb-root.mb-dark`。同元素选择器不依赖祖先链，连 VDialog teleport 到
-    body 都不影响。
-
-    这组测试锁三件事：源码里不许出现 `.v-theme--dark`；暗色入口只有
-    `.mb-root.mb-dark` 一种；产物里也不许出现 `.v-theme--dark`。
-    """
-
-    #: 允许出现 `v-theme--dark` 字样的唯一理由——注释里解释它为什么不能用。
-    #: 所以断言前必须先剥注释，否则注释会被当成代码（0.0.9 踩过一次）。
-    def _code_only(self, path):
-        text = path.read_text(encoding="utf-8")
-        # 先剥块注释再剥行注释，顺序不能反：块注释里可能含 `//`
-        text = re.sub(r"/\*.*?\*/", "", text, flags=re.DOTALL)
-        text = re.sub(r"(?m)^\s*//.*$", "", text)
-        # 模板里的 HTML 注释同理
-        text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
-        return text
-
-    def test_no_dark_theme_class_selector_in_sources(self):
-        """
-        源码（组件 + 样式表）里不许把 `.v-theme--dark` 写成选择器。
-
-        宿主的主题类名是 plain / glass，`.v-theme--dark` 永不出现，
-        写在选择器里就是死代码——不报错、不警告，只是静静不生效。
-        """
-        offenders = []
-        patterns = [
-            *(FRONTEND / "src" / "components").glob("*.vue"),
-            *(FRONTEND / "src" / "styles").glob("*.css"),
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        cells = [
+            n["text"] for n in _walk(tree)
+            if n.get("component") == "td" and "仅剩" in str(n.get("text"))
         ]
-        for path in patterns:
-            for lineno, line in enumerate(self._code_only(path).splitlines(), 1):
-                if "v-theme--dark" in line:
-                    offenders.append(f"{path.name}:{lineno}: {line.strip()}")
-        assert not offenders, (
-            "把 `.v-theme--dark` 当选择器用了。宿主的 Vuetify 主题名是 "
-            "plain / glass（明暗靠改主题对象的 dark 布尔值），"
-            "类名永远是 .v-theme--plain，`.v-theme--dark` 从不出现，"
-            "这些规则在真机上是死代码：\n  "
-            + "\n  ".join(offenders)
-            + "\n应改为组件自己挂 `.mb-dark` 类 + `.mb-root.mb-dark` 选择器"
-        )
+        assert cells, "异常表应包含 detail 内容"
+        assert all("\n" not in c for c in cells), "表格单元格里不能留换行"
+        assert "；" in cells[0]
 
-    def test_dark_entry_only_mb_dark(self):
+    def test_disk_section_explains_merge(self):
+        """多个目录归并成一块盘，要说明为什么只显示一块。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        assert "按磁盘归并" in _texts(tree)
+
+    def test_run_copy_sets_expectation(self, monkeypatch):
         """
-        `--mb-bg` 只有两个来源：亮色基线 `.mb-root`、暗色 `.mb-root.mb-dark`。
+        点「立即巡检」是异步的，文案要说清要等一会儿再刷新。
 
-        精确到「只有这两条、暗色的那条只能是 `.mb-root.mb-dark`」。
-
-        「唯一」很重要：如果同时留一条 `.v-theme--plain .mb-root { --mb-bg }`
-        之类的暗色分支，将来宿主改主题名就会二次失效，而且失效同样是静默的。
-        但如果这里只写「不许出现 `.mb-dark` 以外的暗色入口」又太松——
-        亮色基线本来就该在 `.mb-root` 上，不能一起禁掉。
-        所以判据是「覆盖 --mb-bg 的选择器集合必须恰好等于这两条」。
+        这里把 ``inspect`` 换成空实现：``api_run`` 会开后台线程真的跑巡检，
+        在测试环境里会去打数据源，既慢又引入噪声。
         """
-        css = (FRONTEND / "src" / "styles" / "tokens.css").read_text(encoding="utf-8")
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: None)
+        result = plugin.api_run()
+        assert result["success"] is True
+        assert "重新打开本页" in result["message"] or "刷新" in result["message"]
 
-        # 解析选择器前必须先剥注释。
-        # 不剥的话 `[^{}]+` 会把选择器上方的说明文字一起吞进来，而注释里正
-        # 写着 `.mb-root.mb-dark`——于是任何错误选择器都能靠注释「证明」自己
-        # 是对的。这一点实测过：塞 `.v-theme--dark .mb-root { --mb-bg: ... }`
-        # 进去，不剥注释时这条测试照样绿。
-        code = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    def test_run_rejects_when_disabled(self):
+        """未启用时点巡检要给明确原因，不能静默什么都不做。"""
+        plugin = _bare_plugin({"enabled": False})
+        result = plugin.api_run()
+        assert result["success"] is False
+        assert "启用" in result["message"]
 
-        # 所有定义 --mb-bg 的选择器 = 主题变量的全部入口
-        entries = [
-            " ".join(sel.split())
-            for sel in re.findall(r"([^{};]+)\{[^{}]*--mb-bg\s*:", code)
-        ]
-        assert entries, "没找到定义 --mb-bg 的规则，tokens.css 结构可能变了"
 
-        dark_entries = [s for s in entries if ".mb-dark" in s]
-        assert dark_entries == [".mb-root.mb-dark"], (
-            f"暗色入口应恰好只有一条 `.mb-root.mb-dark`，实际是 {dark_entries}"
-        )
+# ---------------------------------------------------------------------------
+# 格式化
+# ---------------------------------------------------------------------------
 
-        # 亮色基线必须存在且不带任何主题类条件
-        light_entries = [s for s in entries if ".mb-dark" not in s]
-        assert light_entries == [".mb-root"], (
-            f"亮色变量的唯一入口应是 `.mb-root`，实际是 {light_entries}；"
-            "多出来的入口会让明暗切换出现来源不明的第三条路径"
-        )
 
-    def test_no_dark_theme_class_in_build_output(self):
-        """
-        产物里也不许出现 `v-theme--dark`。
+class TestFormatting:
+    """格式化函数与前端 report.js 同口径。"""
 
-        源码干净但产物脏，说明某处（比如 node_modules 里带进来的样式）
-        又把主题类写进去了。产物才是宿主真正加载的东西。
-        """
-        dirty = []
-        for path in sorted(DIST_ASSETS.glob("*.css")) + sorted(DIST_ASSETS.glob("*.js")):
-            if "v-theme--dark" in path.read_text(encoding="utf-8", errors="ignore"):
-                dirty.append(path.name)
-        assert not dirty, (
-            f"产物里出现了 v-theme--dark：{dirty}；"
-            "宿主没有这个类，这些规则不会生效"
-        )
+    def test_gb_large_uses_integer(self):
+        """大于 100 取整：1000.0 GB 写成 1000，不是 1000.0。"""
+        assert fmt_gb(1000.0) == "1000"
+        assert fmt_gb(80.04) == "80.0"
 
-    def test_components_derive_dark_from_theme_object(self):
-        """
-        三个组件都必须从 `useTheme()` 读 dark 布尔值，不能靠类名判断。
+    def test_gb_invalid(self):
+        """非法输入给占位符，不能抛异常。"""
+        assert fmt_gb(None) == "—"
+        assert fmt_gb("abc") == "—"
 
-        判据必须是 `global.current.value.dark`——它与主题叫什么无关。
-        写 `global.name === 'dark'` 同样会失效，因为宿主主题名是 plain/glass。
-        """
-        for name in ("Page", "Config", "Dashboard"):
-            code = (FRONTEND / "src" / "components" / f"{name}.vue").read_text(encoding="utf-8")
-            assert "useTheme" in code, f"{name}.vue 没有 import useTheme，无法得知明暗"
-            assert "current" in code and ".dark" in code, (
-                f"{name}.vue 没有读主题对象的 dark 字段；"
-                "不能用主题名判断（宿主名字是 plain/glass）"
-            )
-            assert "mb-dark" in code, f"{name}.vue 没有在根节点挂 mb-dark 类"
-            # 主题名判据是错的，明确禁止
-            assert not re.search(r"global\s*\.\s*name\s*===?\s*['\"]dark", code), (
-                f"{name}.vue 用主题名判断明暗。宿主主题名是 plain / glass，"
-                "永远不会等于 'dark'，这个判断恒为 false"
-            )
+    def test_percent_one_decimal(self):
+        """使用率固定一位小数，避免 33.333333 这种。"""
+        assert fmt_percent(73.3333) == "73.3"
+
+    def test_num_thousands_separator(self):
+        """千分位让数字可读。"""
+        assert fmt_num(12345) == "12,345"
+        assert fmt_num(None) == "—"
+
+
+# ---------------------------------------------------------------------------
+# 表格构建器
+# ---------------------------------------------------------------------------
+
+
+class TestTableBuilder:
+    """``_table`` 的空数据分支（build_page 里没有路径能走到，单独测）。"""
+
+    def test_empty_rows_use_colspan(self):
+        """没有数据时给一行占位，colspan 要等于列数，否则表格会错位。"""
+        table = _table(["a", "b", "c"], [])
+        tbody = next(n for n in _walk(table) if n.get("component") == "tbody")
+        cell = tbody["content"][0]["content"][0]
+        assert cell["props"]["colspan"] == 3
+        assert cell["text"] == "暂无数据"
+
+    def test_headers_are_text_left(self):
+        """表头左对齐，与单元格对齐方式一致。"""
+        table = _table(["a", "b"], [["1", "2"]])
+        ths = [n for n in _walk(table) if n.get("component") == "th"]
+        assert len(ths) == 2
+        assert all("text-left" in th["props"]["class"] for th in ths)
+
+    def test_cells_stringified(self):
+        """非字符串单元格要转字符串，否则宿主拿到数字也可能不渲染。"""
+        table = _table(["n"], [[123]])
+        td = next(n for n in _walk(table) if n.get("component") == "td")
+        assert td["text"] == "123"
+
+
+# ---------------------------------------------------------------------------
+# 共用夹具
+# ---------------------------------------------------------------------------
+
+
+def _bare_plugin(config: Dict[str, Any] | None = None):
+    """
+    构造一个不做 ``init_plugin`` 的插件实例。
+
+    ``get_page`` / ``get_form`` / ``get_dashboard`` / ``api_run`` 只读
+    ``self._config`` 与 ``self._report``；走 ``init_plugin`` 会去读
+    ``report.json`` 并重注册定时任务，需要搭一堆环境。
+    """
+    from plugins.v3.mediabutler import MediaButler, normalize_config
+
+    plugin = MediaButler.__new__(MediaButler)
+    plugin._config = normalize_config(config)
+    # _enabled 是 init_plugin 从配置里算出来的独立字段，不会自己同步；
+    # api_run 读它判断是否启用，不同步会一直返回「请先启用插件」。
+    plugin._enabled = bool(plugin._config["enabled"])
+    plugin._report = None
+    plugin._running = False
+    return plugin

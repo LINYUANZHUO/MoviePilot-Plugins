@@ -27,7 +27,7 @@ from . import ai as ai_module
 from .alerts import AlertRules, health_label, health_score
 from .collector import build_snapshot
 from .models import Alert, Report, Snapshot
-from .page import DEFAULT_CONFIG
+from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
 from .render import build_query_answer, build_rich_content, build_summary
 
 # 巡检结果在插件数据目录中的文件名
@@ -96,7 +96,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.11"
+    plugin_version = "0.1.0"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -228,40 +228,61 @@ class MediaButler(_PluginBase):
     @staticmethod
     def get_render_mode() -> Tuple[str, str]:
         """
-        声明使用 Vue 联邦组件渲染插件界面。
+        声明使用宿主的 Vuetify JSON 渲染模式。
 
-        返回目录必须是相对插件目录、且含 ``remoteEntry.js``。
-        一旦声明 vue，宿主就不再渲染 ``get_page()`` / ``get_form()`` 返回的
-        Vuetify JSON，改为动态加载本插件 ``exposes`` 的 ``./Page`` 与 ``./Config``。
+        返回 ``vuetify`` 表示 ``get_page()`` / ``get_form()`` /
+        ``get_dashboard()`` 返回的 JSON 由宿主渲染，不需要任何前端构建产物。
+
+        0.0.7~0.0.11 这里返回的是 ``("vue", "dist/assets")``，靠 Module
+        Federation 加载 ``./Page`` / ``./Config`` / ``./Dashboard``。0.1.0
+        改回默认的 JSON 模式：这类界面本质上是「读一份快照、画几个数字与表格」，
+        用 Vue 会额外背上构建工具链、CSS 隔离、主题判据三套需要自己维护的机制。
+        官方仓库绝大多数插件（含 ``seedstats``、``certmanager`` 这类复杂界面）
+        都是 JSON 模式。
+
+        **改回 vue 之前务必想清楚**：一旦声明 vue，宿主就不再渲染下面三个
+        hook 返回的 JSON，界面会立刻变成空白，且只打一行 ``console.error``。
         """
-        return "vue", "dist/assets"
+        return "vuetify", "dist/assets"
 
     def _current_config(self) -> Dict[str, Any]:
-        """
-        返回当前配置模型，供 Vue 设置组件作为 ``initialConfig`` 使用。
-
-        Vue 模式下 ``get_form()`` 只负责把配置数据交给前端，不再描述表单结构。
-        """
+        """返回当前配置模型，供设置表单回填默认值。"""
         return dict(self._config)
 
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
         """
-        返回配置模型。
+        返回设置表单与默认配置。
 
-        Vue 联邦模式下必须返回「空 schema + 默认 model」：schema 为空列表时，
-        宿主才会用联邦方式加载本插件暴露的 ``./Config`` 组件来渲染设置弹窗；
-        返回非空 schema 会被当成 JSON 表单，与本插件的 Vue 界面冲突。
+        第二个返回值是宿主的 ``model``：表单里 ``props.model`` 写的键名
+        最终绑定到这份 dict 上。必须包含 ``DEFAULT_CONFIG`` 的全部键，
+        否则没被 model 覆盖的项在保存时会被回退成 ``None``。
         """
-        return [], self._current_config()
+        return build_form(), self._current_config()
 
     def get_page(self) -> List[dict]:
         """
         返回详情页 JSON。
 
-        Vue 模式下详情页由远程 ``Page`` 组件自行通过插件 API 取数，
-        这里必须返回空列表，否则宿主会拿旧 JSON 覆盖掉 Vue 页面。
+        内容在这里一次性算好——JSON 模式没有响应式，宿主渲染完就是静态的。
+        所以「立即巡检」按钮用声明式 API 事件（``events.click.api``），
+        点击由宿主代发 POST，不用自己写内联 JS。
         """
-        return []
+        if not self._enabled:
+            return build_page(
+                self.__class__.__name__, None, 0, "", enabled=False
+            )
+        if self._report is None:
+            return build_page(
+                self.__class__.__name__, None, 0, "", enabled=True
+            )
+        score = health_score(self._report.snapshot, self._report.alerts)
+        return build_page(
+            self.__class__.__name__,
+            self._report.model_dump(mode="json"),
+            score,
+            health_label(score),
+            enabled=True,
+        )
 
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         """声明一个仪表盘卡片。"""
@@ -270,22 +291,28 @@ class MediaButler(_PluginBase):
     def get_dashboard(self, key: str, **kwargs: Any
                       ) -> Optional[Tuple[Dict[str, Any], Dict[str, Any], List[dict]]]:
         """
-        返回仪表盘卡片的布局元信息。
+        返回仪表盘卡片的布局、属性与内容。
 
-        Vue 模式下宿主前端 ``DashboardElement.vue`` 只做两件事：
-
-        1. 读 ``render_mode``，为 ``vue`` 时 ``loadRemoteComponent(id, 'Dashboard')``；
-        2. 把这个三元组的 ``cols`` / ``attrs`` 透传给该组件。
-
-        ``elements``（第三个返回值）只在 ``vuetify`` 模式被 ``DashboardRender``
-        渲染，Vue 模式下**完全不被读取**。所以这里必须返回空列表——
-        留着旧的 JSON 元素会让人以为改这里能改卡片，实际改不动。
-        卡片的真实内容在 ``frontend/src/components/Dashboard.vue``。
+        三元组依次是 ``(布局, 卡片属性, elements)``。JSON 模式下
+        ``elements`` 会真正被 ``DashboardRender`` 渲染——0.0.7~0.0.11 的
+        Vue 模式里它一个都不读，所以当时必须返回空列表。
         """
+        if not self._enabled:
+            elements = build_dashboard(None, 0, "", enabled=False)
+        elif self._report is None:
+            elements = build_dashboard(None, 0, "", enabled=True)
+        else:
+            score = health_score(self._report.snapshot, self._report.alerts)
+            elements = build_dashboard(
+                self._report.model_dump(mode="json"),
+                score,
+                health_label(score),
+                enabled=True,
+            )
         return (
             {"cols": 12, "md": 6},
             {"refresh": 0, "border": True, "title": "媒体健康", "subtitle": "最近一次巡检"},
-            [],
+            elements,
         )
 
     def get_agent_tools(self) -> List[type]:
@@ -412,10 +439,9 @@ class MediaButler(_PluginBase):
     # 接口与问答
     # ------------------------------------------------------------------
 
-    # 前端页面按钮走的是 @/api 客户端，它要求响应键**恰好**是
-    # success / message / data 三个（见 src/api/client.ts::isApiResponse）。
-    # 少一个键就会被判成 invalid-envelope，界面上报「服务器返回了无效响应」，
-    # 哪怕 HTTP 200 且 JSON 合法。所以这里所有返回都必须凑齐三键。
+    # JSON 模式下详情页由宿主渲染，页面内容在 get_page() 被调用时算好。
+    # 所以「立即巡检」是一个异步动作：接口立刻返回，页面需要用户自己刷新
+    # （或者重新打开详情弹窗）才能看到新结果。这里不能假装同步完成。
 
     def api_run(self) -> Dict[str, Any]:
         """详情页按钮：异步执行一次巡检，立即返回避免请求超时。"""
@@ -425,7 +451,11 @@ class MediaButler(_PluginBase):
             return {"success": False, "message": "已有巡检正在进行", "data": None}
         # 巡检包含抓取与可能的模型调用，放在后台线程执行
         threading.Thread(target=self.inspect, kwargs={"notify": False}, daemon=True).start()
-        return {"success": True, "message": "已开始巡检，稍后刷新查看结果", "data": None}
+        return {
+            "success": True,
+            "message": "已开始巡检，约十几秒后重新打开本页查看结果",
+            "data": None,
+        }
 
     def api_report(self) -> Dict[str, Any]:
         """返回最近一次巡检结果。"""

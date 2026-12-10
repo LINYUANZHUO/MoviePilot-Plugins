@@ -1,25 +1,45 @@
 """
-插件侧配置默认值。
+插件侧界面与配置默认值。
 
-本模块在 0.0.7 起只剩 ``DEFAULT_CONFIG`` 一份内容：配置默认值，
-插件归一化（``normalize_config``）与前端设置弹窗共用同一份定义，
-避免后端加了键、前端还不知道要渲染。
+本模块在 0.1.0 起负责两件事：
 
-历史说明：原先这里有 ``build_form`` / ``build_page`` / ``build_dashboard``
-三套 Vuetify JSON。插件改用 Vue 联邦模式后，宿主对**详情页、设置页、
-仪表盘**三者都改为加载 ``./Page`` / ``./Config`` / ``./Dashboard``
-远程组件（见 ``app/.../DashboardElement.vue`` 与 ``PluginConfigDialog.vue``
-里按 ``render_mode`` 分流的写法），JSON 一套全部不再被读取。
+1. ``DEFAULT_CONFIG``：配置默认值，插件归一化（``normalize_config``）与
+   设置表单共用同一份定义，避免后端加了键、表单还不知道要渲染。
+2. ``build_form`` / ``build_page`` / ``build_dashboard``：返回 Vuetify JSON，
+   由宿主 ``PageRender`` / ``DashboardRender`` 直接渲染。
 
-``build_dashboard`` 之所以必须删掉而不是留着：它看起来还在生效，
-但 Vue 模式下宿主只读 ``get_dashboard()`` 的 ``cols`` / ``attrs``，
-``elements`` 一个都不渲染。留着等于给后来者埋一个「改了没反应」的坑。
-界面请改 ``frontend/src/components/`` 下的 Vue 组件。
+## 为什么回到 JSON 模式
+
+0.0.7~0.0.11 用的是 Vue 联邦模式（``get_render_mode()`` 返回 ``vue``），
+0.1.0 改回宿主的默认 ``vuetify`` 模式。理由是这类界面本质上是
+「读一份快照、画几个数字与表格」，用 Vue 换来的是构建工具链、样式隔离、
+主题读取三套需要自己维护的机制，收益与成本不成比例。官方仓库里绝大多数
+插件都是 JSON 模式，复杂如 ``seedstats``（统计卡 + 图表 + 明细表）、
+``certmanager``（多步表单 + 危险操作确认）同样用 JSON 做得出来。
+
+## JSON 模式的硬限制（写界面时必须守住）
+
+- **没有响应式**：所有内容在 ``get_page()`` 被调用的那一刻算好，宿主渲染完
+  就是静态的。任何「点一下就地变化」都得靠内联 JS + 重新拉页面。
+- **不能写 ``<script>``**：交互只能写在组件的 ``onclick`` 等 props 里，
+  用字符串形式的函数体，能力限于浏览器能执行的那部分。
+- **v3 渲染器不认 v2 的表格写法**：``VDataTable`` 的 ``headers`` / ``items``
+  是 v2 风格，v3 下会被静默忽略（见官方 ``mediadirwatcher`` 的踩坑注释）。
+  必须用 ``VTable`` + 手写 ``thead`` / ``tbody`` / ``th`` / ``td``。
+- **``VProgressLinear`` 在官方 v3 插件里零使用**，是否注册无法验证，
+  所以进度一律用 ``VAlert`` + 文字，或 ``VChip`` 表达，不赌未验证的组件。
+
+## 主题跟随
+
+JSON 模式不需要自己判明暗。宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，
+颜色直接写 ``text-medium-emphasis`` 这类工具类、或 ``color="error"`` 这类语义色
+即可自动跟随主题——这也正是当初 Vue 版费力解决的 ``.v-theme--dark`` 问题的
+根本解法：不自己造一层主题。
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -39,11 +59,735 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "score_emoji": True,
 }
 
+# 健康分阈值，与 alerts.health_label 同一套口径
+_SCORE_OK = 90
+_SCORE_WARN = 70
+
+# 异常级别 → 语义色 / 中文标签
+_LEVEL_COLOR = {"critical": "error", "warning": "warning", "info": "info"}
+_LEVEL_LABEL = {"critical": "严重", "warning": "注意", "info": "提示"}
+
 
 def _score_color(score: int) -> str:
     """健康分对应的颜色。"""
-    if score >= 90:
+    if score >= _SCORE_OK:
         return "success"
-    if score >= 70:
+    if score >= _SCORE_WARN:
         return "warning"
     return "error"
+
+
+# ---------------------------------------------------------------------------
+# 小工具：把常用结构包一层，避免每个调用点都手写六七层 dict
+# ---------------------------------------------------------------------------
+
+
+def _text(value: Any, cls: str = "") -> Dict[str, Any]:
+    """一段带工具类的文字。"""
+    node: Dict[str, Any] = {"component": "div", "text": str(value)}
+    if cls:
+        node["props"] = {"class": cls}
+    return node
+
+
+def _col(children: List[dict], cols: int = 12, md: Optional[int] = None) -> Dict[str, Any]:
+    """一个栅格列。"""
+    props: Dict[str, Any] = {"cols": cols}
+    if md is not None:
+        props["md"] = md
+    return {"component": "VCol", "props": props, "content": children}
+
+
+def _row(children: List[dict]) -> Dict[str, Any]:
+    """一个栅格行。"""
+    return {"component": "VRow", "content": children}
+
+
+def _alert(text: str, kind: str = "info", title: str = "", cls: str = "") -> Dict[str, Any]:
+    """一条提示。``variant="tonal"`` 比默认 flat 更耐看且不刺眼。"""
+    props: Dict[str, Any] = {"type": kind, "variant": "tonal", "text": text}
+    if title:
+        props["title"] = title
+    if cls:
+        props["class"] = cls
+    return {"component": "VAlert", "props": props}
+
+
+def _section(title: str, children: List[dict], hint: str = "") -> Dict[str, Any]:
+    """一个带标题的区块。"""
+    head: List[dict] = [_text(title, "text-subtitle-2 font-weight-bold mb-2 mt-4")]
+    if hint:
+        head.append(_text(hint, "text-caption text-medium-emphasis mb-2"))
+    return {"component": "div", "content": head + children}
+
+
+# ---------------------------------------------------------------------------
+# 统计卡片：复刻 autosignin 的紧凑四宫格
+# ---------------------------------------------------------------------------
+
+
+def _stat(label: str, value: str, meta: str, color: str, icon: str) -> Dict[str, Any]:
+    """
+    一张紧凑统计卡。
+
+    版式照搬官方 ``autosignin``：图标 + 小号标签、加粗数字、灰色补充说明。
+    三行的字号与间距差是「看着精致」的关键，不是随手排的：
+    标签 .75rem/600、数字 1.25rem/700、小字 .72rem，行距 8px 与 4px
+    （这里用 Vuetify 的 text-caption / text-h6 / mb-1 / mt-1 等价表达）。
+    """
+    bottom: Dict[str, Any] = (
+        _text(meta, "text-caption text-medium-emphasis mt-1")
+        if meta
+        else {"component": "div", "props": {"class": "mt-1"}}
+    )
+    return {
+        "component": "VCard",
+        "props": {"variant": "tonal"},
+        "content": [
+            {
+                "component": "VCardText",
+                "props": {"class": "pa-3"},
+                "content": [
+                    {
+                        "component": "div",
+                        "props": {"class": "d-flex align-center ga-2 mb-1"},
+                        "content": [
+                            {
+                                "component": "VIcon",
+                                "props": {"size": "x-small", "color": color, "icon": icon},
+                            },
+                            _text(
+                                label,
+                                "text-caption font-weight-medium text-medium-emphasis",
+                            ),
+                        ],
+                    },
+                    _text(value, f"text-h6 font-weight-bold text-{color}"),
+                    bottom,
+                ],
+            }
+        ],
+    }
+
+
+def _stat_grid(stats: List[Tuple[str, str, str, str, str]]) -> Dict[str, Any]:
+    """
+    四宫格布局。窄屏两列（cols=6）、宽屏四列（md=3）。
+
+    :param stats: (label, value, meta, color, icon) 五元组列表
+    """
+    return _row([
+        _col([_stat(*stat)], cols=6, md=3)
+        for stat in stats
+    ])
+
+
+# ---------------------------------------------------------------------------
+# 表格：v3 必须用 VTable 手写 thead/tbody
+# ---------------------------------------------------------------------------
+
+
+def _table(headers: List[str], rows: List[List[str]], empty: str = "暂无数据") -> Dict[str, Any]:
+    """
+    构造一张表格。
+
+    **不能用 ``VDataTable`` 的 ``headers`` / ``items``**：那是 v2 风格，
+    v3 渲染器会静默忽略，页面表现为一张只有表头的空表。官方
+    ``mediadirwatcher`` 里有同样的踩坑注释。
+    """
+    ths = [
+        {"component": "th", "props": {"class": "text-left font-weight-bold"}, "text": h}
+        for h in headers
+    ]
+    body: List[dict] = []
+    for row in rows:
+        body.append({
+            "component": "tr",
+            "content": [
+                {"component": "td", "props": {"class": "text-body-2"}, "text": str(cell)}
+                for cell in row
+            ],
+        })
+    if not body:
+        body = [{
+            "component": "tr",
+            "content": [{
+                "component": "td",
+                "props": {"colspan": len(headers), "class": "text-medium-emphasis"},
+                "text": empty,
+            }],
+        }]
+    return {
+        "component": "VTable",
+        "props": {"density": "comfortable", "hover": True},
+        "content": [
+            {"component": "thead", "content": [{"component": "tr", "content": ths}]},
+            {"component": "tbody", "content": body},
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 格式化：与前端 report.js 同口径
+# ---------------------------------------------------------------------------
+
+
+def fmt_gb(value: Any) -> str:
+    """容量：大于等于 100 取整，否则保留一位小数。"""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    return f"{number:.0f}" if number >= 100 else f"{number:.1f}"
+
+
+def fmt_percent(value: Any) -> str:
+    """使用率，一位小数。"""
+    try:
+        return f"{float(value):.1f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def fmt_num(value: Any) -> str:
+    """整数千分位。"""
+    try:
+        return f"{int(value):,}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def group_by_disk(storages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    把目录级存储记录归并成盘级记录。
+
+    **必须按设备号 ``device`` 归并，不能按容量**：同型号硬盘容量完全一致，
+    按容量会把 3 块盘说成 2 块，用户会以为只有 2 块告急。这条与前端
+    ``report.js::groupByDisk`` 是同一套规则，改动必须同步。
+    """
+    if not storages:
+        return []
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for item in storages:
+        key = (
+            f"dev:{item.get('device')}"
+            if item.get("device")
+            else f"total:{item.get('total') or item.get('name') or ''}"
+        )
+        name = str(item.get("name") or "")
+        disk = name.split(" / ")[0] if " / " in name else name
+        directory = name.split(" / ", 1)[1] if " / " in name else name
+
+        record = grouped.setdefault(key, {
+            "disk": disk,
+            "total": item.get("total") or 0,
+            "percent": 0.0,
+            "free": item.get("free") or 0,
+            "low": False,
+            "dirs": [],
+        })
+        # 同盘取最高使用率、最小剩余，宁严勿松
+        record["percent"] = max(record["percent"], float(item.get("percent") or 0))
+        record["free"] = min(record["free"], item.get("free") or 0)
+        record["low"] = record["low"] or bool(item.get("low"))
+        if directory and directory not in record["dirs"]:
+            record["dirs"].append(directory)
+
+    return sorted(grouped.values(), key=lambda d: d["percent"], reverse=True)
+
+
+def data_is_incomplete(snapshot: Dict[str, Any]) -> bool:
+    """
+    数据是否明显不完整。
+
+    订阅、整理、下载三项同时为 0 且没有采集错误时判为不完整——这通常意味着
+    MoviePilot 的相应数据源读不到，而不是「库里真的一切正常」。
+    与前端 ``report.js::dataIsIncomplete`` 同口径。
+    """
+    if not snapshot:
+        return False
+    return (
+        (snapshot.get("subscribe_total") or 0) == 0
+        and (snapshot.get("transfer_recent") or 0) == 0
+        and (snapshot.get("download_recent") or 0) == 0
+        and not snapshot.get("errors")
+    )
+
+
+# ---------------------------------------------------------------------------
+# 详情页
+# ---------------------------------------------------------------------------
+
+
+def _action_button(
+    plugin_id: str,
+    text: str,
+    icon: str,
+    path: str,
+    params: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    声明式 API 按钮。
+
+    宿主的 JSON 渲染器支持 ``events.click`` 直接写一个 API 描述，
+    点击后由宿主代发请求（见官方 ``animeupscale::_action_button``）。
+    这比在 ``onclick`` 里手写内联 JS 可靠得多：不用拼字符串、不用担心
+    引号转义，也不用自己找 ``window.MoviePilotAPI``。
+    """
+    event: Dict[str, Any] = {"api": f"plugin/{plugin_id}{path}", "method": "post"}
+    if params is not None:
+        event["params"] = params
+    return {
+        "component": "VBtn",
+        "props": {"variant": "tonal", "prepend-icon": icon},
+        "text": text,
+        "events": {"click": event},
+    }
+
+
+def _empty_page(plugin_id: str, message: str, hint: str) -> List[dict]:
+    """
+    没有巡检记录时的页面。
+
+    直接给「怎么办」而不是只说「没有」：官方插件普遍只返回一句
+    「暂无数据」，用户看完还是不知道下一步该点什么。
+
+    这里只放一个按钮。**不放「刷新本页」**：JSON 模式没有 JS，宿主代发
+    一个 GET 请求回来后界面不会重新渲染，点了等于没反应——比没有按钮更糟。
+    正确的刷新方式是关掉弹窗再打开，所以文案照直说。
+    """
+    return [
+        _alert(message, "info", "还没有巡检记录", "mb-4"),
+        _text(hint, "text-body-2 text-medium-emphasis mb-4"),
+        _row([
+            _col([
+                _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
+            ], cols=12),
+        ]),
+    ]
+
+
+def build_page(
+    plugin_id: str,
+    report: Optional[Dict[str, Any]],
+    score: int,
+    status: str,
+    enabled: bool = True,
+) -> List[dict]:
+    """
+    构造详情页。
+
+    :param plugin_id: 插件实例 ID，用于拼 API 路径
+    :param report: ``Report.model_dump(mode="json")`` 的结果；None 表示尚无记录
+    :param score: 健康分
+    :param status: 健康分的文字标签
+    :param enabled: 插件是否启用
+    :return: Vuetify JSON 元素列表
+    """
+    if not enabled:
+        return [_alert("插件未启用，请先在设置中启用。", "warning", "未启用")]
+
+    if not report:
+        return _empty_page(
+            plugin_id,
+            "插件启用后会在设定时间自动巡检一次。",
+            "也可以点下面的「立即巡检」手动跑一次，约十几秒后关掉本页再重新打开即可看到结果。",
+        )
+
+    snapshot = report.get("snapshot") or {}
+    alerts: List[Dict[str, Any]] = report.get("alerts") or []
+    incomplete = data_is_incomplete(snapshot)
+    disks = group_by_disk(snapshot.get("storages") or [])
+    color = _score_color(score)
+
+    elements: List[dict] = []
+
+    # ---- 顶部四宫格统计 ----
+    missing = sum(1 for a in alerts if a.get("level") == "critical")
+    warn = sum(1 for a in alerts if a.get("level") == "warning")
+    elements.append(_stat_grid([
+        (
+            "健康分",
+            f"{score}",
+            status,
+            color,
+            "mdi-heart-pulse",
+        ),
+        (
+            "订阅",
+            f"{fmt_num(snapshot.get('subscribe_active') or 0)}/{fmt_num(snapshot.get('subscribe_total') or 0)}",
+            f"缺集 {fmt_num(snapshot.get('missing_episodes') or 0)} 集",
+            "info" if (snapshot.get("missing_episodes") or 0) == 0 else "warning",
+            "mdi-playlist-check",
+        ),
+        (
+            "近况整理",
+            f"{fmt_num(snapshot.get('transfer_recent') or 0)}",
+            f"成功率 {fmt_percent(snapshot['transfer_success_rate'])}%"
+            if snapshot.get("transfer_success_rate") is not None
+            else f"下载 {fmt_num(snapshot.get('download_recent') or 0)} 条",
+            "warning" if (snapshot.get("transfer_success_rate") or 100) < 80 else "success",
+            "mdi-swap-horizontal",
+        ),
+        (
+            "异常",
+            f"{len(alerts)}",
+            f"严重 {missing} · 注意 {warn}",
+            "error" if missing else ("warning" if warn else "success"),
+            "mdi-alert-circle-outline",
+        ),
+    ]))
+
+    # ---- 采集时间与数据可信度 ----
+    stamp = f"采集于 {snapshot.get('collected_at') or '—'}"
+    if snapshot.get("latest_transfer_at"):
+        stamp += f"，最近入库 {snapshot['latest_transfer_at']}"
+    elements.append(_text(stamp, "text-caption text-medium-emphasis mt-1 mb-3"))
+
+    if incomplete:
+        hint = (
+            "订阅、整理、下载三项均为 0，而最近入库时间较早，"
+            "本次结论可能建立在缺失数据上。"
+        )
+        if snapshot.get("idle_hours") is not None:
+            hint += f"距最近一次成功整理已 {round(snapshot['idle_hours'])} 小时。"
+        elements.append(_alert(hint, "warning", "本次数据可能不完整", "mb-3"))
+
+    if snapshot.get("errors"):
+        detail = "；".join(str(e) for e in snapshot["errors"][:4])
+        elements.append(_alert(detail, "error", "部分数据未能读取", "mb-3"))
+
+    # ---- AI 解读 ----
+    ai_text = (report.get("ai_summary") or "").strip()
+    if ai_text:
+        head, sep, rest = ai_text.partition("。")
+        headline = f"{head}。" if sep else head
+        elements.append({
+            "component": "VExpansionPanels",
+            "props": {"variant": "accordion", "class": "mb-3"},
+            "content": [{
+                "component": "VExpansionPanel",
+                "content": [
+                    {
+                        "component": "VExpansionPanelTitle",
+                        "content": [{
+                            "component": "div",
+                            "props": {"class": "d-flex align-center ga-2"},
+                            "content": [
+                                {
+                                    "component": "VChip",
+                                    "props": {"size": "x-small", "color": "primary",
+                                              "variant": "flat"},
+                                    "text": "AI",
+                                },
+                                _text(headline, "text-body-2"),
+                            ],
+                        }],
+                    },
+                    {
+                        "component": "VExpansionPanelText",
+                        "content": [_text(rest.strip() or headline, "text-body-2")],
+                    },
+                ],
+            }],
+        })
+
+    # ---- 异常明细 ----
+    elements.append(_section(f"异常 {len(alerts)} 项", [
+        _table(
+            ["级别", "异常", "说明"],
+            [
+                [
+                    _LEVEL_LABEL.get(str(a.get("level")), "提示"),
+                    str(a.get("title") or "—"),
+                    # detail 同时服务通知与详情页：通知无表格要带数字，
+                    # 这里已有「异常」列，detail 只作为补充说明保留
+                    str(a.get("detail") or "—").replace("\n", "；"),
+                ]
+                for a in alerts
+            ],
+            empty="本次巡检未发现异常",
+        ),
+    ]) if alerts else _alert("本次巡检未发现异常。", "success", "一切正常", "mt-4"))
+
+    # ---- 存储余量 ----
+    if disks:
+        rows = []
+        for disk in disks:
+            dirs = "、".join(disk["dirs"]) if disk["dirs"] else "—"
+            percent = disk["percent"]
+            # 「已越线」不能用固定阈值：采集时已按用户配置的
+            # storage_warn_percent 算好 low，这里直接沿用，
+            # 否则用户把阈值调成 85% 后页面标记会和异常判定对不上。
+            mark = "（已越线）" if disk.get("low") else ""
+            rows.append([
+                disk["disk"],
+                dirs,
+                f"{fmt_percent(percent)}%{mark}",
+                f"{fmt_gb(disk['free'])} / {fmt_gb(disk['total'])} GB",
+            ])
+        elements.append(_section(
+            f"存储余量（{len(disks)} 块盘）",
+            [_table(["磁盘", "目录", "使用率", "剩余 / 总量"], rows)],
+            hint="同一磁盘上的多个目录共享容量，已按磁盘归并。",
+        ))
+
+    # ---- 服务与连接 ----
+    servers = snapshot.get("mediaservers") or []
+    downloaders = snapshot.get("downloaders") or []
+    if servers or downloaders:
+        chips: List[dict] = []
+
+        def _chip(item: Dict[str, Any]) -> Dict[str, Any]:
+            ok = bool(item.get("ok"))
+            detail = item.get("detail") or ""
+            label = str(item.get("name") or "—")
+            if not ok and detail:
+                label += f"（{detail}）"
+            return {
+                "component": "VChip",
+                "props": {
+                    "size": "small",
+                    "variant": "tonal",
+                    "color": "success" if ok else "error",
+                    "prepend-icon": "mdi-check-circle" if ok else "mdi-close-circle",
+                    "class": "me-2 mb-1",
+                },
+                "text": label,
+            }
+
+        if servers:
+            chips.append(_text("媒体服务器", "text-caption text-medium-emphasis mb-1"))
+            chips.append({
+                "component": "div",
+                "props": {"class": "mb-2"},
+                "content": [_chip(s) for s in servers],
+            })
+        if downloaders:
+            chips.append(_text("下载器", "text-caption text-medium-emphasis mb-1"))
+            chips.append({
+                "component": "div",
+                "props": {"class": "mb-2"},
+                "content": [_chip(d) for d in downloaders],
+            })
+        elements.append(_section("服务与连接", chips))
+
+    # ---- 操作 ----
+    # 不放「刷新」按钮：JSON 模式没有 JS，宿主代发请求回来后界面不会重渲染，
+    # 点它等于没反应。刷新只能靠关掉弹窗再打开，文案里说清这一步。
+    elements.append({
+        "component": "div",
+        "props": {"class": "d-flex align-center ga-2 mt-6 flex-wrap"},
+        "content": [
+            _action_button(plugin_id, "立即巡检", "mdi-play", "/run"),
+            _text("巡检在后台执行，约十几秒后重新打开本页查看；只读取数据，不修改任何媒体文件",
+                  "text-caption text-medium-emphasis"),
+        ],
+    })
+
+    return elements
+
+
+# ---------------------------------------------------------------------------
+# 仪表盘
+# ---------------------------------------------------------------------------
+
+
+def build_dashboard(
+    report: Optional[Dict[str, Any]],
+    score: int,
+    status: str,
+    enabled: bool = True,
+) -> List[dict]:
+    """
+    构造仪表盘卡片内容。
+
+    仪表盘空间小，只放「分数 + 一行摘要 + 最严重的一条异常」，
+    不重复详情页的表格。
+    """
+    if not enabled:
+        return [_text("插件未启用", "text-caption text-medium-emphasis")]
+
+    if not report:
+        return [_text("尚无巡检记录", "text-caption text-medium-emphasis")]
+
+    snapshot = report.get("snapshot") or {}
+    alerts: List[Dict[str, Any]] = report.get("alerts") or []
+    color = _score_color(score)
+
+    elements: List[dict] = [
+        {
+            "component": "div",
+            "props": {"class": "d-flex align-center ga-3"},
+            "content": [
+                _text(f"{score}", f"text-h4 font-weight-bold text-{color}"),
+                {
+                    "component": "div",
+                    "content": [
+                        _text(status, "text-body-2 font-weight-medium"),
+                        _text(
+                            f"订阅 {fmt_num(snapshot.get('subscribe_active') or 0)} 个进行中"
+                            f" · 异常 {len(alerts)} 项",
+                            "text-caption text-medium-emphasis",
+                        ),
+                    ],
+                },
+            ],
+        }
+    ]
+
+    if alerts:
+        worst = alerts[0]
+        elements.append(
+            _alert(
+                str(worst.get("title") or ""),
+                _LEVEL_COLOR.get(str(worst.get("level")), "info"),
+                cls="mt-3",
+            )
+        )
+    else:
+        elements.append(_text("未发现异常", "text-caption text-success mt-2"))
+
+    if snapshot.get("collected_at"):
+        elements.append(
+            _text(f"采集于 {snapshot['collected_at']}",
+                  "text-caption text-medium-emphasis mt-2")
+        )
+
+    return elements
+
+
+# ---------------------------------------------------------------------------
+# 配置表单
+# ---------------------------------------------------------------------------
+
+
+def _switch(model: str, label: str, hint: str = "") -> Dict[str, Any]:
+    """一个开关。``hide-details`` 避免每个开关下方都占一行空白。"""
+    props: Dict[str, Any] = {"model": model, "label": label, "hide-details": not hint}
+    if hint:
+        props["messages"] = hint
+        props["persistent-hint"] = True
+    return {"component": "VSwitch", "props": props}
+
+
+def _number(model: str, label: str, hint: str = "") -> Dict[str, Any]:
+    """一个数字输入框。``type=number`` 与后端 ``_as_int`` 的容错互补。"""
+    props: Dict[str, Any] = {
+        "model": model,
+        "label": label,
+        "type": "number",
+        "variant": "outlined",
+        "density": "comfortable",
+    }
+    if hint:
+        props["messages"] = hint
+        props["persistent-hint"] = True
+    return {"component": "VTextField", "props": props}
+
+
+def _form_group(title: str, children: List[dict]) -> Dict[str, Any]:
+    """表单里的一个分组。"""
+    return _row([
+        _col([
+            _text(title, "text-subtitle-2 font-weight-bold text-primary mb-2 mt-2"),
+            *children,
+        ], cols=12),
+    ])
+
+
+def build_form() -> List[dict]:
+    """
+    构造设置表单。
+
+    字段必须与 ``DEFAULT_CONFIG`` 一一对应——漏一项，用户就再也改不了那一项，
+    而且界面上不会体现「少了个设置」，只会让人觉得「这插件就这样」。
+    ``test_page_compat.py`` 里有对应用例逐个核对。
+
+    分组顺序按「用户决策顺序」排：先决定开不开，再定节奏，然后阈值、
+    通知、AI——而不是按代码里的键名顺序。
+    """
+    return [
+        {
+            "component": "VForm",
+            "content": [
+                _form_group("基本", [
+                    _row([
+                        _col([_switch("enabled", "启用插件")], cols=12, md=4),
+                        _col([_switch("notify", "发送通知")], cols=12, md=4),
+                        _col([
+                            {
+                                "component": "VTextField",
+                                "props": {
+                                    "model": "cron",
+                                    "label": "巡检周期",
+                                    "placeholder": "0 9 * * *",
+                                    "variant": "outlined",
+                                    "density": "comfortable",
+                                    "messages": "cron 表达式，默认每天早上 9 点",
+                                    "persistent-hint": True,
+                                },
+                            }
+                        ], cols=12, md=4),
+                    ]),
+                ]),
+                _form_group("统计口径", [
+                    _row([
+                        _col([
+                            _number("window_hours", "统计窗口（小时）",
+                                    "整理成功率、下载量按此窗口统计")
+                        ], cols=12, md=4),
+                        _col([
+                            _number("stalled_days", "订阅停滞阈值（天）",
+                                    "超过该天数无更新即告警")
+                        ], cols=12, md=4),
+                        _col([
+                            _number("storage_warn_percent", "磁盘告警阈值（%）",
+                                    "使用率超过该值即告警")
+                        ], cols=12, md=4),
+                    ]),
+                ]),
+                _form_group("异常判定", [
+                    _row([
+                        _col([
+                            _number("idle_hours", "入库停滞阈值（小时）",
+                                    "填 0 关闭该检查")
+                        ], cols=12, md=4),
+                        _col([
+                            _number("repeat_failures", "反复失败次数",
+                                    "达到该次数升级为严重，填 0 关闭")
+                        ], cols=12, md=4),
+                        _col([
+                            _switch("warn_missing", "提示订阅缺集"),
+                            _switch("warn_service", "检查服务连通性",
+                                    "媒体服务器与下载器不可用时告警"),
+                        ], cols=12, md=4),
+                    ]),
+                    _row([
+                        _col([_switch("warn_storage", "检查磁盘余量",
+                                      "仅统计 MoviePilot 配置的本地目录")],
+                             cols=12, md=4),
+                    ]),
+                ]),
+                _form_group("通知推送", [
+                    _row([
+                        _col([_switch("only_when_abnormal", "仅异常时通知",
+                                      "全部正常时不发消息，减少打扰")], cols=12, md=4),
+                        _col([_switch("rich_text", "使用结构化通知",
+                                      "支持富文本的渠道显示为卡片，不支持时回退纯文本")],
+                             cols=12, md=4),
+                        _col([_switch("score_emoji", "标题显示状态图标",
+                                      "在通知标题前加 ✅ / ⚠️ / ❌")], cols=12, md=4),
+                    ]),
+                ]),
+                _form_group("AI 解读", [
+                    _row([
+                        _col([_switch("use_ai", "启用 AI 解读",
+                                      "需要系统已开启智能助手并配置模型；"
+                                      "不可用时自动回退为纯数据结论")],
+                             cols=12, md=8),
+                    ]),
+                ]),
+            ],
+        }
+    ]

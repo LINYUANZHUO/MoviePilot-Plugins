@@ -311,58 +311,77 @@ class TestRender:
 
 
 class TestPage:
-    """页面与配置契约（Vue 联邦模式）。"""
+    """页面与配置契约（Vuetify JSON 模式）。"""
 
     @staticmethod
     def _bare_plugin(config=None):
         """
         构造一个不做初始化的插件实例。
 
-        get_page / get_form 只读 self._config，不碰数据库与数据目录；
-        走 init_plugin 会去读 report.json，反而需要搭建一堆环境。
+        get_page / get_form / get_dashboard 只读 self._config 与 self._report，
+        不碰数据库与数据目录；走 init_plugin 会去读 report.json，
+        反而需要搭建一堆环境。
         """
         plugin = MediaButler.__new__(MediaButler)
         plugin._config = normalize_config(config)
+        # _enabled 由 init_plugin 从配置算出来，_bare_plugin 绕过了它，得自己同步
+        plugin._enabled = bool(plugin._config["enabled"])
         plugin._report = None
         return plugin
 
-    def test_page_is_empty_in_vue_mode(self):
-        """Vue 模式下 get_page 必须返回空列表，详情页交给远程组件。"""
-        assert self._bare_plugin({"enabled": True}).get_page() == []
-
-    def test_form_returns_empty_schema_with_model(self):
+    def test_page_has_content_in_json_mode(self):
         """
-        Vue 模式下 get_form 必须返回「空 schema + 默认 model」。
+        JSON 模式下 get_page 必须返回非空元素。
 
-        空 schema 是宿主加载联邦 './Config' 组件的开关；
-        model 必须完整，否则设置弹窗拿不到值只能显示内置默认值。
+        0.0.7~0.0.11 是 Vue 模式，那时这里必须返回空列表（详情页在远程组件里）。
+        0.1.0 改回 JSON 后若还留着空列表，详情弹窗就是一片空白。
+        """
+        page = self._bare_plugin({"enabled": True}).get_page()
+        assert page, "JSON 模式下 get_page 返回空列表会让详情页空白"
+        assert all("component" in node for node in page)
+
+    def test_page_shows_disabled_hint_when_off(self):
+        """未启用时不能给空页，要提示去设置里开。"""
+        page = self._bare_plugin({"enabled": False}).get_page()
+        assert page
+        text = " ".join(
+            str(node.get("props", {}).get(k, ""))
+            for node in page for k in ("text", "title")
+        )
+        assert "未启用" in text
+
+    def test_form_returns_schema_with_model(self):
+        """
+        JSON 模式下 get_form 必须返回真实 schema 与完整 model。
+
+        0.0.7~0.0.11 时返回 `([], 配置)`——空 schema 是宿主加载联邦
+        './Config' 的开关。现在没有联邦组件了，空 schema 只会让设置弹窗
+        变成一片空白。
         """
         schema, model = self._bare_plugin({"enabled": True, "cron": "0 6 * * *"}).get_form()
-        assert schema == []
+        assert schema, "JSON 模式下 schema 不能为空"
         assert model["cron"] == "0 6 * * *", "model 必须是用户已保存的配置，不是默认值"
-        assert "enabled" in model
+        assert set(DEFAULT_CONFIG) <= set(model), "model 缺键会让保存时该键回退成 None"
 
     def test_default_config_has_all_keys(self):
         """默认配置必须覆盖所有判定相关的开关。"""
         for key in ("enabled", "notify", "cron", "use_ai", "warn_storage", "storage_warn_percent"):
             assert key in DEFAULT_CONFIG
 
-    def test_dashboard_elements_are_empty_in_vue_mode(self):
+    def test_dashboard_elements_are_populated(self):
         """
-        Vue 模式下仪表盘的 elements 必须为空。
+        仪表盘 elements 必须有内容。
 
         宿主前端 DashboardElement.vue 只在 render_mode 为 vuetify 时渲染
-        elements；为 vue 时改为 loadRemoteComponent(id, 'Dashboard')，
-        elements 一个都不读。返回非空列表会让人误以为改后端能改卡片。
+        elements；0.0.7~0.0.11 的 Vue 模式里它改去 loadRemoteComponent，
+        elements 一个都不读，所以当时必须返回空列表。现在反过来：必须非空。
         """
         plugin = self._bare_plugin({"enabled": True})
         cols, attrs, elements = plugin.get_dashboard("main")
         assert isinstance(cols, dict) and "cols" in cols, "布局列数仍要给出"
-        assert isinstance(attrs, dict), "attrs 会被透传给远程组件，不能省"
-        assert elements == [], (
-            "Vue 模式下 get_dashboard 的 elements 不会被渲染，"
-            "卡片内容在 frontend/src/components/Dashboard.vue"
-        )
+        assert isinstance(attrs, dict), "attrs 是卡片外壳的来源，不能省"
+        assert elements, "JSON 模式下 elements 为空会让卡片显示成空白"
+        assert all("component" in node for node in elements)
 
     def test_dashboard_attrs_carry_title_for_host(self):
         """标题与刷新间隔通过 attrs 交给宿主，卡片外壳由宿主绘制。"""

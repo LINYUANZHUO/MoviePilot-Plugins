@@ -151,6 +151,24 @@ def plugin(plugin_cls: type) -> Any:
     return inst
 
 
+def _walk_json(node: Any):
+    """
+    深度遍历 Vuetify JSON 树，逐个产出带 ``component`` 的节点。
+
+    只沿 ``content`` 走，不碰 ``props`` / ``events``——那里的 dict 是组件
+    参数（如 ``events.click`` 的 API 描述），不是待渲染的节点。
+    """
+    if isinstance(node, list):
+        for item in node:
+            yield from _walk_json(item)
+        return
+    if not isinstance(node, dict):
+        return
+    if "component" in node:
+        yield node
+    yield from _walk_json(node.get("content") or [])
+
+
 # --------------------------------------------------------------- 继承与实例化
 def test_inherits_real_host_base(plugin_cls: type) -> None:
     """插件必须继承宿主真实基类，且实现全部抽象方法。"""
@@ -176,7 +194,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
     assert plugin.plugin_name == "影库体检"
-    assert plugin_cls.plugin_version == "0.0.11"
+    assert plugin_cls.plugin_version == "0.1.0"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert plugin_cls.plugin_icon.endswith(".png")
@@ -199,64 +217,57 @@ def test_command_declaration(plugin_cls: type) -> None:
 
 def test_render_mode(plugin_cls: type) -> None:
     """
-    使用 Vue 联邦渲染模式，且产物目录必须真实存在。
+    使用宿主默认的 Vuetify JSON 渲染模式。
 
-    这条断言比「字符串对得上」更重要：声明了 vue 却漏提交 dist/assets，
-    宿主会拿到一个 404 的 remoteEntry.js，界面表现为空白页而不是报错。
+    0.1.0 起不再声明 vue：``frontend/`` 与 ``dist/`` 已删除，写 vue 会让
+    宿主去加载一个不存在的联邦入口，三个界面全白，只打一行 console.error。
+    这条断言是「架构回退是否彻底」的唯一守卫——只删产物而忘了改模式，
+    或者只改模式而忘了删产物，都会在这里失败。
     """
-    assert plugin_cls.get_render_mode() == ("vue", "dist/assets")
+    assert plugin_cls.get_render_mode() == ("vuetify", "dist/assets")
+
     plugin_dir = Path(inspect.getfile(plugin_cls)).resolve().parent
-    remote_entry = plugin_dir / "dist" / "assets" / "remoteEntry.js"
-    assert remote_entry.is_file(), f"缺少联邦入口：{remote_entry}"
+    assert not (plugin_dir / "dist").exists(), "JSON 模式不应残留构建产物"
+    assert not (plugin_dir / "frontend").exists(), "JSON 模式不应残留前端工程"
 
 
-def test_remote_entry_exposes_all_three_surfaces(plugin_cls: type) -> None:
+def test_json_mode_page_is_populated(plugin: Any) -> None:
     """
-    联邦入口必须同时暴露 ./Page、./Config、./Dashboard。
+    JSON 模式下 get_page 必须返回真实的 Vuetify JSON 元素。
 
-    这三条不是可选项。宿主前端在 render_mode 为 vue 时，分别在这三处
-    调用 loadRemoteComponent(id, 'Page' | 'Config' | 'Dashboard')：
-
-    - ``PluginDataDialog.vue``    → ./Page      缺了详情页空白
-    - ``PluginConfigDialog.vue``  → ./Config    缺了设置弹窗空白
-    - ``DashboardElement.vue``    → ./Dashboard 缺了首页卡片空白
-
-    三处失败都只打一行 console.error，界面表现为局部空白，肉眼极难归因。
+    宿主看到 vuetify 模式就把这份 JSON 交给 PageRender 渲染；返回空列表
+    的结果是弹窗里一片空白，而且没有任何报错。
     """
-    plugin_dir = Path(inspect.getfile(plugin_cls)).resolve().parent
-    entry = (plugin_dir / "dist" / "assets" / "remoteEntry.js").read_text(encoding="utf-8")
-    for name in ("./Page", "./Config", "./Dashboard"):
-        assert name in entry, (
-            f"remoteEntry.js 未暴露 {name}；"
-            "Vue 模式下宿主会按该名加载组件，缺了对应界面就是空白"
-        )
+    page = plugin.get_page()
+    assert isinstance(page, list) and page, "JSON 模式下 get_page 不能为空"
+    for node in page:
+        assert isinstance(node, dict) and "component" in node, f"节点缺 component：{node}"
+    # 整棵树要能被 JSON 编码，否则宿主返回时会 500
+    json.dumps(page, ensure_ascii=False)
 
 
-def test_vue_mode_returns_empty_page(plugin_cls: type) -> None:
+def test_json_mode_form_returns_real_schema(plugin: Any) -> None:
     """
-    Vue 模式下 get_page 必须返回空列表。
+    JSON 模式下 get_form 必须返回真实 schema 与完整 model。
 
-    宿主看到 vue 模式就不再渲染 JSON 页面；若这里仍返回 Vuetify JSON，
-    两套界面会同时存在，用户看到的是跟随主题错乱的双份内容。
-    """
-    plugin = plugin_cls()
-    plugin.init_plugin({"enabled": True})
-    assert plugin.get_page() == []
-
-
-def test_vue_mode_form_returns_empty_schema(plugin: Any) -> None:
-    """
-    Vue 模式下 get_form 必须返回「空 schema + 默认 model」。
-
-    这是官方规范里明确写的契约：schema 为空列表时宿主才会去加载联邦的
-    './Config' 组件。返回非空 schema 会被当成 JSON 表单渲染，
-    而 Vue 模式的插件通常没写完整 JSON 表单，设置页就会残缺。
+    0.0.7~0.0.11 时这里是「空 schema + 默认 model」——空 schema 是宿主加载
+    联邦 './Config' 的开关。现在没有联邦组件，空 schema 只会让设置弹窗
+    变成一片空白。
     """
     schema, model = plugin.get_form()
-    assert schema == [], "Vue 模式下必须返回空 schema，否则宿主不会加载 Config 组件"
+    assert isinstance(schema, list) and schema, "JSON 模式下 schema 不能为空"
     assert isinstance(model, dict) and model, "默认配置模型不能为空"
-    # 关键配置键必须都在，否则设置弹窗拿不到值
-    assert {"enabled", "cron", "window_hours", "storage_warn_percent"} <= set(model)
+
+    # model 会被序列化后交给前端，必须可序列化
+    json.dumps(model, ensure_ascii=False)
+
+    # 每个配置键都必须有对应控件，否则那一项用户永远改不了
+    bound = {
+        node["props"]["model"]
+        for node in _walk_json(schema)
+        if isinstance(node.get("props"), dict) and "model" in node["props"]
+    }
+    assert set(model) <= bound, f"这些配置项没有控件：{sorted(set(model) - bound)}"
 
 
 def test_api_declarations(plugin: Any) -> None:
@@ -274,22 +285,23 @@ def test_api_declarations(plugin: Any) -> None:
 # -------------------------------------------------------------- 配置表单与落库
 def test_form_structure(plugin: Any) -> None:
     """
-    Vue 模式下配置表单必须返回「空 schema + 完整默认 model」。
+    配置表单必须覆盖全部配置项，且 model 完整可序列化。
 
-    宿主的判定逻辑是：schema 为空列表时，改用联邦方式加载本插件暴露的
-    './Config' 组件渲染设置弹窗；schema 非空才当 JSON 表单处理。
-    所以这里断言的不是表单结构，而是这个「交给前端」的信号是否成立，
-    以及 model 是否足够完整供组件回填。
+    JSON 模式下宿主直接把这份 schema 交给 Vuetify 渲染，字段漏一项就等于
+    那一项在界面上不存在——用户只会以为插件不支持这个设置，不会去报告 bug。
     """
     form, default_config = plugin.get_form()
-    assert form == [], "Vue 模式下 get_form 必须返回空 schema，否则宿主不加载 Config 组件"
+    assert isinstance(form, list) and form, "schema 不能为空"
     assert isinstance(default_config, dict) and default_config
 
     # model 会被序列化后传给前端，必须可序列化
     json.dumps(default_config, ensure_ascii=False)
 
-    # 设置组件要能拿到全部配置项，缺键就只能显示组件内置默认值
-    for key in ("enabled", "notify", "cron", "window_hours", "storage_warn_percent", "use_ai"):
+    # 设置表单要能覆盖全部配置项，缺键就只能显示默认值、改不了
+    for key in ("enabled", "notify", "cron", "window_hours", "storage_warn_percent",
+                "use_ai", "stalled_days", "idle_hours", "repeat_failures",
+                "warn_missing", "warn_service", "warn_storage",
+                "only_when_abnormal", "rich_text", "score_emoji"):
         assert key in default_config, f"配置模型缺键：{key}"
 
 
@@ -341,30 +353,23 @@ def test_invalid_number_config_falls_back(plugin: Any) -> None:
 # ------------------------------------------------------------ 页面与仪表盘渲染
 def test_detail_page(plugin: Any) -> None:
     """
-    Vue 模式下详情页 JSON 必须为空，且联邦产物真的存在。
+    JSON 模式下详情页必须有内容，且整棵树可 JSON 编码。
 
-    宿主看到 vue 模式就不再渲染 get_page()；如果这里还返回内容，
-    旧 JSON 与 Vue 页面会同时存在，用户看到重复或主题错乱的内容。
-    同时顺手验证 remoteEntry.js 在位——产物缺失时宿主只会显示空白。
+    宿主看到 vuetify 模式就把 get_page() 的返回值交给 PageRender 渲染。
+    返回空列表的结果是弹窗空白，没有报错、没有日志，只能靠用户反馈发现。
     """
     page = plugin.get_page()
-    assert page == [], "Vue 模式下 get_page 必须返回空列表"
-
-    dist_path = plugin.get_render_mode()[1]
-    plugin_dir = Path(inspect.getfile(type(plugin))).resolve().parent
-    assert (plugin_dir / dist_path / "remoteEntry.js").is_file(), (
-        f"{dist_path}/remoteEntry.js 不存在，宿主会加载出一片空白"
-    )
+    assert isinstance(page, list) and page, "JSON 模式下 get_page 不能为空"
+    json.dumps(page, ensure_ascii=False)
 
 
 def test_dashboard(plugin: Any) -> None:
     """
     宿主签名是 get_dashboard(key, **kwargs)，必须返回三元组。
 
-    Vue 模式下 body（elements）允许且应当为空：宿主前端
-    DashboardElement.vue 只在 render_mode 为 vuetify 时渲染 elements，
-    为 vue 时改为加载暴露的 ./Dashboard。断言方向因此相反——
-    非空反而说明后端还留着一份不会生效的 JSON。
+    JSON 模式下 elements 会被 DashboardElement.vue 真正渲染，因此这里
+    断言它是非空列表——0.0.7~0.0.11 的 Vue 模式要求恰好相反（必须为空，
+    否则就是一份永不生效的 JSON），方向别搞反。
     """
     meta = plugin.get_dashboard_meta()
     assert isinstance(meta, list) and meta
@@ -375,8 +380,9 @@ def test_dashboard(plugin: Any) -> None:
     col, glob, body = result
     assert isinstance(col, dict) and "cols" in col
     assert isinstance(glob, dict)
-    assert isinstance(body, list)
-    assert body == [], "Vue 模式下 elements 不被渲染，卡片由 ./Dashboard 组件绘制"
+    assert isinstance(body, list) and body, "JSON 模式下 elements 不能为空"
+    for node in body:
+        assert isinstance(node, dict) and "component" in node, f"节点缺 component：{node}"
     json.dumps([col, glob, body], ensure_ascii=False)
 
 

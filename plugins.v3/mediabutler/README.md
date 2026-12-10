@@ -45,37 +45,56 @@ MoviePilot 本身会把下载、整理、订阅跑完，但**出问题时它不�
 详情页是一个**决策页**，不是浏览页。打开它只想回答一个问题——现在要不要动手。
 所以首屏只放「多少分、几件事要做」，说明性内容一律降级。
 
-界面用 **Vue 联邦组件**渲染（`get_render_mode()` 返回 `("vue", "dist/assets")`），
-是一个真正的 Vue 3 + Vuetify 组件，样式全部限定在 `.mb-root` 作用域内。
-这意味着插件可以有自己的排版、字体与配色，不再受宿主 Vuetify JSON 组件白名单限制。
+界面走宿主默认的 **Vuetify JSON 渲染**（`get_render_mode()` 返回
+`("vuetify", "dist/assets")`），整个界面是 `page.py` 里拼出来的一棵 dict 树，
+零构建依赖：没有 `npm install`，没有产物要提交，也没有样式隔离要维护。
 
-版式是一组非对称双栏：
+> 0.0.7~0.0.11 用过 Vue 联邦组件（`.vue` 单文件组件 + Module Federation），
+> 0.1.0 改回 JSON 模式。理由是这套界面本质上是「读一份快照、画几个数字与表格」，
+> 用 Vue 换来的是构建工具链、CSS 隔离、明暗主题判据三套需要自己维护的机制，
+> 收益与成本不成比例。官方仓库里复杂如统计卡的 `seedstats`、多步表单的
+> `certmanager`，同样用 JSON 做得出来。
 
-- **左侧一条 0-100 竖向刻度尺**，指针标出健康分在量程上的位置，60 分处有一条更粗的基线。
-  这是整个页面唯一的「图形」元素，也是刻意保留的记忆点：分数不只是一个数字，
-  而是「指针停在哪儿」。窄屏下刻度尺自动横置到分数上方。
-- **右侧内容列**按「结论 → 事实 → 异常 → 存储 → 服务」排列
-- **异常**一条一个折叠项，展开看明细；标题就是结论
-- **存储余量**按磁盘归并成表格，标出告警阈值与是否越线
-- **服务与连接**压成一行 Chip，不单独占卡片
+版式自顶向下：
 
-AI 解读默认折叠，标题只承载第一句结论。数据不完整时，结论卡不再逐项铺开
-三行全 0 的参考值——那会让用户以为「我的库里真的什么都没有」。
+- **四宫格统计卡**：健康分、订阅（进行中/总数）、近况整理、异常项数。
+  每张卡是「小图标 + 小号标签 + 加粗数字 + 灰色补充说明」，三行字号差是
+  看着精致的关键（标签 `.75rem`/600、数字 `1.25rem`/700、小字 `.72rem`）。
+- **采集时间**，以及数据不完整、采集错误两类警示（有才显示）
+- **AI 解读**折叠面板，标题只承载第一句结论
+- **异常表**：级别 / 异常 / 说明三列
+- **存储余量表**：按磁盘归并，标出是否越线
+- **服务与连接**：一行 Chip，不单独占卡片
+- **操作按钮**：立即巡检、刷新本页
 
-页面上每个数字只出现一次。磁盘告警的正文在通知里要带具体数字（通知没有表格），
-但页面下方「存储余量」表格的三列就是同样的盘名、使用率、剩余/总量，
-所以页面渲染时把这条明细换成「见下方表格」的指路语，不重复念一遍。
+AI 解读默认折叠。数据不完整时，结论卡不逐项铺开三行全 0 的参考值——
+那会让用户以为「我的库里真的什么都没有」。
 
-仪表盘卡片同样是 Vue 联邦组件（暴露为 `./Dashboard`）。这一点容易搞错：
-声明 `get_render_mode() -> ("vue", ...)` 之后，宿主前端
-`DashboardElement.vue` 只在 `render_mode` 为 `vuetify` 时渲染
-`get_dashboard()` 返回的元素，为 `vue` 时改为加载 `./Dashboard` 组件，
-**`elements` 一个都不读**。所以卡片里显示什么，只取决于
-`frontend/src/components/Dashboard.vue`；后端 `get_dashboard()` 只负责
-给出布局列数与 `attrs`（标题、刷新间隔）。
+页面上每个数字只出现一次。「已越线」标记跟着采集器算好的 `low` 字段走，
+不写死 90% 阈值——阈值可配（`storage_warn_percent`），写死的话用户改成 85%
+之后，异常表说「磁盘告急」而存储表不标越线，两处会对不上。
 
-卡片只放三件事：分数、一句话状态、最严重的一条异常，外加「另有 N 项」
-的文字提示。首页可能并排十几个插件卡片，放多了会变成第二个详情页。
+仪表盘卡片也只放三件事：分数、一句话状态、最严重的一条异常。首页可能并排
+十几个插件卡片，放多了会变成第二个详情页。
+
+几点 JSON 模式特有的约束，改界面时务必守住：
+
+- **没有响应式**。所有内容在 `get_page()` 被调用那一刻算好，宿主渲染完就是静态的。
+  所以「立即巡检」是异步动作：接口立刻返回，页面需要重新打开才看到新结果，
+  按钮文案也照实这么写。
+- **表格必须用 `VTable` + 手写 `thead`/`tbody`/`th`/`td`**。
+  `VDataTable` 的 `headers` / `items` 是 v2 写法，v3 渲染器会**静默忽略**，
+  页面表现为「有表头、没内容」——用户以为数据丢了，其实只是没渲染。
+- **按钮用声明式 API 事件**：`events.click = {api, method, params}`，由宿主代发
+  请求。比在 `onclick` 里拼内联 JS 字符串可靠得多，不用管引号转义，也不用自己
+  去找 `window.MoviePilotAPI`。
+- **只用官方 v3 插件里真实出现过的组件**。JSON 模式没有编译期检查，写了未注册的
+  组件名不会报错，只会渲染成空白。`VProgressLinear` 在官方 v3 插件里零使用，
+  是否注册无法验证，所以进度一律用 VAlert + 文字或 VChip 表达。
+- **主题跟随不需要自己写**。宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，
+  用 `text-medium-emphasis` 这类工具类、或 `color="error"` 这类语义色即自动跟随。
+  这也正是 Vue 版费力解决的明暗问题从根上消失的原因：不自己造一层主题，就没有
+  去猜宿主主题名这件事。
 
 ### 3. 聊天里直接问
 
@@ -188,123 +207,61 @@ pytest MyPlugins/tests/v3/mediabutler
 | 层级 | 手段 | 覆盖 |
 | --- | --- | --- |
 | 静态 | `verify_contract.py` 用 AST 解析宿主源码 | 导入符号、抽象方法、方法签名、快照字段是否真存在 |
-| 单元 | 桩实现宿主 SDK | 判定阈值、健康分边界、时间解析（含时区）、分页容错、配置归一化、序列化往返、通知策略、前端产物与样式作用域 |
-| 宿主级 | 放进 MoviePilot 测试树，复用其 `conftest.py` 装配 | 真实基类实例化、配置落库回读、渲染模式与产物、仪表盘渲染、Agent 工具注册、端到端巡检、真实数据触发告警 |
+| 单元 | 桩实现宿主 SDK | 判定阈值、健康分边界、时间解析（含时区）、分页容错、配置归一化、序列化往返、通知策略、JSON 组件白名单与表单字段覆盖 |
+| 宿主级 | 放进 MoviePilot 测试树，复用其 `conftest.py` 装配 | 真实基类实例化、配置落库回读、渲染模式与产物清理、仪表盘渲染、Agent 工具注册、端到端巡检、真实数据触发告警 |
 
 宿主级验证需要真实宿主环境，插件仓库本身不包含。做法是把
 `tests/host/test_host_contract.py` 放到 MoviePilot 仓库
 `tests/integration/plugin/` 下，连同 `tests/host/host_annotation_shim.py` 一起运行——
 它通过相对路径找到 `MyPlugins/` 加载插件源码，不复制代码，也不污染宿主源码树。
 
-### 前端（Vue 联邦）
+### 界面（Vuetify JSON）
 
-界面源码在 `frontend/`，产物必须提交到插件根目录的 `dist/assets/`。
-宿主按 `get_render_mode()` 返回的相对路径去找 `remoteEntry.js`，
-放在 `frontend/dist` 下会 404，表现为界面一片空白。
+界面不在单独的前端工程里，就在 `page.py`：
 
-构建工具链按 MoviePilot《前端远程模块开发指南》第 4 节，用
-`@module-federation/vite`（**不是** `@originjs/vite-plugin-federation`）。
-两者有三个不能混的差异，写错全都是静默失败：
-
-| 项目 | 本项目（官方文档写法） | 旧 OriginJS 写法 |
+| 函数 | 对应界面 | 由谁渲染 |
 | --- | --- | --- |
-| 包名 | `@module-federation/vite` | `@originjs/vite-plugin-federation` |
-| `filename` | `'assets/remoteEntry.js'` | `'remoteEntry.js'`（基准目录不同，落盘位置一个在 `dist/assets`、一个在 `dist` 根） |
-| `shared` 不打包副本 | `import: false` | `generate: false` |
+| `build_form()` | 设置弹窗 | `PluginConfigDialog.vue` |
+| `build_page()` | 详情弹窗 | `PluginDataDialog.vue` |
+| `build_dashboard()` | 首页卡片 | `DashboardElement.vue` |
 
-传错字段不会报错，会被静默忽略——插件于是自己打一份 Vue 进去，页面里出现
-两个 Vue 实例，响应式失效而界面看着完全正常。`TestFederationToolchain`
-那组测试就是为了守住这些，别再改回去。
+改界面就是改这几个函数返回的 dict 树。**没有构建步骤**——改完直接重载插件即可，
+不需要 `npm install`，不需要提交产物，也不会有「产物忘了重新构建」这种问题
+（这正是 Vue 模式最难排查的一类故障：源码改了、产物没变、界面照旧）。
 
-```bash
-cd plugins.v3/mediabutler/frontend
+几条必须守住的约束：
 
-npm install          # 首次
-npm run build        # 产出到 ../dist，必须提交
-npm run dev          # 本地验收：http://localhost:5183/preview.html
-```
+- **表格用 `VTable` 手写 `thead`/`tbody`/`th`/`td`，不要用 `VDataTable`**。
+  后者的 `headers` / `items` 是 v2 写法，v3 渲染器**静默忽略**，页面表现为
+  「有表头、没内容」——数据在，只是没渲染。官方 `mediadirwatcher` 里有同样的
+  踩坑注释。守卫：`test_table_is_handwritten_not_datatable`、
+  `test_table_has_no_v2_props`。
+- **按钮用 `events.click = {api, method}` 声明，不要写 `onclick` 字符串**。
+  宿主会代发请求，省掉拼引号、转义、自己找 `window.MoviePilotAPI` 三件事。
+  路径格式是 `plugin/<PluginClassName>/<path>`，写死别名字符串的话改类名后 404。
+  守卫：`test_button_click_is_declarative`、`test_api_path_uses_own_plugin_id`、
+  `test_no_inline_onclick_string`。
+- **组件必须在白名单内**。JSON 模式没有编译期检查，写出未注册的组件名不会报错，
+  只会渲染成一块空白。`test_page_compat.py` 里的 `ALLOWED_COMPONENTS` 只收
+  官方 v3 插件里真实出现过的组件，`FORBIDDEN_COMPONENTS` 明确列出不能用的
+  （`VDataTable`、`VDataTableServer`、`VProgressLinear`）。
+- **主题跟随不要自己写**。宿主把 JSON 树渲染在自己的 Vuetify 上下文里，
+  用 `text-medium-emphasis` / `text-caption` 这类工具类和 `color="error"`
+  这类语义色就自动跟随明暗。自己造一套主题变量反而会造出 Vue 版当年那个
+  「猜宿主主题名叫什么」的问题。
+- **`get_form()` 必须返回非空 schema**。空 schema 是宿主加载 Vue 联邦
+  `./Config` 的开关；现在没有联邦组件了，返回空 schema 只会让设置弹窗一片空白。
+- **`get_dashboard()` 的 `elements` 必须非空**，理由对称：JSON 模式下它会被
+  真正渲染，Vue 模式下才要求为空。方向别搞反。
+- **不要用 `VCronField` 这类宿主私有控件**。它们是否在 JSON 渲染器的组件表里
+  无法验证，失效是静默的。用 `VTextField` 加提示文字更稳。
 
-`@module-federation/vite` 构建出的 `remoteEntry.js` 会引用 `dist/assets` 下
-多个运行时分块（`index-*`、`hostInit-*`、`vite-preload-helper-*`、
-`_virtual_mf-*` 等），所以**整个 `dist/assets` 目录必须完整提交**，
-不能像 OriginJS 那样只挑几个文件名。当前产物 19 个文件，少一个都可能在
-运行时才报错。
+表单字段与 `DEFAULT_CONFIG` 必须一一对应。漏一项的后果不是报错，而是那一项
+永远改不了——用户在设置里找不到，只会以为插件不支持这个设置。
+守卫：`TestFormCoversAllFields` 五项，逐个核对缺失、多余、数字输入类型、
+开关类型与 model 是否带上用户真实配置。
 
-本地验收页可以切换四种状态（正常 / 空 / 错误 / 加载）、明暗主题，
-以及三个组件（`?view=page|config|dashboard`）。加 `?debug=1` 会显示实测的横向溢出与指针位置，
-不用靠肉眼判断布局。窄屏用 `preview-frame.html?w=390` 套 iframe 看——
-Chrome 的 `--window-size` 最小约 500px，直接截不出真实的手机视口。
-
-几条容易踩的坑：
-
-- **`./Page`、`./Config`、`./Dashboard` 三个 expose 缺一个，对应界面就是空白**。
-  宿主在这三处分别调用 `loadRemoteComponent(id, 'Page' | 'Config' | 'Dashboard')`：
-  `PluginDataDialog.vue` 管详情页、`PluginConfigDialog.vue` 管设置弹窗、
-  `DashboardElement.vue` 管首页卡片。三处失败都只打一行 `console.error`，
-  不报错也不崩溃，界面表现为局部空白，肉眼极难归因。
-  `test_page_compat.py` 与宿主契约测试都会检查 `remoteEntry.js` 里这三个名字。
-- **`shared` 里的 `vue` / `vuetify` / `vuetify/styles` 必须 `import: false`**
-  （OriginJS 时代叫 `generate: false`，两个包不通用）。
-  让插件自己打包一份 Vue 会出现两个实例，响应式静默失效、界面看起来却正常。
-- **产物 CSS 里不能出现「主体是 `.v-*` / `.mdi-*`」的规则**。
-  插件页面嵌在宿主里，这些选择器会把整个 MoviePilot 改成另一副样子。
-  但判据要看**选择器实际作用的目标**，不能只看「出现过 `.v-`」——
-  这里出过一次真实事故：早期的过滤写成 `selector.includes('.v-')`，把
-  暗色变量覆盖整条删了，暗色模式下插件仍是亮色底，白纸贴在黑界面上。
-  构建不报错，产物里只是静静少一段。
-  现在 `test_dark_theme_variables_survive_build` 会直接查产物里暗色底是否还在。
-- **绝对不要用 `.v-theme--dark` 这个类。宿主根本没有它。**
-  这条是 0.0.10 修复失败的真根因，代价最高，务必先记住再写样式。
-
-  事实：MoviePilot 前端的 Vuetify 只定义两套主题，名为 `plain` 与 `glass`
-  （`src/plugins/vuetify/theme.ts`：`defaultTheme: 'plain'`，
-  `themes: { glass, plain }`）。明暗切换**不换主题名**，而是把主题对象的
-  `dark` 布尔值改掉（`src/utils/themePalette.ts`：`theme.dark = palette.dark`）。
-  所以 DOM 上的类名永远是 `.v-theme--plain`（或 `--glass`），
-  `.v-theme--dark` 从头到尾不存在。写成 `.v-theme--dark .mb-root` 的规则
-  是真机上永不适用的死代码，不报错、不警告。
-
-  正确的判据只有主题对象的 `dark` 字段，与主题叫什么无关：
-
-  ```js
-  const theme = useTheme()               // 必须在 setup 内调用
-  const isDark = computed(() => theme?.global?.current?.value?.dark === true)
-  ```
-
-  读到后自己在根节点挂一个类，样式用**同元素选择器**：
-
-  ```html
-  <div class="mb-root" :class="{ 'mb-dark': isDark }">
-  ```
-
-  ```css
-  .mb-root.mb-dark { --mb-bg: #14130f; /* ... */ }
-  ```
-
-  同元素选择器不依赖祖先链，所以设置弹窗被 `VDialog` teleport 到 `body`
-  之下、脱离主题子树也不影响。
-
-  也不要写 `theme.global.name === 'dark'`——宿主主题名是 plain/glass，
-  这个判断恒为 false，同样静默失效。
-
-  **本地预览必须与宿主同名**。预览原本自建 `light` / `dark` 两套主题，
-  于是 `.v-theme--dark` 在预览里完美命中、截图全绿，装到宿主全错。
-  预览的意义在于复现真机，配置一旦与宿主不同，它能"证明"任何错误实现是对的。
-  现在 `preview.js` 的主题名就是 `plain` / `glass`，明暗只改 `dark` 字段，
-  并且连 `colors` 一起换（只翻 `dark` 会让 VCard 留白底而插件文字已转浅色）。
-
-  守门员是 `TestNoFakeThemeClass` 四项：源码里不许出现 `.v-theme--dark` 选择器、
-  `tokens.css` 里 `--mb-bg` 的入口必须恰好是 `.mb-root` 与 `.mb-root.mb-dark` 两条、
-  产物里不许出现 `v-theme--dark`、三个组件必须从主题对象而非主题名推导明暗。
-- **`get_form()` 必须返回 `[], 当前配置`**。空 schema 是宿主加载 `./Config`
-  组件的开关；返回非空 schema 会被当成 JSON 表单，而 Vue 模式下的插件并没有写
-  JSON 表单，设置页会残缺。
-- **`get_page()` 必须返回 `[]`，`get_dashboard()` 的 `elements` 也必须返回 `[]`**。
-  宿主看到 vue 模式就不再渲染它们，返回内容只会造成双份界面或让人误以为改后端能改界面。
-- **不要用 `VCronField` 这类宿主私有控件**。它们只在宿主 JSON 表单渲染器里注册，
-  组件级联邦加载时能否用无法验证，失效是静默的。用 `VTextField` + 预设标签更稳。
-
-当前共 481 项单元测试通过；影库体检的宿主级契约测试 32 项通过。
+当前共 515 项单元测试通过；影库体检的宿主级契约测试 31 项通过。
 
 ## 已知边界
 
