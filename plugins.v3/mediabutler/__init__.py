@@ -108,7 +108,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.1.5"
+    plugin_version = "0.0.17"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -248,7 +248,7 @@ class MediaButler(_PluginBase):
         ``get_dashboard()`` 返回的 JSON 由宿主渲染，不需要任何前端构建产物。
 
         0.0.7~0.0.11 这里返回的是 ``("vue", "dist/assets")``，靠 Module
-        Federation 加载 ``./Page`` / ``./Config`` / ``./Dashboard``。0.1.0
+        Federation 加载 ``./Page`` / ``./Config`` / ``./Dashboard``。0.0.12
         改回默认的 JSON 模式：这类界面本质上是「读一份快照、画几个数字与表格」，
         用 Vue 会额外背上构建工具链、CSS 隔离、主题判据三套需要自己维护的机制。
         官方仓库绝大多数插件（含 ``seedstats``、``certmanager`` 这类复杂界面）

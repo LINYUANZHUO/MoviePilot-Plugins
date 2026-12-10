@@ -10,11 +10,11 @@
 ``package.v3.json`` → ``package.v2.json`` → ``package.json``。前两个任一命中就
 直接返回，所以只要 v3 索引在，基础索引里的版本号写什么都不影响结果——
 这正是它变成死数据的原因：从 12-09 起两份索引就分叉了，``package.json``
-停在 MediaButler 0.0.6 / PTRuleKeeper 0.0.6，而 v3 索引已经是 0.1.2 / 0.0.9。
+停在 MediaButler 0.0.6 / PTRuleKeeper 0.0.6，而 v3 索引已经是 0.0.14 / 0.0.9。
 
 后果是「静默的、只在兜底路径上才发作」的版本错位：v3 索引一旦因网络、镜像、
 大小截断等原因读不到，宿主会拿基础索引里的旧版本号去比。用户看到的是
-「已是最新」（因为 0.0.6 < 0.1.2 之外的比较结果取决于宿主实现），
+「已是最新」（因为 0.0.6 < 0.0.14 之外的比较结果取决于宿主实现），
 实际代码却可能是新版本——或者反过来，市场页显示的版本与真实代码不一致。
 
 所以这里把「两份索引的 version 必须一致」钉进测试。README 里的版本表同理：
@@ -66,6 +66,49 @@ def test_version_matches_class_attribute(plugin_id: str) -> None:
             f"{index_name} 里 {plugin_id} 的 version 是 {declared}，"
             f"而代码里是 {expected}。"
             "两份索引分叉后，一旦 v3 索引读不到，宿主会用旧的版本号判断是否需要更新。"
+        )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_version_never_goes_backwards(plugin_id: str) -> None:
+    """
+    当前版本必须是 history 里最高的那一个。
+
+    ## 为什么需要这条守卫
+
+    版本号写小一次，后果是**已安装用户永久收不到更新**：宿主的
+    ``has_update`` 判定是 ``compare_version(installed, "<", online)``
+    （``app/runtime/extensions/plugin/metadata.py``），已装 0.1.5 而市场
+    发布 0.0.18 时，比较结果是 False——市场页显示「已是最新」，实际上
+    代码已经改了。而这个错误在本地跑测试、看截图、点按钮全都发现不了，
+    只有升级链路会静默失效。
+
+    实测（宿主 ``app/foundation/version.py::compare_version``）::
+
+        0.1.5 -> 0.0.12   has_update = False   # 版本回退，用户收不到
+        0.0.17 -> 0.0.18  has_update = True    # 正常递增
+
+    ## 版本号三位的约定
+
+    ``MAJOR.MINOR.PATCH``，与语义化版本一致：
+
+    - **末位 PATCH**：仍是开发测试阶段，修 bug、调界面都用它，可直接发布；
+    - **中间位 MINOR**：阶段性小版本，**需要维护者确认**后才进；
+    - **首位 MAJOR**：功能完善、准备正式上线的版本。
+
+    这个仓库目前两个插件都还在末位递增阶段（MediaButler 0.0.17、
+    PTRuleKeeper 0.0.10），没有到 1.0.0。
+    """
+    current = PLUGINS[plugin_id].plugin_version
+    for index_name in ("package.v3.json", "package.json"):
+        history = _load(index_name)[plugin_id]["history"]
+        versions = {_version_key(k) for k in history if k.startswith("v")}
+        versions.add(_version_key(current))
+        highest = max(versions)
+        assert _version_key(current) == highest, (
+            f"{index_name} 里 {plugin_id} 的当前版本 {current} 不是最高版本，"
+            f"history 里有更高的 {'.'.join(map(str, highest))}。"
+            "版本号写小会让已安装用户收不到更新（宿主判定 installed < online）。"
         )
 
 
@@ -137,7 +180,7 @@ def test_readme_version_table_matches(plugin_id: str) -> None:
 
 # history 单条说明的字数上限。
 #
-# 实测最长 224 字（MediaButler v0.1.1，四项优化各一句），取 230 只给它留 6 字
+# 实测最长 224 字（MediaButler v0.0.13，四项优化各一句），取 230 只给它留 6 字
 # 余量：想再塞第五点就必须先删点东西。原文写到过 1160 字——市场页上没人会读完，
 # 等于没有说明。
 _HISTORY_MAX_CHARS = 230
@@ -153,7 +196,7 @@ def test_history_entry_is_concise(plugin_id: str) -> None:
     不该塞进市场页。原文最长一条写到 1160 字，读者要读完才能知道修了什么，
     实际效果等同于没写。
 
-    上限取 230 字：现有最长 224 字（MediaButler v0.1.1，四项优化各一句），
+    上限取 230 字：现有最长 224 字（MediaButler v0.0.13，四项优化各一句），
     只留 6 字余量。这个刻意收紧的余量是有意的——想再塞第五点，就得先删点东西，
     逼作者判断哪一条真的需要在市场页上说。
     """

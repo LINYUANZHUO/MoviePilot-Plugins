@@ -510,7 +510,7 @@ class TestPage:
         JSON 模式下 get_page 必须返回非空元素。
 
         0.0.7~0.0.11 是 Vue 模式，那时这里必须返回空列表（详情页在远程组件里）。
-        0.1.0 改回 JSON 后若还留着空列表，详情弹窗就是一片空白。
+        0.0.12 改回 JSON 后若还留着空列表，详情弹窗就是一片空白。
         """
         page = self._bare_plugin({"enabled": True}).get_page()
         assert page, "JSON 模式下 get_page 返回空列表会让详情页空白"

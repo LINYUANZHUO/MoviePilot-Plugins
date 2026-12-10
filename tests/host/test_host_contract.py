@@ -194,7 +194,7 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据必须符合发布要求，图标大小写必须与宿主图标库一致。"""
     assert plugin.plugin_name == "影库体检"
-    assert plugin_cls.plugin_version == "0.1.5"
+    assert plugin_cls.plugin_version == "0.0.17"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert plugin_cls.plugin_icon.endswith(".png")
@@ -219,7 +219,7 @@ def test_render_mode(plugin_cls: type) -> None:
     """
     使用宿主默认的 Vuetify JSON 渲染模式。
 
-    0.1.0 起不再声明 vue：``frontend/`` 与 ``dist/`` 已删除，写 vue 会让
+    0.0.12 起不再声明 vue：``frontend/`` 与 ``dist/`` 已删除，写 vue 会让
     宿主去加载一个不存在的联邦入口，三个界面全白，只打一行 console.error。
     这条断言是「架构回退是否彻底」的唯一守卫——只删产物而忘了改模式，
     或者只改模式而忘了删产物，都会在这里失败。

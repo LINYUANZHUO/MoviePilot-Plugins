@@ -4,7 +4,7 @@
 0.0.7~0.0.11 的界面在 ``frontend/src/components/`` 下，靠 Module Federation
 远程加载，那些测试断言的是构建产物：``remoteEntry.js`` 是否暴露三个入口、
 CSS 映射表里有没有 tokens、产物的主题名是不是 ``plain``/``glass``。
-0.1.0 改回宿主默认的 ``vuetify`` JSON 模式后，这些都失去意义——现在
+0.0.12 改回宿主默认的 ``vuetify`` JSON 模式后，这些都失去意义——现在
 **没有前端产物**，界面就是 ``page.py`` 里拼出来的 dict 树，由宿主渲染。
 
 所以这个文件重新定义要守住的东西，全部针对 JSON 树本身：
@@ -255,7 +255,7 @@ class TestRenderMode:
     """``get_render_mode()` 必须声明 vuetify，否则界面空白。"""
 
     def test_declares_vuetify(self):
-        """0.1.0 起走宿主默认的 JSON 渲染。"""
+        """0.0.12 起走宿主默认的 JSON 渲染。"""
         from plugins.v3.mediabutler import MediaButler
 
         assert MediaButler.get_render_mode() == ("vuetify", "dist/assets")
@@ -265,7 +265,7 @@ class TestRenderMode:
         必须不是 vue。
 
         声明 vue 后宿主不再渲染 get_page/get_form/get_dashboard 的 JSON，
-        改为加载联邦入口；而 ``frontend/`` 与 ``dist/`` 已在 0.1.0 删除，
+        改为加载联邦入口；而 ``frontend/`` 与 ``dist/`` 已在 0.0.12 删除，
         写 vue 的结果是三个界面全白，只打一行 console.error。
         """
         from plugins.v3.mediabutler import MediaButler
@@ -290,8 +290,8 @@ class TestRenderMode:
         import plugins.v3.mediabutler as pkg
 
         root = Path(pkg.__file__).resolve().parent
-        assert not (root / "dist").exists(), "0.1.0 已改回 JSON 模式，不应残留 dist/"
-        assert not (root / "frontend").exists(), "0.1.0 已改回 JSON 模式，不应残留 frontend/"
+        assert not (root / "dist").exists(), "0.0.12 已改回 JSON 模式，不应残留 dist/"
+        assert not (root / "frontend").exists(), "0.0.12 已改回 JSON 模式，不应残留 frontend/"
 
 
 # ---------------------------------------------------------------------------
