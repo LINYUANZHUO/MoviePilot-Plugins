@@ -125,6 +125,32 @@ def test_history_covers_current_version(plugin_id: str) -> None:
 
 
 @pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_history_keys_are_in_descending_order(plugin_id: str) -> None:
+    """
+    ``history`` 的键必须按版本号降序排列（新版本在前）。
+
+    宿主的 ``normalize_history`` 只做类型归一（``dict`` 原样遍历），不排序；
+    市场页按插入顺序渲染。所以**键序就是展示顺序**，写错不会报错。
+
+    这个缺陷真实发生过：PTRuleKeeper 的 history 一度是
+    ``14, 13, 12, 11, 10, 1, 2, ..., 9``——早先插入新版本时插在字典开头，
+    ``v0.0.1`` 那条一直积压在中间。读者会看到版本号从 0.0.10 跳回 0.0.1，
+    再一路升到 0.0.9，像一份排错乱的账单。
+
+    JSON 对象在 Python 里保序，所以可以用列表比较；不用 ``sorted()`` 兜底，
+    因为排序会把这个错误藏起来——这一条要守的正是「文件里的顺序」。
+    """
+    for index_name in ("package.v3.json", "package.json"):
+        keys = list(_load(index_name)[plugin_id]["history"])
+        expected = sorted(keys, key=_version_key, reverse=True)
+        assert keys == expected, (
+            f"{index_name} 里 {plugin_id} 的 history 键序不是版本降序：\n"
+            f"  当前：{keys}\n  应为：{expected}\n"
+            "市场页按插入顺序渲染，错序会让人看到版本号忽高忽低。"
+        )
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
 def test_base_index_history_is_not_behind_v3(plugin_id: str) -> None:
     """
     基础索引的 history 不得落后于 v3 索引。
@@ -180,10 +206,11 @@ def test_readme_version_table_matches(plugin_id: str) -> None:
 
 # history 单条说明的字数上限。
 #
-# 实测最长 224 字（MediaButler v0.0.13，四项优化各一句），取 230 只给它留 6 字
-# 余量：想再塞第五点就必须先删点东西。原文写到过 1160 字——市场页上没人会读完，
-# 等于没有说明。
-_HISTORY_MAX_CHARS = 230
+# 市场页一行一条，读者的动作是「扫一眼知道这版改了什么」，不是「读懂为什么」。
+# 实测最长 50 字（MediaButler v0.0.1，一次说完首版全部功能），取 60 只留 10 字
+# 余量：想再补一句「为什么会这样」就得先删点东西。原文平均 141 字、最长 224 字，
+# 已接近旧上限，写的人会不自觉地往里塞根因推导。
+_HISTORY_MAX_CHARS = 60
 
 
 @pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
@@ -191,14 +218,14 @@ def test_history_entry_is_concise(plugin_id: str) -> None:
     """
     ``history`` 是市场页的发布公告，不是排查日志。
 
-    这里守的是一条容易被破坏的界限：**说清「改了什么、影响是什么」就够**，
-    根因推导、文件行号、宿主源码路径、测试用例名属于插件 README 的更新记录，
-    不该塞进市场页。原文最长一条写到 1160 字，读者要读完才能知道修了什么，
-    实际效果等同于没写。
+    这里守的是一条容易被破坏的界限：**一条只说「改了什么」**。根因推导、
+    文件行号、宿主源码路径、测试用例名属于插件 README 的更新记录，不该塞进
+    市场页——原文最长一条写到 1160 字，读者要读完才知道修了什么，实际效果
+    等同于没写。
 
-    上限取 230 字：现有最长 224 字（MediaButler v0.0.13，四项优化各一句），
-    只留 6 字余量。这个刻意收紧的余量是有意的——想再塞第五点，就得先删点东西，
-    逼作者判断哪一条真的需要在市场页上说。
+    上限取 60 字：现有最长 50 字（MediaButler v0.0.1），只留 10 字余量。
+    这个刻意收紧的余量是有意的——想补一句解释就得先删一句，逼作者判断哪一句
+    真的需要在市场页上说。多条并列的版本用「；」连接，不开子条目。
     """
     for index_name in ("package.v3.json", "package.json"):
         history = _load(index_name)[plugin_id]["history"]
@@ -209,7 +236,7 @@ def test_history_entry_is_concise(plugin_id: str) -> None:
         }
         assert not too_long, (
             f"{index_name} 里 {plugin_id} 这些版本的说明超过 {_HISTORY_MAX_CHARS} 字："
-            f"{too_long}。市场页的说明只需说清改了什么、影响是什么；"
+            f"{too_long}。市场页的说明只写改了什么；"
             "根因推导与排查过程请写进插件 README 的更新记录。"
         )
 
