@@ -135,9 +135,12 @@ def test_readme_version_table_matches(plugin_id: str) -> None:
     )
 
 
-# history 单条说明的字数上限。实测最长的 v0.1.1 是 224 字，留一点余量取 300。
-# 原文写到过 1160 字——市场页上没人会读完，等于没有说明。
-_HISTORY_MAX_CHARS = 300
+# history 单条说明的字数上限。
+#
+# 实测最长 224 字（MediaButler v0.1.1，四项优化各一句），取 230 只给它留 6 字
+# 余量：想再塞第五点就必须先删点东西。原文写到过 1160 字——市场页上没人会读完，
+# 等于没有说明。
+_HISTORY_MAX_CHARS = 230
 
 
 @pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
@@ -150,8 +153,9 @@ def test_history_entry_is_concise(plugin_id: str) -> None:
     不该塞进市场页。原文最长一条写到 1160 字，读者要读完才能知道修了什么，
     实际效果等同于没写。
 
-    上限取 300 字：现有最长 224 字（MediaButler v0.1.1，四项优化各一句），
-    仍有余量把三四个改动点说清楚。
+    上限取 230 字：现有最长 224 字（MediaButler v0.1.1，四项优化各一句），
+    只留 6 字余量。这个刻意收紧的余量是有意的——想再塞第五点，就得先删点东西，
+    逼作者判断哪一条真的需要在市场页上说。
     """
     for index_name in ("package.v3.json", "package.json"):
         history = _load(index_name)[plugin_id]["history"]
