@@ -23,6 +23,30 @@ from plugins.v3.ptrulekeeper import PTRuleKeeper
 from plugins.v3.ptrulekeeper.models import Confidence, HrMode, RiskLevel, RuleSource, SiteRule
 
 
+def _collect_models(nodes) -> set:
+    """
+    递归收集 JSON 表单里所有 ``props.model`` 引用的键名。
+
+    宿主的形式是 ``{"props": {"model": "cron"}}``，嵌在 VRow/VCol 的 content 里，
+    所以要往下走一遍。用来断言「表单绑定的键都在 defaults 里」——
+    绑到不存在的键时控件改完保存不生效，且不报错。
+    """
+    found: set = set()
+    stack = list(nodes) if isinstance(nodes, list) else [nodes]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, dict):
+            model = (node.get("props") or {}).get("model")
+            if isinstance(model, str) and model:
+                found.add(model)
+            for value in node.values():
+                if isinstance(value, (list, dict)):
+                    stack.append(value)
+        elif isinstance(node, list):
+            stack.extend(node)
+    return found
+
+
 # ---------------------------------------------------------------------- 夹具
 
 
@@ -119,11 +143,77 @@ class TestHostContract:
         plugin.init_plugin({"enabled": True})
         assert plugin.get_state() is True
 
-    def test_get_form_returns_tuple_of_list_and_dict(self, plugin):
+    def test_get_form_returns_json_schema(self, plugin):
+        """
+        JSON 模式下 get_form 必须返回「非空 schema + 当前配置」。
+
+        schema 为空列表的含义是「用联邦组件渲染，别用 JSON 表单」——
+        那是 Vue 模式的行为。改回 JSON 模式后如果 schema 为空，
+        用户打开设置页会看到一片空白（宿主去 loadRemoteComponent，
+        而 dist/ 已经删了），且只打一行 console.error，不报错。
+
+        这里同时守住「表单不丢项」：schema 里出现过的 model 键必须能在
+        defaults 里找到，否则控件绑到一个不存在的键，改完保存不生效。
+        """
         form, defaults = plugin.get_form()
         assert isinstance(form, list)
         assert isinstance(defaults, dict)
-        assert form, "配置页不能为空，否则用户看不到任何选项"
+        assert form, "JSON 模式下 schema 不能为空，否则设置页会空白"
+        assert defaults, "配置模型不能为空，它是表单回填的 model"
+
+        # 表单里所有 props.model 引用的键都要在 defaults 中
+        bound = _collect_models(form)
+        missing = bound - set(defaults)
+        assert not missing, f"表单绑定了 defaults 里没有的键：{sorted(missing)}"
+
+    def test_form_model_matches_default_config_keys(self, plugin):
+        """get_form 交出的配置键必须覆盖所有可配置项，少一项用户就改不了那一项。"""
+        from plugins.v3.ptrulekeeper.page import DEFAULT_CONFIG
+
+        _, cfg = plugin.get_form()
+        missing = set(DEFAULT_CONFIG) - set(cfg)
+        assert not missing, f"get_form 漏了这些配置项，设置页里会消失：{sorted(missing)}"
+
+    def test_render_mode_is_vuetify(self, plugin):
+        """
+        声明宿主默认的 JSON 渲染模式，且不依赖任何前端产物。
+
+        注意用**类**调用：``get_render_mode`` 的签名不带 self（宿主既有约定，
+        官方 plugins.v3 全部如此），在实例上调用会因为多传一个参数而 TypeError。
+        """
+        from pathlib import Path
+
+        mode, dist = type(plugin).get_render_mode()
+        assert mode == "vuetify", "本插件用宿主默认的 JSON 渲染模式"
+
+        # 非 vue 模式下宿主完全不读第二个返回值。给 None 比给 "dist/assets"
+        # 更好——后者会让人以为还有个前端产物要维护，而 dist/ 已经删了。
+        assert dist is None, "JSON 模式下不应声明前端产物路径"
+
+        # 防止有人把 dist 删了却忘了改回 vue，或反过来
+        plugin_dir = Path(__file__).resolve().parents[3] / "plugins.v3" / "ptrulekeeper"
+        dist_dir = plugin_dir / "dist"
+        assert not dist_dir.is_dir(), (
+            "JSON 模式下不应保留 dist/ 前端产物；"
+            "如果确实要回 Vue 模式，记得把 render_mode 一起改回去"
+        )
+
+    def test_get_page_builds_json(self, plugin):
+        """
+        JSON 模式下详情页必须真的产出组件树。
+
+        Vue 模式下这里返回空列表（交给远程组件），若忘了改回来，
+        用户看到的是完全空白的详情页——宿主不报错，只是一片白。
+        """
+        page = plugin.get_page()
+        assert isinstance(page, list)
+        assert page, "JSON 模式下 get_page 不能返回空列表，否则详情页一片空白"
+
+        # _page() 的唯一出口约定：style 必须和根节点一起返回
+        components = [node.get("component") for node in page if isinstance(node, dict)]
+        assert "style" in components, (
+            "详情页缺少 style 节点，整页会没有样式（hero 退化成裸文字流）"
+        )
 
     def test_get_form_json_serializable(self, plugin):
         form, defaults = plugin.get_form()
@@ -253,8 +343,15 @@ class TestDataFlow:
         assert result["success"] is True
         # 业务字段都在 data 里：前端要求顶层恰好三键，否则判 invalid-envelope
         data = result["data"]
-        assert "risks" in data
-        assert "ruleset" in data
+        # 站点列表必须一起返回：Vue 详情页要渲染站点表，
+        # 只给 risks 会让前端再发一次请求，两批数据不同步时页面自相矛盾
+        for key in ("risks", "sites", "stats", "groups", "generated_at"):
+            assert key in data, f"详情页数据缺少 {key}"
+        assert data["stats"]["sites"] == len(data["sites"])
+        # 分组必须恰好划分所有站点，不重不漏
+        grouped = (data["groups"]["mp_no_rule"] + data["groups"]["mp_with_rule"]
+                   + data["groups"]["rule_only"])
+        assert sorted(grouped) == sorted(s["domain"] for s in data["sites"])
 
     def test_api_report_before_check(self, plugin):
         assert plugin.api_report()["success"] is False

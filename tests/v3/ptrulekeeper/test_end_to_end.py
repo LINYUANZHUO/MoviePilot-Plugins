@@ -1,5 +1,6 @@
 """端到端：模拟真实用户完整流程。"""
 from datetime import datetime, timedelta
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -62,9 +63,20 @@ def test_end_to_end_user_scenario(monkeypatch):
                       if r.site_domain == "m-team.io" and r.level is RiskLevel.CRITICAL]
     assert not mteam_critical, f"馒头状态良好却报了严重：{[r.title for r in mteam_critical]}"
 
-    # 页面能渲染
+    # 页面能渲染。
+    #
+    # 这次改版中途试过 Vue 联邦模式，那时 get_page() 必须返回空列表，
+    # 断言一度改成「payload 能组装」。最终定在 JSON 模式，页面重新由
+    # build_page() 生成，所以断言回到「组件树非空」。
+    # 它保证的是同一件事：用户打开详情页能看到内容，而不是一片空白。
     page = plugin.get_page()
-    assert isinstance(page, list) and page
+    assert isinstance(page, list) and page, "详情页必须产出组件树，否则用户看到空白"
+
+    components = [n.get("component") for n in page if isinstance(n, dict)]
+    assert "style" in components, "详情页缺 style 节点，整页会没有样式"
+
+    dumped = json.dumps(page, ensure_ascii=False)
+    assert "猫站" in dumped, "详情页里必须出现刚报出风险的站点，否则用户找不到问题"
 
     # 通知能生成
     from plugins.v3.ptrulekeeper.render import render_alerts

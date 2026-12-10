@@ -1,6 +1,46 @@
 """
 Vuetify JSON 页面：配置表单、规则详情页、仪表板。
 
+## 当前状态：JSON 模式，本文件是全部界面
+
+这次改版中途把详情页与设置页改成过 Vue 联邦组件，最终定在宿主默认的
+JSON 模式。所以这里的三个构建函数**全部在用**：
+
+- ``build_form()``  → ``get_form()`` 的设置表单
+- ``build_page()``  → ``get_page()`` 的规则详情页
+- ``build_dashboard()`` → ``get_dashboard()`` 的仪表盘卡片
+
+``frontend/`` 与 ``dist/`` 已删除，不再需要任何前端构建产物。
+
+### 为什么从 Vue 改回 JSON
+
+这类界面本质是「读一份快照、画几个数字与表格」。Vue 换来的是构建工具链、
+CSS 隔离、明暗主题判据三套要自己维护的机制——期间修的三个问题全是这一层
+派生出来的（说明文字对比度、空态宽度塌陷、弹窗里暗色不生效），JSON 模式下
+根本不存在：宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，写
+``text-medium-emphasis`` / ``color="error"`` 就自动跟随明暗。
+
+改回后仍然有效的两条经验（都是 JSON 模式自己的坑，别踩回去）：
+
+1. ``{"component": "style", "text": CSS}`` 会插入宿主主文档的 ``<head>``，
+   **所有选择器必须限定在 ``.ptrk`` 根类下**。``test_page.py`` 有断言守着。
+2. ``_page()`` 是详情页的**唯一出口**：style 节点必须和根节点一起返回。
+   少写 style 不报错，只是整页无样式，hero 退化成裸文字流。
+
+## 设计方向（改版时先读这一段）
+
+这是一块**仪表盘式的风险控制台**，不是站点百科。所以视觉上只做一件事：
+让「现在要不要动手」这件事一屏之内无可回避，其余数字退成参考值。
+
+- **单一锚点**：整页只有一个放大的数字（需立即处理），其余指标格子等高等宽、
+  字号小一档。六个数字一样大等于六个都不重要。
+- **可信度可视化**：规则库的可信度用一条分段条直接表达比例，而不是让人去
+  比「已核对 5 / 共 10」两个数。数据不可靠时，页面不允许出现绿色对勾。
+- **秩序来自留白与规则线**：不堆装饰、不加渐变，靠 1px 分隔线、等宽数字
+  （``font-variant-numeric: tabular-nums``）和统一的圆角半径建立秩序。
+- **颜色只表达语义**：error / warning / success 三种语义色只用在"状态"上，
+  不用在装饰上。主题色一律取宿主 CSS 变量，浅色与深色主题都成立。
+
 ## 宿主的页面渲染约束（都踩过）
 
 1. ``get_form()`` 返回 ``[页面 JSON, 默认配置字典]``，字段用 ``props.model`` 绑定配置键。
@@ -10,6 +50,17 @@ Vuetify JSON 页面：配置表单、规则详情页、仪表板。
 4. 表格用原生 ``VTable`` + ``thead/tbody/tr/td``；``VDataTable`` 需要额外的 headers
    绑定与插槽，宿主渲染器支持不稳。
 5. 所有文本是纯字符串，不注入 HTML。
+6. ``{"component": "style", "text": CSS}`` 是官方 V3 插件（siteuserdetail、
+   autosignin、imdbsource）实际使用的写法，可以给页面挂一段样式。但它会插入
+   宿主主文档的 ``<head>``，**所有选择器必须限定在 ``.ptrk`` 根类下**，否则会
+   污染主程序界面。``test_page.py`` 里有断言守着这条线。
+7. 自定义 CSS 只用于布局（网格、间距、字号），颜色一律 ``var(--v-theme-*)``。
+   写死 ``#fff`` / ``#333`` 在深色主题下会瞎。
+8. **不使用 ``VIcon``，也不传 ``prepend-icon``**。宿主发布包里 ``frontend-dist``
+   是空的，无法验证图标集是否注册；而实测两种写法都不安全：``props.icon`` 只生成
+   ``<i class="v-icon mdi-web">``（缺 ``mdi`` 基类，字形不显示），把图标名当 ``text``
+   传进去则直接把 ``mdi-web`` 五个字画在页面上。图标失效是静默的，所以这里
+   一律用文字、色块与 CSS 圆点表达状态——它们不依赖任何前端资源。
 
 ## 页面布局的核心意图
 
@@ -17,7 +68,7 @@ Vuetify JSON 页面：配置表单、规则详情页、仪表板。
 "插件说了算"。所以布局上刻意做了三件事：
 
 1. **每条规则旁必须显示来源与可信度**，未核对的用醒目色标出。
-2. **顶部有"规则库健康度"卡片**，直接说清有多少条没核对、多少条缺信息。
+2. **顶部先说清"有几件事现在就得动手"**，再让人往下翻。
 3. **缺失项显示"未查到"而不是空白或默认值**，并在下方给出"去录入"的引导。
 
 宁可让页面显得"信息不全"，也不能让用户误以为查全了。
@@ -43,8 +94,13 @@ from .ruleset import infer_confidence
 
 # 详情页每张表最多列多少行
 MAX_ROWS = 60
+# 风险卡片最多渲染多少张。卡片比表格占地方，超过了就叠成一片
+MAX_RISK_CARDS = 24
 # 页面内按钮调用插件 API 时的默认插件 ID（虚拟分身会覆盖）
 DEFAULT_PLUGIN_ID = "PTRuleKeeper"
+
+# 页面根类名。所有自定义样式必须挂在这个前缀下，避免污染宿主主界面
+ROOT_CLASS = "ptrk"
 
 _LEVEL_COLORS = {
     RiskLevel.CRITICAL: "error",
@@ -118,6 +174,175 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+# ---------------------------------------------------------------------- 样式
+
+_PAGE_CSS = """
+/* 全部规则限定在 .ptrk 下：这段 CSS 会被插进宿主主文档的 <head>，
+   裸选择器（.v-card / html / body）会改到整个主程序。 */
+.ptrk { display: flex; flex-direction: column; gap: 14px; }
+
+/* ---- 顶部：单一锚点 + 参考指标 ---- */
+.ptrk-hero { display: grid; grid-template-columns: minmax(200px, 0.9fr) 2.4fr; gap: 10px; }
+
+.ptrk-anchor { position: relative; display: flex; flex-direction: column;
+               padding: 14px 16px; border-radius: 12px; overflow: hidden;
+               border: 1px solid rgba(var(--v-theme-error), .28);
+               background: rgba(var(--v-theme-error), .06); }
+.ptrk-anchor--clear { border-color: rgba(var(--v-theme-success), .28);
+                      background: rgba(var(--v-theme-success), .06); }
+.ptrk-anchor__label { display: flex; align-items: center; gap: 6px;
+                      font-size: .75rem; font-weight: 600; letter-spacing: .03em;
+                      color: rgba(var(--v-theme-on-surface), .62); }
+.ptrk-anchor__value { margin-top: 4px; font-size: 2.75rem; font-weight: 700;
+                      line-height: 1; letter-spacing: -.03em;
+                      font-variant-numeric: tabular-nums;
+                      color: rgb(var(--v-theme-error)); }
+.ptrk-anchor--clear .ptrk-anchor__value { color: rgb(var(--v-theme-success)); }
+.ptrk-anchor__hint { margin-top: auto; padding-top: 8px; font-size: .74rem;
+                     line-height: 1.45; color: rgba(var(--v-theme-on-surface), .55); }
+
+.ptrk-metrics { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ptrk-metric { display: flex; flex-direction: column; min-width: 0;
+               padding: 10px 12px; border-radius: 12px;
+               border: 1px solid rgba(var(--v-theme-on-surface), .10);
+               background: rgba(var(--v-theme-on-surface), .035); }
+.ptrk-metric__name { font-size: .72rem; font-weight: 600; letter-spacing: .02em;
+                     color: rgba(var(--v-theme-on-surface), .6);
+                     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ptrk-metric__value { margin-top: 8px; font-size: 1.5rem; font-weight: 700;
+                      line-height: 1.05; font-variant-numeric: tabular-nums;
+                      color: rgb(var(--v-theme-on-surface)); }
+.ptrk-metric--warn .ptrk-metric__value { color: rgb(var(--v-theme-warning)); }
+.ptrk-metric--ok .ptrk-metric__value { color: rgb(var(--v-theme-success)); }
+.ptrk-metric__meta { margin-top: auto; padding-top: 6px; font-size: .7rem;
+                     line-height: 1.35; color: rgba(var(--v-theme-on-surface), .48); }
+
+/* ---- 规则库可信度：分段条，不依赖 VProgressLinear（宿主未实现） ---- */
+.ptrk-meter { padding: 12px 14px; border-radius: 12px;
+              border: 1px solid rgba(var(--v-theme-on-surface), .10);
+              background: rgba(var(--v-theme-on-surface), .025); }
+.ptrk-meter__head { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.ptrk-meter__title { font-size: .82rem; font-weight: 600; }
+.ptrk-meter__verdict { font-size: .74rem; font-weight: 600; }
+.ptrk-meter__verdict--ok { color: rgb(var(--v-theme-success)); }
+.ptrk-meter__verdict--warn { color: rgb(var(--v-theme-warning)); }
+.ptrk-meter__verdict--bad { color: rgb(var(--v-theme-error)); }
+.ptrk-meter__verdict--idle { color: rgba(var(--v-theme-on-surface), .5); }
+.ptrk-meter__ratio { margin-left: auto; font-size: .78rem; font-weight: 700;
+                     font-variant-numeric: tabular-nums;
+                     color: rgba(var(--v-theme-on-surface), .75); }
+.ptrk-meter__bar { display: flex; height: 8px; margin: 10px 0 9px;
+                   border-radius: 999px; overflow: hidden;
+                   background: rgba(var(--v-theme-on-surface), .09); }
+.ptrk-meter__seg { height: 100%; }
+.ptrk-meter__seg--ok { background: rgb(var(--v-theme-success)); }
+.ptrk-meter__seg--warn { background: rgb(var(--v-theme-warning)); }
+.ptrk-meter__seg--bad { background: rgb(var(--v-theme-error)); }
+.ptrk-meter__legend { display: flex; flex-wrap: wrap; gap: 4px 14px;
+                      font-size: .72rem; color: rgba(var(--v-theme-on-surface), .6); }
+.ptrk-meter__legend b { font-weight: 700; font-variant-numeric: tabular-nums;
+                        color: rgba(var(--v-theme-on-surface), .85); }
+.ptrk-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%;
+            margin-inline-end: 6px; vertical-align: middle; }
+.ptrk-dot--ok { background: rgb(var(--v-theme-success)); }
+.ptrk-dot--warn { background: rgb(var(--v-theme-warning)); }
+.ptrk-dot--bad { background: rgb(var(--v-theme-error)); }
+.ptrk-dot--idle { background: rgba(var(--v-theme-on-surface), .3); }
+
+/* ---- 区块标题：竖线 + 标题 + 数量 + 一条延伸到右边的细线 ---- */
+.ptrk-sec { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+/* 配置表单里 VRow 之间没有 gap，分区标题必须自己撑开上方空白，
+   否则会紧贴上一个输入框的说明文字，被读成那段说明的一部分。 */
+.ptrk-sec--spaced { margin-top: 26px; margin-bottom: 4px; }
+.ptrk-sec__bar { flex: none; width: 3px; height: 15px; border-radius: 2px;
+                 background: rgb(var(--v-theme-primary)); }
+.ptrk-sec__title { font-size: .92rem; font-weight: 700; letter-spacing: -.01em; }
+.ptrk-sec__count { font-size: .72rem; font-weight: 600; font-variant-numeric: tabular-nums;
+                   color: rgba(var(--v-theme-on-surface), .45); }
+.ptrk-sec__rule { flex: 1 1 auto; height: 1px; min-width: 12px;
+                  background: rgba(var(--v-theme-on-surface), .12); }
+
+/* ---- 折叠面板：标题行高度与字重，让分组读起来像"分组" ---- */
+.ptrk .v-expansion-panel { border-radius: 10px !important;
+                           border: 1px solid rgba(var(--v-theme-on-surface), .08); }
+.ptrk .v-expansion-panel + .v-expansion-panel { margin-top: 6px; }
+.ptrk .v-expansion-panel-title { min-height: 46px !important; padding-inline: 12px !important; }
+.ptrk .v-expansion-panel-title__overlay { border-radius: 10px; }
+.ptrk .v-expansion-panel-text__wrapper { padding: 0 12px 12px !important; }
+.ptrk-panel-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }
+.ptrk-panel-title__text { font-size: .84rem; font-weight: 600;
+                          color: rgb(var(--v-theme-on-surface)); }
+
+/* ---- 风险卡片：一条风险一张卡，逐行读，不做两列表格 ---- */
+.ptrk-risk { padding: 10px 12px; border-radius: 8px; margin-bottom: 6px;
+             border: 1px solid rgba(var(--v-theme-on-surface), .08);
+             border-left-width: 3px;
+             background: rgba(var(--v-theme-on-surface), .02); }
+.ptrk-risk--critical { border-left-color: rgb(var(--v-theme-error)); }
+.ptrk-risk--warning { border-left-color: rgb(var(--v-theme-warning)); }
+.ptrk-risk--info { border-left-color: rgb(var(--v-theme-info)); }
+.ptrk-risk__head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.ptrk-risk__title { font-size: .85rem; font-weight: 600; }
+.ptrk-risk__site { font-size: .72rem; color: rgba(var(--v-theme-on-surface), .45); }
+.ptrk-risk__line { margin-top: 5px; font-size: .78rem; line-height: 1.55;
+                   color: rgba(var(--v-theme-on-surface), .68); }
+.ptrk-risk__act { display: flex; align-items: flex-start; gap: 6px;
+                  margin-top: 7px; font-size: .78rem; line-height: 1.5;
+                  color: rgb(var(--v-theme-primary)); }
+
+/* ---- 表格：只压高度与内边距，不改颜色 ---- */
+.ptrk-table th { height: 34px !important; padding: 0 8px !important;
+                 font-size: .72rem; font-weight: 600; white-space: nowrap;
+                 color: rgba(var(--v-theme-on-surface), .58); }
+.ptrk-table td { padding: 7px 8px !important; font-size: .8rem; vertical-align: middle; }
+.ptrk-table td.ptrk-kv__k { width: 92px; font-size: .74rem; font-weight: 600;
+                            white-space: nowrap;
+                            color: rgba(var(--v-theme-on-surface), .55); }
+.ptrk-table tbody tr:hover { background: rgba(var(--v-theme-on-surface), .03); }
+
+/* ---- 站点总表：分配列宽，避免宽屏下各列被拉散到需要横向跳读 ---- */
+/* 注意：class 挂在 ``VTable`` 根节点上，而该根节点是 ``div.v-table``，
+   真正的 ``<table>`` 在它内部。``table-layout`` 必须写到内层 table 上，
+   直接写 ``.ptrk-table { table-layout: fixed }`` 会落在 div 上，静默无效。 */
+/* 六列都是短文本，让浏览器均分会把「站点」压窄、把空列撑宽。
+   这里按内容量给一个稳定比例：站点最宽，H&R/封号次之，签到与两个标签列窄。 */
+.ptrk-table--sites table { table-layout: fixed; width: 100%; }
+.ptrk-table--sites table th:nth-child(1), .ptrk-table--sites table td:nth-child(1) { width: 22%; }
+.ptrk-table--sites table th:nth-child(2), .ptrk-table--sites table td:nth-child(2) { width: 15%; }
+.ptrk-table--sites table th:nth-child(3), .ptrk-table--sites table td:nth-child(3) { width: 15%; }
+.ptrk-table--sites table th:nth-child(4), .ptrk-table--sites table td:nth-child(4) { width: 13%; }
+.ptrk-table--sites table th:nth-child(5), .ptrk-table--sites table td:nth-child(5) { width: 21%; }
+.ptrk-table--sites table th:nth-child(6), .ptrk-table--sites table td:nth-child(6) { width: 14%; }
+/* 固定布局下 td 会按宽度换行，长文本必须允许断行而不是溢出单元格 */
+.ptrk-table--sites table td { overflow-wrap: anywhere; }
+
+/* ---- 规则原文 ---- */
+.ptrk-quote { padding: 9px 12px; border-radius: 0 8px 8px 0;
+              border-left: 3px solid rgba(var(--v-theme-on-surface), .18);
+              background: rgba(var(--v-theme-on-surface), .025);
+              font-size: .78rem; line-height: 1.7; white-space: pre-wrap;
+              overflow-wrap: anywhere; }
+
+/* ---- 操作栏 ---- */
+.ptrk-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.ptrk-actions__note { flex: 1 1 240px; font-size: .72rem; line-height: 1.45;
+                      color: rgba(var(--v-theme-on-surface), .5); }
+
+/* ---- 站点详情：账号现状的一行指标 ---- */
+.ptrk-account { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: .76rem;
+                color: rgba(var(--v-theme-on-surface), .62); }
+.ptrk-account b { font-weight: 700; font-variant-numeric: tabular-nums;
+                  color: rgb(var(--v-theme-on-surface)); }
+
+/* ---- 窄屏：锚点与指标各自独占整行 ---- */
+@media (max-width: 820px) {
+  .ptrk-hero { grid-template-columns: 1fr; }
+  .ptrk-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ptrk-anchor__value { font-size: 2.2rem; }
+}
+"""
+
+
 # ---------------------------------------------------------------------- 通用组件
 
 
@@ -131,59 +356,132 @@ def _row(*cols: dict) -> dict:
     return {"component": "VRow", "content": list(cols)}
 
 
-def _section(title: str) -> dict:
+def _node(cls: str, text: str = "", content: Optional[List[dict]] = None,
+          **props: Any) -> dict:
     """
-    区块小标题。
+    生成一个带类名的 ``div`` 节点。
 
-    原来只是一行灰字，视觉权重比它下面的折叠标题还低，看起来像说明文字
-    而不是分组。加一条左侧竖线（4px 强调色）把"这是一个新区块"这件事
-    说清楚，同时把上间距拉到 mt-6，和上一组明确断开。
+    页面里大量使用「一个 div 挂一个语义类名」，逐个手写 dict 既啰嗦又容易漏掉
+    ``props`` 结构，统一走这里。
+
+    **不要在这里传标签名**。曾经写成 ``_node("span", "文字")`` 想要一个 span，
+    实际得到的是 ``<div class="span">``——标签名被当成类名，div 是块级元素，
+    于是本该横排的「● 需立即处理」被拆成了上下两行。要别的标签用 _span/_b/_tag。
+
+    :param cls: 类名（必须是 ``ptrk-`` 前缀下的自有类）
+    :param text: 纯文本内容
+    :param content: 子组件列表
     """
-    return {
-        "component": "div",
-        "props": {"class": "d-flex align-center mt-6 mb-2"},
-        "content": [
-            {"component": "div",
-             "props": {"class": "bg-primary rounded",
-                       "style": "width:3px;height:16px;margin-right:8px;flex:none"},
-             "text": ""},
-            {"component": "div",
-             "props": {"class": "text-subtitle-2 font-weight-bold"},
-             "text": title},
-        ],
-    }
+    node: Dict[str, Any] = {"component": "div", "props": {"class": cls, **props}}
+    if content is not None:
+        node["content"] = content
+    if text:
+        node["text"] = text
+    return node
+
+
+def _tag(tag: str, text: str = "", content: Optional[List[dict]] = None,
+         cls: str = "", **props: Any) -> dict:
+    """
+    生成任意原生标签。
+
+    :param tag: 标签名，如 span / b / div
+    :param text: 纯文本内容
+    :param content: 子组件列表
+    :param cls: 可选的类名
+    """
+    p: Dict[str, Any] = dict(props)
+    if cls:
+        p["class"] = cls
+    node: Dict[str, Any] = {"component": tag, "props": p}
+    if content is not None:
+        node["content"] = content
+    if text:
+        node["text"] = text
+    return node
+
+
+def _span(text: str = "", content: Optional[List[dict]] = None, **props: Any) -> dict:
+    """生成行内 ``span``。用于「标签 + 数值」这种必须横排的小结构。"""
+    return _tag("span", text=text, content=content, **props)
+
+
+def _b(text: str) -> dict:
+    """生成加粗 ``b``。数值用它，配合 tabular-nums 对齐。"""
+    return _tag("b", text=text)
+
+
+def _section(title: str, count: Optional[int] = None,
+             spaced: bool = False) -> dict:
+    """
+    区块标题。
+
+    以前是一行 12px 灰字，视觉权重比它下面的折叠标题还低，读起来像说明文字
+    而不是分组。现在用「3px 强调竖线 + 标题 + 数量 + 一条延伸到右边的细线」
+    把"这是一个新区块"说清楚：竖线给位置，细线给边界，数量给规模。
+
+    :param spaced: 上方留出较大间距。详情页各块本来就靠 flex gap 分开，
+        不需要额外间距；配置表单里 ``VRow`` 之间没有 gap，分区标题会紧贴
+        上一个输入框，读起来像那个输入框的附属文字，这时要传 True。
+    """
+    content: List[dict] = [_node("ptrk-sec__bar"), _node("ptrk-sec__title", title)]
+    if count is not None:
+        content.append(_node("ptrk-sec__count", str(count)))
+    content.append(_node("ptrk-sec__rule"))
+    return _node("ptrk-sec" + (" ptrk-sec--spaced" if spaced else ""),
+                 content=content)
+
+
+def _show_when(key: str) -> str:
+    """
+    生成宿主的条件显示表达式。
+
+    宿主认的是 Vue 插值 ``{{ 表达式 }}``，表达式里**直接写 model 键名**——
+    不是 ``model.xxx``，也没有 JS 的 ``!!``。官方 imdbsource 的写法可对照：
+    字段 ``{"model": "mtype"}`` 配 ``{"show": "{{mtype == 'movies'}}"}``。
+
+    0.0.7 之前这里写的是 ``"!!model.notify"``，宿主不认这种语法，结果是
+    **该隐藏的没隐藏、该显示的一直显示**——不报错，只是条件失效。包成一个
+    函数是为了让这种错法在类型上不可能出现：调用方只能传键名。
+    """
+    return "{{%s}}" % key
 
 
 def _switch(model: str, label: str, hint: str = "", md: int = 6,
-            show: Optional[str] = None) -> dict:
-    """生成开关字段列。"""
+            show_when: Optional[str] = None) -> dict:
+    """
+    生成开关字段列。
+
+    :param show_when: 另一个开关的 model 键名。给了就在那个开关为真时才显示
+        本控件；传整个表达式请自行保证 ``{{ }}`` 语法。
+    """
     props: Dict[str, Any] = {"model": model, "label": label}
     if hint:
         props.update({"hint": hint, "persistent-hint": True})
-    if show:
-        props["show"] = show
+    if show_when:
+        props["show"] = _show_when(show_when)
     return _col([{"component": "VSwitch", "props": props}], cols=12, md=md)
 
 
 def _text(model: str, label: str, hint: str = "", md: int = 6,
-          show: Optional[str] = None, **extra: Any) -> dict:
-    """生成文本输入列。"""
+          show_when: Optional[str] = None, **extra: Any) -> dict:
+    """生成文本输入列。``show_when`` 语义同 :func:`_switch`。"""
     props: Dict[str, Any] = {"model": model, "label": label, **extra}
     if hint:
         props.update({"hint": hint, "persistent-hint": True})
-    if show:
-        props["show"] = show
+    if show_when:
+        props["show"] = _show_when(show_when)
     return _col([{"component": "VTextField", "props": props}], cols=12, md=md)
 
 
 def _number(model: str, label: str, hint: str = "", md: int = 6,
-            show: Optional[str] = None, **extra: Any) -> dict:
-    """生成数字输入列。"""
+            show_when: Optional[str] = None, **extra: Any) -> dict:
+    """生成数字输入列。``show_when`` 语义同 :func:`_switch`。"""
     props: Dict[str, Any] = {"model": model, "label": label, "type": "number", **extra}
     if hint:
         props.update({"hint": hint, "persistent-hint": True})
-    if show:
-        props["show"] = show
+    if show_when:
+        props["show"] = _show_when(show_when)
     return _col([{"component": "VTextField", "props": props}], cols=12, md=md)
 
 
@@ -201,69 +499,46 @@ def _muted(text: str, cls: str = "text-caption text-medium-emphasis") -> dict:
     return {"component": "div", "props": {"class": cls}, "text": text}
 
 
-def _stat(label: str, value: Any, color: str = "grey", hint: str = "",
-          hero: bool = False) -> dict:
+def _metric(name: str, value: Any, meta: str = "", tone: str = "") -> dict:
     """
-    数字条里的一个格子。
+    参考指标格子。
 
-    刻意不配图标。图标会抢走视觉权重，把注意力从"这个数字说明了什么"
-    转移到"这个图标真好看"上。本页最重要的是「有几件事现在就得动手」，
-    它必须比任何装饰都突出。
+    刻意不配图标：图标会抢走视觉权重，把注意力从"这个数字说明了什么"转到
+    "这个图标真好看"上。整块只有「需立即处理」有权重，其余五格都只是参考值。
 
-    ``hero=True`` 的格子用大一号字重与字号，并且**只有它一个**会被放大。
-    六个数字一样大等于六个都不重要——这是原来那版的毛病：42 和 3 视觉权重
-    相同，用户扫一眼不知道该看哪个。现在「需立即处理」是唯一的锚点，
-    其余五个退成参考值。
+    :param name: 指标名
+    :param value: 数值
+    :param meta: 补充说明（口径必须写清，否则用户会去 MP 里数，然后对不上）
+    :param tone: ``warn`` / ``ok``，用于给数值上语义色；空表示中性
     """
-    if hero:
-        content: List[dict] = [
-            {"component": "div",
-             "props": {"class": f"text-h4 font-weight-bold text-{color}",
-                       "style": "line-height:1.1;letter-spacing:-0.02em"},
-             "text": str(value)},
-            {"component": "div",
-             "props": {"class": "text-body-2 font-weight-medium mt-1"},
-             "text": label},
-        ]
-        if hint:
-            content.append({"component": "div",
-                            "props": {"class": "text-caption text-medium-emphasis"},
-                            "text": hint})
-        return _col(content, cols=12, sm=6, md=3)
-
-    content = [
-        {"component": "div",
-         "props": {"class": f"text-h6 font-weight-medium text-{color}",
-                   "style": "line-height:1.2"},
-         "text": str(value)},
-        {"component": "div",
-         "props": {"class": "text-caption text-medium-emphasis"},
-         "text": label},
+    cls = "ptrk-metric"
+    if tone:
+        cls += f" ptrk-metric--{tone}"
+    content: List[dict] = [
+        _node("ptrk-metric__name", name),
+        _node("ptrk-metric__value", str(value)),
     ]
-    if hint:
-        content.append({"component": "div",
-                        "props": {"class": "text-caption text-disabled"},
-                        "text": hint})
-    return _col(content, cols=6, sm=4, md=3)
+    if meta:
+        content.append(_node("ptrk-metric__meta", meta))
+    return _node(cls, content=content)
 
 
 def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
     """
-    顶部数字条。
+    顶部：单一锚点 + 四个参考指标。
 
-    替代原来那张占满屏幕宽度的黄色告警卡。原来那张卡把所有说明都摊开写，
-    用户第一眼看不出"到底有几个站、几条要处理"。改成横排数字后，一屏之内
-    就能判断整体状况，详细说明收进下面的折叠区。
+    替代原来那张占满屏幕宽度的告警卡，也替代了六格等大数字条——六个数一样大
+    等于六个都不重要，42 和 3 视觉权重相同时用户不知道该看哪个。现在左侧一格
+    「需立即处理」独占一个色块，右侧四格退成参考值。
+
+    「规则已核对 / 未核对」不再放这里：那是**规则库**的质量，归下面的可信度条
+    表达。同一组数字在一屏里出现两次，用户会开始怀疑哪个是对的。
     """
-    total = stats.get("total", 0)
-    by_conf = stats.get("by_confidence") or {}
-    verified = by_conf.get("verified", 0)
-    unverified = by_conf.get("unverified", 0) + by_conf.get("stale", 0)
-    sites = len(report.views) if report else 0
+    views = report.views if report else []
+    sites = len(views)
     # views 既含 MoviePilot 里的站，也含"只在规则库里"的站。
-    # 标签不能写成"MoviePilot 中的"，否则和 42 这个数对不上——
-    # 用户会去 MP 里数，发现少几个。
-    in_mp_count = sum(1 for v in (report.views if report else []) if v.in_mp)
+    # 标签不能写成"MoviePilot 中的"，否则和站点数对不上——用户会去 MP 里数。
+    in_mp_count = sum(1 for v in views if v.in_mp)
 
     risk_total = len(report.risks) if report else 0
     action_count = 0
@@ -274,43 +549,141 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
         )
 
     # 与 _site_panels() 同口径：已配进 MP 但规则库里没有这个站
-    no_rule_count = sum(1 for v in (report.views if report else []) if v.in_mp and v.rule is None)
+    no_rule_count = sum(1 for v in views if v.in_mp and v.rule is None)
+    total_rules = stats.get("total", 0)
 
-    # 主锚点：这一格回答"我现在要不要动手"，字号与其他格拉开差距
-    hero = _stat(
-        "需立即处理", action_count,
-        "error" if action_count else "success",
-        "账号风险，点开看是哪些" if action_count else "没有需要马上处理的",
-        hero=True,
-    )
-    cells = [
-        _stat("站点", sites, "grey", f"MP 内 {in_mp_count} · 仅规则库 {sites - in_mp_count}"),
-        _stat("待留意", max(risk_total - action_count, 0), "warning",
-              "规则不完整 / 可选优化"),
-        _stat("规则已核对", verified, "success", f"共 {total} 条"),
-        _stat("规则未核对", unverified, "warning" if unverified else "success",
-              "待对照原文确认"),
+    risky = action_count > 0
+    anchor_content = [
+        _node("ptrk-anchor__label", content=[
+            _node(_dot_class("bad" if risky else "ok")),
+            _span("需立即处理"),
+        ]),
+        _node("ptrk-anchor__value", str(action_count)),
+        _node("ptrk-anchor__hint",
+              "账号风险，点开下面「账号风险」看是哪些站点"
+              if risky else "没有需要马上处理的事，剩余项目都是资料待补"),
+    ]
+
+    metrics = [
+        _metric("站点", sites, f"MP 内 {in_mp_count} · 仅规则库 {sites - in_mp_count}"),
+        _metric("待留意", max(risk_total - action_count, 0),
+                "规则不完整 / 可选优化", "warn" if risk_total > action_count else ""),
         # 「缺档案」不能从 ruleset_stats 取：那个函数只统计**规则库**，
         # 里面没有"站点有没有配进 MoviePilot"的信息，键名也不存在，
         # 直接 .get("without_rule", 0) 会永远读到 0，和下面分组里的
-        # 「已配 MP 但无规则档案 32」当场矛盾。改从 report.views 现算，
-        # 与 _site_panels() 用同一个口径，两处数字必然一致。
-        _stat("缺档案站点", no_rule_count,
-              "warning" if no_rule_count else "success",
-              "已配 MP 但没规则" if no_rule_count else "全部有档案"),
+        # 「已配 MP 但无规则档案 32」当场矛盾。改从 report.views 现算。
+        _metric("缺档案站点", no_rule_count,
+                "已配 MP 但没规则" if no_rule_count else "全部有档案",
+                "warn" if no_rule_count else "ok"),
+        _metric("规则库", total_rules, "见下方可信度" if total_rules else "还没有任何规则"),
     ]
 
-    # 主锚点排第一、字号最大；其余五个数字跟在后面作为参考值。
-    # 移动端（cols=12）会自然堆叠，主锚点仍在最上面。
-    return {"component": "VRow",
-            "props": {"class": "mb-3 align-end"},
-            "content": [hero] + cells}
+    return _node(
+        "ptrk-hero",
+        content=[
+            _node("ptrk-anchor" + ("" if risky else " ptrk-anchor--clear"),
+                  content=anchor_content),
+            _node("ptrk-metrics", content=metrics),
+        ],
+    )
+
+
+def _dot_class(tone: str) -> str:
+    """圆点色类名。"""
+    return {"ok": "ptrk-dot ptrk-dot--ok", "warn": "ptrk-dot ptrk-dot--warn",
+            "bad": "ptrk-dot ptrk-dot--bad"}.get(tone, "ptrk-dot ptrk-dot--idle")
+
+
+def _trust_meter(stats: Dict[str, Any], report: Optional[Report]) -> dict:
+    """
+    规则库可信度条。
+
+    这个模块的唯一目的是让用户看到"数据质量"，而不是"系统运行正常"。
+    一个规则库有 80% 未核对时，页面绝不能给绿色对勾——所以判断结论和
+    颜色都由「已核对占比」算出来，不能写死。
+
+    比例用一条分段条表达，不用 VProgressLinear：宿主没有实现那个组件，
+    写了不会报错，只会静默少一块。
+    """
+    total = stats.get("total", 0)
+    by_conf = stats.get("by_confidence") or {}
+    verified = by_conf.get("verified", 0)
+    unverified = by_conf.get("unverified", 0)
+    stale = by_conf.get("stale", 0)
+    incomplete = stats.get("incomplete_count", 0)
+
+    if total == 0:
+        verdict, tone = "规则库为空", "idle"
+    elif verified / total >= 0.6:
+        verdict, tone = "可信度良好", "ok"
+    elif verified / total >= 0.3:
+        verdict, tone = "部分规则未核对", "warn"
+    else:
+        verdict, tone = "可靠性偏低，多数规则未核对", "bad"
+
+    ratio = int(round(verified / total * 100)) if total else 0
+
+    head: List[dict] = [
+        _node("ptrk-meter__title", "规则库可信度"),
+        _node(f"ptrk-meter__verdict ptrk-meter__verdict--{tone}", verdict),
+        _node("ptrk-meter__ratio", f"{ratio}% 原文已核对" if total else "—"),
+    ]
+
+    bar: List[dict] = []
+    if total:
+        for count, seg in ((verified, "ok"), (unverified, "warn"), (stale, "bad")):
+            if count <= 0:
+                continue
+            bar.append({
+                "component": "div",
+                "props": {"class": f"ptrk-meter__seg ptrk-meter__seg--{seg}",
+                          "style": f"width:{count / total * 100:.4f}%"},
+            })
+
+    legend: List[dict] = [
+        _node("ptrk-meter__legend-item", content=[
+            _node("ptrk-dot ptrk-dot--ok"),
+            _span("已核对 "), _b(str(verified)),
+        ]),
+        _node("ptrk-meter__legend-item", content=[
+            _node("ptrk-dot ptrk-dot--warn"),
+            _span("未核对 "), _b(str(unverified)),
+        ]),
+    ]
+    if stale:
+        legend.append(_node("ptrk-meter__legend-item", content=[
+            _node("ptrk-dot ptrk-dot--bad"),
+            _span("可能过时 "), _b(str(stale)),
+        ]))
+    if incomplete:
+        legend.append(_node("ptrk-meter__legend-item", content=[
+            _span("缺关键信息 "), _b(str(incomplete)),
+        ]))
+    legend.append(_node("ptrk-meter__legend-item",
+                        content=[_span("共 "), _b(str(total)), _span(" 条")]))
+
+    content: List[dict] = [
+        _node("ptrk-meter__head", content=head),
+        _node("ptrk-meter__bar", content=bar,
+              role="img",
+              **{"aria-label": f"规则库共 {total} 条，已核对 {verified} 条，未核对 {unverified} 条"}),
+        _node("ptrk-meter__legend", content=legend),
+    ]
+    if total and verified / total < 0.6:
+        content.append(_muted(
+            "未核对的规则可能与你账号的适用条款不同。建议逐条对照站点规则页后标为「原文已核对」。",
+            "text-caption text-medium-emphasis mt-2",
+        ))
+    if report is not None:
+        content.append(_muted(f"上次检查：{report.generated_at}",
+                              "text-caption text-disabled mt-1"))
+    return _node("ptrk-meter", content=content)
 
 
 def _expansion_panels(panels: List[dict]) -> dict:
     """把若干折叠面板组装成组。"""
     return {"component": "VExpansionPanels",
-            "props": {"multiple": True, "flat": True},
+            "props": {"variant": "accordion", "multiple": True, "flat": True},
             "content": panels}
 
 
@@ -322,6 +695,9 @@ def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
     没有与之配套的 v-model 绑定，写了也不会生效（还会让人误以为能控制）。
     "默认展开"的意图因此体现在**排序**上——重要的组排在最前面，
     用户点开的第一组就是最该看的那一组。所有面板初始都是收起状态。
+
+    标题里只放数量徽标，不再追加「N 项」的副文案：数量已经是扫读锚点，
+    同一信息说两遍会让人以为标题和正文对不上。
     """
     # 数量为 0 时不要显示"0"徽标：0 是个需要解读的数字，而空组本来就要靠
     # 文案说明（比如"没有账号风险"）。这里给一个对勾替代，扫一眼就知道没事。
@@ -330,23 +706,18 @@ def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
     else:
         badge = _chip("✓", "success", size="small")
 
+    title_content: List[dict] = [
+        badge,
+        # 标题用 body-2 + medium：比 caption 明确，又不抢上面 section 标题的层级
+        _node("ptrk-panel-title__text", title),
+    ]
+
     return {
         "component": "VExpansionPanel",
         "content": [
             {
                 "component": "VExpansionPanelTitle",
-                "content": [{
-                    "component": "div",
-                    "props": {"class": "d-flex align-center flex-wrap ga-2 py-1"},
-                    "content": [
-                        badge,
-                        # 标题用 body-1 + medium：比 caption 明确，又不抢
-                        # 上面 section 标题（subtitle-2 bold）的层级
-                        {"component": "span",
-                         "props": {"class": "text-body-2 font-weight-medium"},
-                         "text": title},
-                    ],
-                }],
+                "content": [_node("ptrk-panel-title", content=title_content)],
             },
             {"component": "VExpansionPanelText", "content": body},
         ],
@@ -357,11 +728,38 @@ def _panel(title: str, count: int, color: str, body: List[dict]) -> dict:
 
 
 def build_form() -> List[dict]:
-    """返回配置表单页面 JSON。"""
-    return [{
-        "component": "VForm",
-        "content": [
+    """
+    返回配置表单页面 JSON。
+
+    同样要带 style 节点：表单里用了 ``_section()`` 作分区标题，而它的竖线与
+    延伸细线都来自 ``.ptrk-sec*`` 规则。不带样式时这些 div 会退化成几个紧挨的
+    文字（「运行」「规则库」看起来像输入框的标签），分区感完全丢失。
+
+    根类只包住表单内容，不包 ``VForm`` 本身：``VForm`` 需要占满宿主对话框宽度，
+    套进 flex 容器后宽度由内容决定，输入框会缩成一列。
+    """
+    return [
+        {"component": "style", "text": _PAGE_CSS},
+        {
+            "component": "VForm",
+            "content": [
+                _node(ROOT_CLASS, content=[
+            _row(_col([{
+                "component": "VAlert",
+                "props": {
+                    "type": "info",
+                    "variant": "tonal",
+                    "density": "compact",
+                    "class": "mb-2",
+                    "text": (
+                        "本插件只读取 MoviePilot 已有的站点与账号数据，不会访问任何 PT 站点页面，"
+                        "不签到、不刷流、不下种。规则数据来自内置预置与你的手动录入。"
+                    ),
+                },
+            }], cols=12)),
+
             # ---- 运行 ----
+            _section("运行", spaced=True),
             _row(
                 _switch("enabled", "启用插件",
                         "关闭后不再定时检查，页面仍可手动查看", md=4),
@@ -369,7 +767,7 @@ def build_form() -> List[dict]:
                         "只在有需要处理的问题时才发送", md=4),
                 _switch("only_when_risky", "仅在有风险时通知",
                         "关掉会每天收到一条「一切正常」", md=4,
-                        show="!!model.notify"),
+                        show_when="notify"),
             ),
             _row(
                 _text("cron", "检查周期（Cron）",
@@ -379,23 +777,11 @@ def build_form() -> List[dict]:
                         "定期告诉你规则库有多少条没核对、多少条缺信息", md=4),
                 _text("digest_cron", "摘要周期（Cron）",
                       "默认每周一上午 10 点", md=4,
-                      placeholder="0 10 * * 1", show="!!model.notify_digest"),
+                      placeholder="0 10 * * 1", show_when="notify_digest"),
             ),
-            _row(_col([{
-                "component": "VAlert",
-                "props": {
-                    "type": "info",
-                    "variant": "tonal",
-                    "density": "compact",
-                    "text": (
-                        "本插件只读取 MoviePilot 已有的站点与账号数据，不会访问任何 PT 站点页面，"
-                        "不签到、不刷流、不下种。规则数据来自内置预置与你的手动录入。"
-                    ),
-                },
-            }], cols=12)),
 
             # ---- 规则库 ----
-            _section("规则库"),
+            _section("规则库", spaced=True),
             _row(
                 _switch("include_mp_only", "显示 MoviePilot 里的全部站点",
                         "包括还没有规则资料的站——它们更需要你去补录", md=6),
@@ -408,7 +794,7 @@ def build_form() -> List[dict]:
             ),
 
             # ---- 提醒项目 ----
-            _section("提醒哪些项目"),
+            _section("提醒哪些项目", spaced=True),
             _row(
                 _switch("warn_hr", "H&R 风险",
                         "站点有 H&R 但你当前没有做种", md=4),
@@ -449,17 +835,23 @@ def build_form() -> List[dict]:
                     ),
                 },
             }], cols=12)),
-        ],
-    }]
+                ]),
+            ],
+        },
+    ]
 
 
 # ---------------------------------------------------------------------- 按钮
 
 
 def _button(label: str, path: str, plugin_id: str, color: str = "primary",
-            params: Optional[Dict[str, Any]] = None, size: str = "small") -> dict:
+            params: Optional[Dict[str, Any]] = None, size: str = "small",
+            variant: str = "tonal") -> dict:
     """
     生成调用插件 API 的按钮。
+
+    不要凭猜给按钮加 ``loading`` / ``disabled``：宿主是否实现无法验证，
+    失效是静默的。需要反馈就靠文字说明或后端状态。
 
     :param label: 按钮文字
     :param path: API 路径（不含 plugin/{id}/ 前缀）
@@ -467,10 +859,13 @@ def _button(label: str, path: str, plugin_id: str, color: str = "primary",
     :param color: 颜色
     :param params: 请求参数
     :param size: 尺寸
+    :param variant: 视觉样式
     """
+    props: Dict[str, Any] = {"size": size, "class": "me-2", "color": color,
+                             "variant": variant}
     return {
         "component": "VBtn",
-        "props": {"size": size, "class": "me-2", "color": color, "variant": "tonal"},
+        "props": props,
         "text": label,
         "events": {"click": {
             "api": f"plugin/{plugin_id}/{path}",
@@ -484,29 +879,44 @@ def _action_bar(plugin_id: str) -> dict:
     """
     生成顶部操作栏。
 
-    摘要按钮下面附一行冷却说明。这不是装饰：冷却期内点按钮会返回
+    摘要按钮旁附一行冷却说明。这不是装饰：冷却期内点按钮会返回
     「刚刚已发送过摘要，请 XX 秒后再试」，用户看到这句提示如果事先不知道
     有这个机制，很容易以为是按钮坏了或插件出故障。提前写清能省掉一轮排查。
     """
-    return {
-        "component": "div",
-        "props": {"class": "my-3"},
-        "content": [
-            {
-                "component": "div",
-                "props": {"class": "d-flex flex-wrap align-center"},
-                "content": [
-                    _button("立即检查", "check", plugin_id),
-                    _button("发送摘要", "digest", plugin_id, color="secondary"),
-                    _button("导出规则库", "export", plugin_id, color="grey"),
-                ],
-            },
-            _muted("摘要设有 90 秒冷却：连点或定时任务同时触发时只会发出一条，不会重复推送。"),
-        ],
-    }
+    return _node("ptrk-actions", content=[
+        _button("立即检查", "check", plugin_id),
+        _button("发送摘要", "digest", plugin_id, color="secondary"),
+        _button("导出规则库", "export", plugin_id, color="grey"),
+        _node("ptrk-actions__note",
+              "摘要设有 90 秒冷却：连点或定时任务同时触发时只会发出一条，不会重复推送。"),
+    ])
 
 
 # ---------------------------------------------------------------------- 表格
+
+
+def _table(headers: List[str], rows: List[dict], cls: str = "") -> dict:
+    """
+    生成紧凑表格。表头只给文字，样式全部由 .ptrk-table 控制。
+
+    ``cls`` 用于附加版式修饰类（如 ``ptrk-table--sites`` 的列宽分配）。
+    """
+    return {
+        "component": "VTable",
+        "props": {"density": "compact", "hover": True,
+                  "class": "ptrk-table" + (f" {cls}" if cls else "")},
+        "content": [
+            {
+                "component": "thead",
+                "content": [{
+                    "component": "tr",
+                    "content": [{"component": "th", "props": {"class": "text-start"},
+                                 "text": h} for h in headers],
+                }],
+            },
+            {"component": "tbody", "content": rows},
+        ],
+    }
 
 
 def _rule_table(views: List[SiteView], limit: int = MAX_ROWS) -> dict:
@@ -519,46 +929,46 @@ def _rule_table(views: List[SiteView], limit: int = MAX_ROWS) -> dict:
     rows: List[dict] = []
     for view in views[:limit]:
         rule = view.rule
+        site_cell = {"component": "td", "props": {"class": "text-start"}, "content": [
+            {"component": "div", "props": {"class": "font-weight-medium"},
+             "text": view.display_name()},
+            _muted(view.domain),
+        ]}
+
         if rule is None:
             rows.append({
                 "component": "tr",
                 "content": [
-                    {"component": "td", "content": [
-                        {"component": "div", "props": {"class": "font-weight-medium"}, "text": view.display_name()},
-                        _muted(view.domain),
-                    ]},
+                    site_cell,
                     {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
                     {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
                     {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
-                    {"component": "td", "content": [_chip("无规则档案", "grey")]},
+                    {"component": "td", "content": [_chip("无规则档案", "grey")],
+                     "props": {"class": "text-start"}},
                     {"component": "td", "content": [
                         _chip("待补充", "warning") if view.in_mp else _chip("未加入 MP", "grey"),
-                    ]},
+                    ], "props": {"class": "text-start"}},
                 ],
             })
             continue
 
-        hr_cell = _hr_summary(rule)
-        login_cell = _login_summary(rule)
-        checkin_cell = rule.checkin.label if rule.checkin is not None else "未查到"
-
+        conf = rule.effective_confidence()
         rows.append({
             "component": "tr",
             "content": [
-                {"component": "td", "content": [
-                    {"component": "div", "props": {"class": "font-weight-medium"}, "text": view.display_name()},
-                    _muted(view.domain),
-                ]},
-                {"component": "td", "props": {"class": "text-caption text-no-wrap"}, "text": hr_cell},
-                {"component": "td", "props": {"class": "text-caption text-no-wrap"}, "text": login_cell},
-                {"component": "td", "props": {"class": "text-caption text-no-wrap"}, "text": checkin_cell},
-                {"component": "td", "content": [
-                    _chip(rule.effective_confidence().label,
-                          _CONFIDENCE_COLORS.get(rule.effective_confidence(), "grey")),
+                site_cell,
+                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
+                 "text": _hr_summary(rule)},
+                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
+                 "text": _login_summary(rule)},
+                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
+                 "text": rule.checkin.label if rule.checkin is not None else "未查到"},
+                {"component": "td", "props": {"class": "text-start"}, "content": [
+                    _chip(conf.label, _CONFIDENCE_COLORS.get(conf, "grey")),
                     _chip(rule.source.label, _SOURCE_COLORS.get(rule.source, "grey"),
                           **{"class": "ms-1"}),
                 ]},
-                {"component": "td", "content": [
+                {"component": "td", "props": {"class": "text-start"}, "content": [
                     _chip("MP 已配置", "success") if view.in_mp else _chip("未加入 MP", "grey"),
                 ]},
             ],
@@ -574,27 +984,8 @@ def _rule_table(views: List[SiteView], limit: int = MAX_ROWS) -> dict:
             }],
         }]
 
-    return {
-        "component": "VTable",
-        "props": {"density": "compact", "hover": True},
-        "content": [
-            {
-                "component": "thead",
-                "content": [{
-                    "component": "tr",
-                    "content": [
-                        {"component": "th", "text": "站点"},
-                        {"component": "th", "text": "H&R"},
-                        {"component": "th", "text": "不登录封号"},
-                        {"component": "th", "text": "签到"},
-                        {"component": "th", "text": "数据可信度"},
-                        {"component": "th", "text": "MoviePilot"},
-                    ],
-                }],
-            },
-            {"component": "tbody", "content": rows},
-        ],
-    }
+    return _table(["站点", "H&R", "不登录封号", "签到", "数据可信度", "MoviePilot"],
+                  rows, cls="ptrk-table--sites")
 
 
 def _hr_summary(rule: SiteRule) -> str:
@@ -657,53 +1048,38 @@ def _site_panels(views: List[SiteView]) -> List[dict]:
     return panels
 
 
-def _risk_table(risks: List[Risk]) -> dict:
-    """风险列表。"""
-    rows = [{
-        "component": "tr",
-        "content": [
-            {
-                "component": "td",
-                "props": {"class": "text-no-wrap"},
-                "content": [_chip(r.level.label, _LEVEL_COLORS.get(r.level, "grey"))],
-            },
-            {
-                "component": "td",
-                "content": [
-                    {"component": "div", "props": {"class": "font-weight-medium"}, "text": r.title},
-                    *[_muted(line) for line in (r.detail or "").splitlines() if line][:4],
-                    *([{"component": "div",
-                        "props": {"class": "text-caption text-primary mt-1"},
-                        "text": f"→ {r.suggestion}"}] if r.suggestion else []),
-                ],
-            },
-        ],
-    } for r in risks[:MAX_ROWS]]
+def _risk_card(risk: Risk) -> dict:
+    """
+    一条风险一张卡。
 
-    if not rows:
-        return {
-            "component": "VAlert",
-            "props": {"type": "success", "variant": "tonal", "class": "my-3",
-                      "text": "本次检查未发现需要处理的问题。"},
-        }
+    以前是「级别 | 问题」两列表格，问题是明细和标题挤在同一格，一条风险占三行，
+    十条就成一堵墙。改成卡片后：标题一行、明细每行一条、建议单独一行带箭头，
+    扫读顺序是「哪严重 → 哪个站 → 发生了什么 → 我该做什么」。
+    """
+    content: List[dict] = [
+        _node("ptrk-risk__head", content=[
+            _chip(risk.level.label, _LEVEL_COLORS.get(risk.level, "grey"), size="x-small"),
+            _node("ptrk-risk__title", risk.title),
+            _node("ptrk-risk__site", risk.site_name or risk.site_domain),
+        ]),
+    ]
+    for line in [x for x in (risk.detail or "").splitlines() if x.strip()][:4]:
+        content.append(_node("ptrk-risk__line", line))
+    if risk.suggestion:
+        content.append(_node("ptrk-risk__act", content=[
+            _span("→"), _span(risk.suggestion),
+        ]))
+    return _node(f"ptrk-risk ptrk-risk--{risk.level.value}", content=content)
 
-    return {
-        "component": "VTable",
-        "props": {"density": "compact", "hover": True},
-        "content": [
-            {
-                "component": "thead",
-                "content": [{
-                    "component": "tr",
-                    "content": [
-                        {"component": "th", "text": "级别", "props": {"class": "text-no-wrap"}},
-                        {"component": "th", "text": "问题"},
-                    ],
-                }],
-            },
-            {"component": "tbody", "content": rows},
-        ],
-    }
+
+def _risk_cards(risks: List[Risk]) -> List[dict]:
+    """风险卡片列表，超量时给出截断说明。"""
+    cards = [_risk_card(r) for r in risks[:MAX_RISK_CARDS]]
+    if len(risks) > MAX_RISK_CARDS:
+        cards.append(_muted(
+            f"只显示前 {MAX_RISK_CARDS} 条，共 {len(risks)} 条。完整的结构化数据可通过插件 /report 接口获取。"
+        ))
+    return cards
 
 
 def _group_risks(risks: List[Risk]) -> Dict[str, List[Risk]]:
@@ -724,8 +1100,8 @@ def _risk_panels(risks: List[Risk]) -> List[dict]:
     """
     风险分组的折叠区。
 
-    每组的标题带数量，展开后才是明细。只有「账号风险」默认展开——如果这一组
-    是空的，标题上会显示 0，用户一眼就知道没有紧急事项，不必展开任何东西。
+    每组的标题带数量，展开后才是明细。只有「账号风险」在为空时也保留：
+    如果直接隐藏，用户不知道是"真的没事"还是"插件没检查"。
     """
     grouped = _group_risks(risks)
     panels: List[dict] = []
@@ -735,9 +1111,7 @@ def _risk_panels(risks: List[Risk]) -> List[dict]:
             # 空的次要分组直接不显示，避免页面被一堆「0」占满
             continue
         if items:
-            body: List[dict] = [_muted(hint), _risk_table(items)]
-            if len(items) > MAX_ROWS:
-                body.append(_muted(f"只显示前 {MAX_ROWS} 条，共 {len(items)} 条。"))
+            body: List[dict] = [_muted(hint)] + _risk_cards(items)
         else:
             body = [{
                 "component": "VAlert",
@@ -763,7 +1137,7 @@ def _site_panel(view: SiteView) -> dict:
     rule = view.rule
     contents: List[dict] = []
 
-    # 标题行
+    # ---- 标题行 ----
     header: List[dict] = [{
         "component": "span",
         "props": {"class": "text-subtitle-1 font-weight-bold me-2"},
@@ -780,8 +1154,7 @@ def _site_panel(view: SiteView) -> dict:
         header.append(_chip("MP 已配置", "success", **{"class": "ms-1"}))
     else:
         header.append(_chip("未加入 MP", "grey", **{"class": "ms-1"}))
-    contents.append({"component": "div", "props": {"class": "d-flex flex-wrap align-center mb-2"},
-                     "content": header})
+    contents.append(_node("d-flex flex-wrap align-center ga-2 mb-1", content=header))
     contents.append(_muted(view.domain))
 
     if rule is None:
@@ -813,8 +1186,7 @@ def _site_panel(view: SiteView) -> dict:
                 },
             })
         elif rule.source is not RuleSource.USER:
-            suggestion = infer_confidence(rule)
-            if suggestion is Confidence.VERIFIED:
+            if infer_confidence(rule) is Confidence.VERIFIED:
                 contents.append({
                     "component": "VAlert",
                     "props": {
@@ -826,37 +1198,38 @@ def _site_panel(view: SiteView) -> dict:
 
         contents.extend(_rule_detail_rows(rule))
 
-    # 账号现状
+    # ---- 账号现状 ----
     account: List[dict] = []
     if view.user_level:
-        account.append(_muted(f"等级：{view.user_level}"))
+        account.append(_span(content=[_span("等级 "), _b(view.user_level)]))
     if view.ratio is not None or view.has_no_download:
         # 下载量为 0 显示 ∞，与站点页面一致；照搬 MP 存的 0.00 会误导用户
-        account.append(_muted(f"分享率：{view.ratio_display()}"))
+        account.append(_span(content=[_span("分享率 "), _b(view.ratio_display())]))
     if view.seeding is not None:
-        account.append(_muted(f"做种数：{view.seeding:g}"))
-    if view.last_active:
-        account.append(_muted(f"数据采集于 {view.last_active}（这是采集时间，不是你的登录时间）"))
-    if view.credential_error:
-        account.append(_muted(f"凭据问题：{view.credential_error}"))
+        account.append(_span(content=[_span("做种 "), _b(f"{view.seeding:g}")]))
     if account:
         contents.append(_section("账号现状"))
-        contents.extend(account)
+        contents.append(_node("ptrk-account", content=account))
+    if view.last_active:
+        contents.append(_muted(
+            f"数据采集于 {view.last_active}（这是采集时间，不是你的登录时间）",
+            "text-caption text-disabled mt-1",
+        ))
+    if view.credential_error:
+        contents.append(_muted(f"凭据问题：{view.credential_error}",
+                              "text-caption text-error mt-1"))
 
-    # 规则原文
+    # ---- 规则原文 ----
     if rule is not None and rule.rule_text:
         contents.append(_section("规则原文"))
-        contents.append({
-            "component": "div",
-            "props": {"class": "text-caption pa-2", "style": "white-space: pre-wrap; background: rgba(0,0,0,0.03); border-radius: 4px;"},
-            "text": rule.rule_text.strip(),
-        })
+        contents.append(_node("ptrk-quote", rule.rule_text.strip()))
         if rule.source_url:
-            contents.append(_muted(f"出处：{rule.source_url}", "text-caption mt-1 text-medium-emphasis"))
+            contents.append(_muted(f"出处：{rule.source_url}",
+                                   "text-caption mt-1 text-medium-emphasis"))
 
     return {
         "component": "VCard",
-        "props": {"variant": "outlined", "class": "mb-3"},
+        "props": {"variant": "outlined", "class": "mb-3 rounded-lg"},
         "content": [{"component": "VCardText", "content": contents}],
     }
 
@@ -956,24 +1329,28 @@ def _rule_detail_rows(rule: SiteRule) -> List[dict]:
         rows.append({
             "component": "tr",
             "content": [
-                {
-                    "component": "td",
-                    "props": {"class": "text-caption text-no-wrap font-weight-medium",
-                              "style": "width: 100px;"},
-                    "text": label,
-                },
-                {"component": "td", "props": {"class": "text-caption"}, "content": cell_content},
+                {"component": "td", "props": {"class": "text-start ptrk-kv__k"}, "text": label},
+                {"component": "td", "props": {"class": "text-start"}, "content": cell_content},
             ],
         })
 
-    return [{
-        "component": "VTable",
-        "props": {"density": "compact", "class": "mt-2"},
-        "content": [{"component": "tbody", "content": rows}],
-    }]
+    return [_table(["项目", "要求"], rows)]
 
 
 # ---------------------------------------------------------------------- 主页面
+
+
+def _page(root: List[dict]) -> List[dict]:
+    """
+    把页面主体包成宿主可直接渲染的组件列表。
+
+    **这是唯一的出口**：style 节点必须和根节点一起返回。少写 style 的后果是
+    整页无样式——不报错，只是所有 .ptrk-* 规则都不生效，hero 退化成裸文字流。
+    之前单站详情分支自己拼了一个 ``[_node(ROOT_CLASS, ...)]``，就漏掉了 style，
+    主表页正常、详情页全裸，靠肉眼对比截图才发现。
+    """
+    return [{"component": "style", "text": _PAGE_CSS},
+            _node(ROOT_CLASS, content=root)]
 
 
 def build_page(
@@ -995,41 +1372,50 @@ def build_page(
     :param detail_domain: 指定展示哪个站点的详情；空则展示总表
     :return: 页面组件列表
     """
-    blocks: List[dict] = []
     all_views = views or (report.views if report else [])
     stats = ruleset_stats or {}
 
-    # ---- 顶部：数字条 + 可收起的说明 ----
+    root: List[dict] = []
+
+    # ---- 顶部：数字条 + 可信度条 ----
     #
     # 原来这里是整张黄色告警卡，把所有说明摊开写，一屏看不到重点。
-    # 现在先给数字，说明收进折叠区：用户想深究才展开。
-    blocks.append(_stats_row(stats, report))
-    blocks.append(_health_card(stats, report))
+    # 现在先给数字与比例，说明收进折叠区：用户想深究才展开。
+    root.append(_stats_row(stats, report))
+    root.append(_trust_meter(stats, report))
 
     # ---- 采集错误 ----
     if errors:
-        blocks.append({
+        root.append({
             "component": "VAlert",
             "props": {
                 "type": "warning", "variant": "tonal", "density": "compact",
-                "class": "my-3",
                 "text": "部分数据读取失败：" + "；".join(errors[:3]),
             },
         })
 
-    blocks.append(_action_bar(plugin_id))
+    root.append(_action_bar(plugin_id))
 
     # ---- 单站详情模式 ----
+    #
+    # 两个 return 必须走同一个出口 ``_page()``：之前这里直接
+    # ``return [_node(ROOT_CLASS, ...)]``，漏掉了 style 节点，结果是详情页
+    # 完全无样式——hero 退化成一行行裸文字，而主表页正常。这种"只有一个分支
+    # 坏掉"的 bug 靠读代码很难发现，靠截图一眼就能看到。
     if detail_domain:
         target = next(
             (v for v in all_views if v.domain == detail_domain or v.display_name() == detail_domain),
             None,
         )
         if target is not None:
-            blocks.append(_site_panel(target))
-            blocks.append(_button("返回总表", "check", plugin_id, color="grey"))
-            return blocks
-        blocks.append({
+            root.append(_site_panel(target))
+            # 必须包一层：VCardText 是 flex 列容器（align-items: stretch），
+            # 直接放 VBtn 会被拉成整行宽的一条，看起来像分隔带而不是按钮。
+            root.append(_node("ptrk-actions",
+                              content=[_button("返回总表", "check", plugin_id,
+                                               color="grey")]))
+            return _page(root)
+        root.append({
             "component": "VAlert",
             "props": {"type": "info", "variant": "tonal",
                       "text": f"没有找到站点「{detail_domain}」。"},
@@ -1038,115 +1424,54 @@ def build_page(
     # ---- 待处理：按「要不要现在动手」分组折叠 ----
     if report is not None:
         if report.risks:
-            blocks.append(_section(f"待处理（{len(report.risks)}）"))
-            blocks.append(_expansion_panels(_risk_panels(report.risks)))
+            root.append(_section("待处理", len(report.risks)))
+            root.append(_expansion_panels(_risk_panels(report.risks)))
         else:
             # 无风险时不建空的分组：一组「0」既没有信息量，又让人以为页面没加载完
-            blocks.append({
+            root.append({
                 "component": "VAlert",
-                "props": {"type": "success", "variant": "tonal", "class": "my-3",
+                "props": {"type": "success", "variant": "tonal",
                           "text": "本次检查未发现需要处理的问题。"},
             })
     else:
-        blocks.append({
+        root.append({
             "component": "VAlert",
             "props": {
-                "type": "info", "variant": "tonal", "class": "my-3",
+                "type": "info", "variant": "tonal",
                 "text": "还没有检查过。点「立即检查」开始，或等定时任务自动运行。",
             },
         })
 
     # ---- 站点规则：按状态分组折叠 ----
+    root.append(_section("站点规则", len(all_views)))
     site_panels = _site_panels(all_views)
-    blocks.append(_section(f"站点规则（{len(all_views)}）"))
     if site_panels:
-        blocks.append(_expansion_panels(site_panels))
+        root.append(_expansion_panels(site_panels))
     else:
-        blocks.append({
+        root.append({
             "component": "VAlert",
             "props": {"type": "info", "variant": "tonal", "density": "compact",
                       "text": "规则库为空。先在 MoviePilot 添加站点，或点下方「录入规则」。"},
         })
 
     # ---- 数据来源说明 ----
-    blocks.append({
+    #
+    # 拆成两行而不是一整段长文本：单行超长时，宿主对话框底部会把最后一行切掉
+    # （截图里就是这样），拆行后每行都短，怎么折都不会丢字。
+    root.append({
         "component": "VAlert",
         "props": {
-            "type": "info", "variant": "tonal", "density": "compact", "class": "mt-4",
-            "text": (
-                "「已核对」表示你确认过这条规则与站点原文一致；「未核对」是内置预置或他人分享的起点数据。"
-                "本插件不访问 PT 站点页面，规则数据不会自动更新——站点规则变更需要你自己重新核对。"
-            ),
+            "type": "info", "variant": "tonal", "density": "compact",
         },
+        "content": [
+            _node("", "「原文已核对」表示你确认过这条规则与站点原文一致；"
+                      "「未核对」是内置预置或他人分享的起点数据。"),
+            _node("", "本插件不访问 PT 站点页面，规则数据不会自动更新——"
+                      "站点规则变更需要你自己重新核对。"),
+        ],
     })
-    return blocks
 
-
-def _health_card(stats: Dict[str, Any], report: Optional[Report]) -> dict:
-    """
-    规则库健康度卡片。
-
-    这个卡片的唯一目的是让用户看到"数据质量"，而不是"系统运行正常"。
-    一个规则库有 80% 未核对时，页面绝不能给绿色对勾。
-    """
-    total = stats.get("total", 0)
-    incomplete = stats.get("incomplete_count", 0)
-    by_conf = stats.get("by_confidence") or {}
-    unverified = by_conf.get("unverified", 0)
-    stale = by_conf.get("stale", 0)
-    verified = by_conf.get("verified", 0)
-
-    # 可信比例决定颜色：一半以上已核对才算健康
-    if total == 0:
-        color, headline = "grey", "规则库为空"
-    elif verified / total >= 0.6:
-        color, headline = "success", "规则库覆盖较好"
-    elif verified / total >= 0.3:
-        color, headline = "warning", "规则库部分未核对"
-    else:
-        color, headline = "error", "规则的可靠性偏低"
-
-    numbers: List[dict] = [
-        _chip(f"共 {total} 条", "grey"),
-        _chip(f"已核对 {verified}", "success"),
-        _chip(f"未核对 {unverified}", "warning"),
-    ]
-    if stale:
-        numbers.append(_chip(f"可能过时 {stale}", "error"))
-    if incomplete:
-        numbers.append(_chip(f"缺关键信息 {incomplete}", "warning"))
-
-    detail: List[dict] = []
-    if total and verified / total < 0.6:
-        detail.append(_muted(
-            "未核对的规则可能与你账号的适用条款不同。建议逐条对照站点规则页后标为「已核对」。"
-        ))
-    if report is not None:
-        detail.append(_muted(f"上次检查：{report.generated_at}"))
-
-    return {
-        "component": "VExpansionPanels",
-        "props": {"multiple": True, "flat": True, "class": "mb-3"},
-        "content": [{
-            "component": "VExpansionPanel",
-            "content": [
-                {
-                    "component": "VExpansionPanelTitle",
-                    "content": [{
-                        "component": "div",
-                        "props": {"class": "d-flex align-center flex-wrap ga-2"},
-                        "content": [
-                            {"component": "span",
-                             "props": {"class": f"text-subtitle-2 font-weight-medium text-{color}"},
-                             "text": headline},
-                            *numbers,
-                        ],
-                    }],
-                },
-                {"component": "VExpansionPanelText", "content": detail or [_muted("没有更多说明。")]},
-            ],
-        }],
-    }
+    return _page(root)
 
 
 def build_dashboard(
@@ -1156,8 +1481,11 @@ def build_dashboard(
     """
     仪表板卡片。
 
-    仪表板上只放两类数字：**会封号的**（严重风险）和**不可靠的**（未核对规则）。
+    仪表板上只放两类数字：**会封号的**（账号风险）和**不可靠的**（未核对规则）。
     其他指标放详情页——仪表板放太多数字，用户一个都不会看。
+
+    仪表板不挂自定义样式：那段 CSS 会进主程序首页的 ``<head>``，
+    而首页同时有十几个插件的卡片，样式越少越安全。这里只用 Vuetify 工具类。
     """
     stats = ruleset_stats or {}
     content: List[dict] = []
@@ -1171,11 +1499,14 @@ def build_dashboard(
                     f"{stats.get('by_confidence', {}).get('unverified', 0)} 条未核对。",
         }]
 
-    critical = report.critical_count()
+    action = sum(
+        1 for r in report.risks
+        if _RISK_GROUP_OF.get(r.kind.value, GROUP_DATA) == GROUP_ACTION
+    )
     warning = report.warning_count()
 
-    if critical:
-        color, headline = "error", f"{critical} 项需立即处理"
+    if action:
+        color, headline = "error", f"{action} 项需立即处理"
     elif warning:
         color, headline = "warning", f"{warning} 项需留意"
     else:
@@ -1202,9 +1533,10 @@ def build_dashboard(
     for risk in [r for r in report.risks if r.level is not RiskLevel.INFO][:3]:
         content.append({
             "component": "div",
-            "props": {"class": "text-caption mt-1"},
+            "props": {"class": "text-caption mt-1 d-flex align-center"},
             "content": [
-                _chip(risk.level.label, _LEVEL_COLORS.get(risk.level, "grey"), **{"class": "me-1"}),
+                _chip(risk.level.label, _LEVEL_COLORS.get(risk.level, "grey"),
+                      **{"class": "me-1"}),
                 {"component": "span", "text": risk.title},
             ],
         })

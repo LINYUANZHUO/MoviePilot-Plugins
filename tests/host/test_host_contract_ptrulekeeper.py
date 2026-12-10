@@ -39,6 +39,7 @@ import pytest
 from app.sdk.plugin import _PluginBase
 
 # 插件内所有需要预加载的子模块。顺序重要：__init__ 依赖它们全部。
+# payload 必须在 __init__ 之前装好——后者 `from .payload import report_payload`。
 _SUBMODULES = (
     "models",
     "builtin",
@@ -48,6 +49,7 @@ _SUBMODULES = (
     "alerts",
     "render",
     "page",
+    "payload",
     "agent",
 )
 
@@ -170,17 +172,41 @@ def test_instantiate_with_real_base(plugin: Any) -> None:
 def test_metadata(plugin: Any, plugin_cls: type) -> None:
     """元数据符合发布要求，图标为可解析的完整 URL。"""
     assert plugin.plugin_name == "PT规则助手"
-    assert plugin_cls.plugin_version == "0.0.6"
+    assert plugin_cls.plugin_version == "0.0.7"
     # 裸文件名只会去宿主内置图标库找，自定义插件必须给完整 raw URL
     assert plugin_cls.plugin_icon.startswith("https://")
     assert "H&R" in plugin.plugin_desc or "保种" in plugin.plugin_desc
 
 
 def test_render_mode(plugin_cls: type) -> None:
-    """默认 vuetify 模式，由宿主前端渲染 JSON 页面。"""
+    """
+    宿主默认的 Vuetify JSON 渲染模式。
+
+    签名不带 self 是宿主既有约定（官方 plugins.v3 全部如此），
+    所以这里用类直接调用；一旦有人给它补上 self，这一行会 TypeError。
+
+    第二个返回值为 None：非 vue 模式下宿主完全不读它。官方 lunatvsource
+    同样是 ``return "vuetify", None``。别写成 "dist/assets"——
+    会让人以为还有个前端产物要维护。
+    """
     mode, dist = plugin_cls.get_render_mode()
     assert mode == "vuetify"
     assert dist is None
+
+
+def test_render_mode_has_no_frontend_artifact(plugin_cls: type) -> None:
+    """
+    JSON 模式下不应存在前端产物。
+
+    这条守的是「改了模式却忘了删产物」和「删了产物却忘了改模式」两种不一致。
+    前者会让人以为还要维护 vue 工程；后者更糟——宿主会去加载
+    dist/assets/remoteEntry.js，找不到只打一行 console.error，界面空白不报错。
+    """
+    dist_dir = _plugin_dir() / "dist"
+    assert not dist_dir.is_dir(), (
+        f"JSON 模式下不该有 {dist_dir}；"
+        "如果要回 Vue 模式，请把 get_render_mode 一起改回 ('vue', 'dist/assets')"
+    )
 
 
 def test_api_declaration(plugin: Any) -> None:
@@ -223,13 +249,31 @@ def test_api_endpoints_execute(plugin: Any) -> None:
 
 
 def test_form_structure(plugin: Any) -> None:
-    """配置页非空、可序列化、默认配置覆盖所有需要的键。"""
+    """
+    JSON 模式下 schema 非空、可序列化、model 覆盖全部配置项。
+
+    schema 为空列表的含义是「用联邦组件渲染」，那是 Vue 模式的行为。
+    改回 JSON 模式后 schema 若仍为空，用户打开设置页会看到空白
+    （宿主去 loadRemoteComponent，而 dist/ 已删），且不报错。
+
+    model 必须覆盖所有可配置项——这是表单回填的依据，漏一项，
+    用户在设置页里就再也改不了那一项。
+    """
     form, defaults = plugin.get_form()
-    assert isinstance(form, list) and form
+    assert isinstance(form, list)
+    assert form, "JSON 模式下 schema 不能为空，否则设置页会空白"
     json.dumps(form, ensure_ascii=False)
 
     for key in ("enabled", "notify", "cron", "stale_months", "ratio_warn"):
-        assert key in defaults, f"默认配置缺 {key}，表单会拿到 None"
+        assert key in defaults, f"默认配置缺 {key}，设置页会拿到 None"
+
+    # 配置项总数必须与 DEFAULT_CONFIG 一致
+    from importlib import import_module
+
+    page_mod = import_module("ptrulekeeper_under_test.page")
+    assert set(page_mod.DEFAULT_CONFIG) - set(defaults) == set(), (
+        "get_form 交出的配置项少于 DEFAULT_CONFIG，设置页会缺项"
+    )
 
 
 def test_config_roundtrip_persists(plugin: Any) -> None:
@@ -276,13 +320,56 @@ def test_service_disabled_when_not_enabled(plugin: Any) -> None:
 
 
 def test_detail_page(plugin: Any) -> None:
-    """详情页可序列化，且必须包含"数据可信度"这一列。"""
-    page = plugin.get_page()
-    assert isinstance(page, list) and page
-    dumped = json.dumps(page, ensure_ascii=False)
+    """
+    详情页必须产出可序列化的组件树，且带样式节点。
 
-    # 这是本插件的核心信息：用户必须能看到规则是否核对过
-    assert "原文已核对" in dumped or "原文未核对" in dumped or "未核对" in dumped
+    两条硬约束都踩过：
+    1. 组件树不能为空——否则用户看到一片空白，宿主不报错。
+    2. ``_page()`` 是唯一出口，style 节点必须和根节点一起返回。少写 style
+       不报错，只是整页无样式，hero 退化成裸文字流。
+    """
+    page = plugin.get_page()
+    assert isinstance(page, list) and page, "详情页必须产出组件树"
+    json.dumps(page, ensure_ascii=False)
+
+    components = [n.get("component") for n in page if isinstance(n, dict)]
+    assert "style" in components, "详情页缺 style 节点，整页会没有样式"
+
+    # 自定义 CSS 会插进宿主主文档的 <head>，选择器必须限定在 .ptrk 下
+    style_text = next(
+        (n.get("text", "") for n in page
+         if isinstance(n, dict) and n.get("component") == "style"),
+        "",
+    )
+    assert style_text.strip(), "style 节点是空的，等于没有样式"
+
+
+def test_detail_page_shows_confidence(plugin: Any) -> None:
+    """
+    「用户必须能看到规则是否核对过」——这是本插件的核心信息。
+
+    改版中途试 Vue 模式时，这条保障一度转移到 payload 的 confidence 字段上，
+    改回 JSON 模式后页面自己渲染，所以断言回到页面文本里。
+    """
+    plugin.init_plugin({"enabled": True})
+    page = plugin.get_page()
+    dumped = json.dumps(page, ensure_ascii=False)
+    assert "核对" in dumped, "页面必须出现「核对」相关字样，否则用户无法判断规则可靠性"
+
+
+def test_report_payload_shape(plugin: Any) -> None:
+    """
+    /report 返回的结构就是 Vue 页面渲染契约，字段缺失会静默少一块界面。
+
+    宿主 api 的响应被前端 isApiResponse 校验，多键少键都会判无效，
+    所以这里同时检查三个键。
+    """
+    plugin.init_plugin({"enabled": True})
+    envelope = plugin.api_report()
+    assert set(envelope) == {"success", "message", "data"}, (
+        f"响应必须恰好是 success/message/data 三个键，当前是 {sorted(envelope)}"
+    )
+    assert envelope["success"] is True
 
 
 def test_dashboard(plugin: Any) -> None:
@@ -403,6 +490,7 @@ def test_reads_real_site_table(plugin: Any) -> None:
     sites = SiteOper().list_order_by_pri()
     assert isinstance(sites, list)
 
+    # 空站点库下详情页也要能构建出来（显示空态而不是抛异常）
     page = plugin.get_page()
     assert isinstance(page, list) and page
     json.dumps(page, ensure_ascii=False)

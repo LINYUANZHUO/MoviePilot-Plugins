@@ -133,12 +133,27 @@ ptrulekeeper/
 ├── collector.py  只读 MoviePilot 站点与账号数据
 ├── alerts.py     风险判定（登录、H&R、分享率、凭据、规则质量）
 ├── render.py     通知与详情的纯文本渲染
-├── page.py       Vuetify JSON 页面
+├── payload.py    只读数据接口：把模型转成 JSON-safe 字典（供 /report）
+├── page.py       全部界面：配置表单、规则详情页、仪表盘（Vuetify JSON）
 └── agent.py      智能助手只读工具
 ```
 
-测试：`MyPlugins/tests/v3/ptrulekeeper/`（213 项单元测试）
-宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（28 项，需在宿主环境运行）
+界面走宿主默认的 **Vuetify JSON 模式**：`get_render_mode()` 返回 `("vuetify", None)`，
+宿主直接渲染 `get_form()` / `get_page()` / `get_dashboard()` 返回的组件树。
+**没有前端构建产物**（无 `frontend/`、无 `dist/`、无 npm 依赖），改界面就是改 `page.py`，
+改完重启生效。
+
+第二个返回值写 `None` 而不是 `"dist/assets"`：非 vue 模式下宿主根本不读它，
+写成路径只会让人以为还有个产物要维护。
+
+三个 hook 返回空就会被判为「界面不存在」，改动时别顺手清空：
+
+- `get_form()` 必须返回非空 schema（空 schema 设置页空白，与 Vue 模式相反）
+- `get_page()` 的组件树必须含 `style` 节点，否则整页无样式
+- `get_dashboard()` 的 `elements` 必须非空
+
+测试：`MyPlugins/tests/v3/ptrulekeeper/`（322 项单元测试）
+宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（31 项，需在宿主环境运行）
 
 ```bash
 # 单元测试

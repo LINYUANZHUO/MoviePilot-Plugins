@@ -313,3 +313,17 @@ def test_all_endpoints_declare_post_or_get() -> None:
         assert api.get("methods")
         assert callable(api.get("endpoint"))
         assert api.get("auth") in ("bear", "apikey", None)
+
+
+def test_config_endpoint_removed() -> None:
+    """
+    /config 已在 0.0.7 移除，不该再注册。
+
+    它当初只为 Vue 设置弹窗的 initialConfig 兜底。改回 JSON 模式后
+    宿主的 model 由 get_form() 直接给出，没有使用场景。
+    留着它会让人以为还有一份「接口回填」的路径要维护。
+    """
+    from plugins.v3.ptrulekeeper import PTRuleKeeper
+
+    paths = [api["path"] for api in PTRuleKeeper.get_api(_make_plugin())]
+    assert "/config" not in paths, "/config 是 Vue 时代的兜底接口，JSON 模式下不该存在"

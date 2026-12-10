@@ -7,12 +7,15 @@
    混在一张表里——那样用户会以为有 50 件事要处理。
 2. 站点总表必须按状态分开，"配了 MP 但没规则"要排在最前面，因为那才是风险未知的。
 3. 每个折叠组标题上的数字必须和组内实际条数一致。
+4. 自定义 CSS 必须全部限定在根类下，否则会污染宿主主界面。
 
 判断这些的前提是：页面结构是数据的一部分，可以被断言。
 把它当成"渲染细节"不去测，就会在某次重构后悄悄退化成一个大列表。
 """
 
 from __future__ import annotations
+
+import re
 
 import pytest
 
@@ -75,11 +78,37 @@ def _components(blocks: list) -> list:
     return [n for n in out if n.get("component")]
 
 
+def _by_class(blocks: list, cls: str) -> list:
+    """
+    按类名找节点。
+
+    改版后数字条与标题都改成「原生标签 + 语义类名」而不是 VRow/VCol 嵌套，
+    所以按类名定位比按组件名定位稳——类名是这套页面的显式契约。
+    """
+    found = []
+    flat: list = []
+    _walk(blocks, flat)
+    for node in flat:
+        classes = str((node.get("props") or {}).get("class") or "").split()
+        if cls in classes:
+            found.append(node)
+    return found
+
+
+def _text_of(node: dict) -> str:
+    """取节点自身文本（含 props.text）。"""
+    for value in (node.get("text"), (node.get("props") or {}).get("text")):
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _panel_titles(blocks: list) -> list:
     """
     取出所有折叠面板的（数量, 标题）。
 
-    标题结构固定为 [数量 chip, 标题文本]，所以按这个形状提取。
+    标题结构固定为 div.ptrk-panel-title 内含 [数量 chip, 标题文本, 可选 hint]，
+    所以按这个形状提取。
     """
     result = []
     for node in _components(blocks):
@@ -92,7 +121,8 @@ def _panel_titles(blocks: list) -> list:
             for item in inner:
                 if item.get("component") == "VChip":
                     chips.append(item.get("text"))
-                if item.get("component") == "span" and item.get("text"):
+                classes = str((item.get("props") or {}).get("class") or "").split()
+                if "ptrk-panel-title__text" in classes and item.get("text"):
                     texts.append(item.get("text"))
         if chips and texts:
             result.append((chips[0], texts[0]))
@@ -106,15 +136,11 @@ def _texts(blocks: list) -> list:
     宿主组件的文本可能放在顶层 ``text``，也可能放在 ``props.text``（VAlert 就是这样），
     两种都要收，否则测试会误判成"页面什么都没有"。
     """
-    flat: list = []
-    _walk(blocks, flat)
     out: list = []
-    for node in flat:
-        if not node.get("component"):
-            continue
-        for value in (node.get("text"), (node.get("props") or {}).get("text")):
-            if isinstance(value, str) and value:
-                out.append(value)
+    for node in _components(blocks):
+        value = _text_of(node)
+        if value:
+            out.append(value)
     return out
 
 
@@ -199,6 +225,33 @@ def test_panel_count_matches_actual_risks():
         assert len(rows) - 1 <= n or n == 0
 
 
+def test_risk_rendered_as_cards_not_one_big_table():
+    """
+    风险必须渲染成一条一张卡，不能挤进「级别 | 问题」两列表格。
+
+    两列表格里明细和标题同格，一条风险占三行，十条就成一堵墙；
+    卡片版把「哪严重 / 哪个站 / 发生了什么 / 该做什么」拆成四层，
+    扫读顺序才是稳定的。
+    """
+    risks = [_risk(RiskKind.SHARE_RATIO_LOW, RiskLevel.CRITICAL, "x.com")]
+    panels = page._risk_panels(risks)
+    cards = _by_class(panels, "ptrk-risk")
+    assert len(cards) == 1
+    # 严重级别必须有对应修饰类，颜色才挂得上
+    assert "ptrk-risk--critical" in str(cards[0]["props"]["class"])
+    # 建议单独一行带箭头
+    assert _by_class(cards, "ptrk-risk__act")
+
+
+def test_risk_cards_are_capped():
+    """风险卡超过上限时截断并说明，不能把整页撑成无限长。"""
+    risks = [_risk(RiskKind.RULE_INCOMPLETE, RiskLevel.INFO, f"r{i}.com")
+             for i in range(page.MAX_RISK_CARDS + 5)]
+    panels = page._risk_panels(risks)
+    assert len(_by_class(panels, "ptrk-risk")) == page.MAX_RISK_CARDS
+    assert any("只显示前" in t for t in _texts(panels))
+
+
 # ---------------------------------------------------------------- 站点分组
 
 
@@ -246,7 +299,7 @@ def test_empty_site_groups_are_skipped():
 
 def test_page_puts_numbers_before_details():
     """
-    页面前两块必须是数字条与健康度，不能一上来就是问题列表。
+    页面前两块必须是数字条与可信度条，不能一上来就是问题列表。
 
     这是本次改版的核心诉求：先让用户看到"整体有几个站、几条要处理"，
     再决定要不要往下翻。
@@ -259,9 +312,14 @@ def test_page_puts_numbers_before_details():
     blocks = page.build_page(report, {"total": 1, "by_confidence": {"verified": 1}},
                              report.views)
 
-    kinds = [b.get("component") for b in blocks]
-    assert kinds[0] == "VRow", "第一块应是数字条"
-    assert "VExpansionPanels" in kinds[:3]
+    iv = [b for b in blocks if b.get("component") == "div" and "ptrk" in str(b.get("props"))]
+    assert iv, "整页必须有一个 .ptrk 根容器"
+    root_children = iv[0]["content"]
+    assert _by_class(root_children, "ptrk-hero"), "第一块应是数字条"
+    assert _by_class(root_children, "ptrk-meter"), "第二块应是可信度条"
+    # 明细区在数字之后
+    kinds = [b.get("component") for b in root_children]
+    assert "VExpansionPanels" in kinds
 
 
 def test_page_without_risks_says_so_inline():
@@ -293,13 +351,15 @@ def test_stats_row_counts_action_risks_separately():
     )
     row = page._stats_row({"total": 3, "by_confidence": {"unverified": 3}}, report)
 
-    texts = [c.get("text") for col in row["content"]
-             for c in (col.get("content") or [])]
-    # 第一个格子是站点数 1，第二个是需立即处理 1，第三个是待留意 2
-    assert "1" in texts
-    assert "2" in texts
-    labels = [t for t in texts if isinstance(t, str)]
-    assert "需立即处理" in labels
+    anchor = _by_class(row, "ptrk-anchor__value")
+    assert anchor and anchor[0]["text"] == "1", "锚点只数账号风险"
+
+    metrics = {m["content"][0]["text"]: m["content"][1]["text"]
+               for m in _by_class(row, "ptrk-metric")}
+    assert metrics["站点"] == "1"
+    assert metrics["待留意"] == "2"
+    # 六格等大是旧版的毛病：参考指标只能是四格，不能又铺开成六格
+    assert len(metrics) == 4
 
 
 def test_no_component_outside_host_whitelist():
@@ -307,13 +367,20 @@ def test_no_component_outside_host_whitelist():
     页面只使用宿主管线支持过的组件。
 
     宿主渲染器对未实现组件是静默丢弃的——用了不会报错，只会少一块。
-    所以这里显式列出本次新增用到的组件，防止误用 VDataTable 之类。
+    白名单取自官方 V3 插件（MoviePilot-Plugins/plugins.v3）实际出现过的组件名。
     """
     allowed = {
-        "VRow", "VCol", "div", "span", "VTable", "thead", "tbody", "tr", "th", "td",
-        "VAlert", "VBtn", "VChip", "VExpansionPanels", "VExpansionPanel",
-        "VExpansionPanelTitle", "VExpansionPanelText", "VCard", "VCardText",
-        "VForm", "VSwitch", "VTextField", "VTextarea", "VSelect", "VLabel",
+        # 布局与文本
+        "VRow", "VCol", "VForm", "VSwitch", "VTextField", "VTextarea", "VSelect",
+        "VLabel", "VIcon", "VSpacer", "VSheet", "VDivider",
+        # 容器与反馈
+        "VAlert", "VBtn", "VChip", "VCard", "VCardText", "VCardTitle", "VCardItem",
+        # 折叠
+        "VExpansionPanels", "VExpansionPanel", "VExpansionPanelTitle", "VExpansionPanelText",
+        # 表格
+        "VTable", "thead", "tbody", "tr", "th", "td",
+        # 原生标签与样式
+        "div", "span", "b", "style",
     }
     report = Report(
         generated_at="2026-12-08 18:00:00",
@@ -327,6 +394,124 @@ def test_no_component_outside_host_whitelist():
     assert used <= allowed, f"使用了未验证组件：{sorted(used - allowed)}"
 
 
+def test_no_progress_linear():
+    """宿主未实现 VProgressLinear，比例只能用分段条自己画。"""
+    report = Report(generated_at="2026-12-09 11:00:00", views=[_view("a.com")], risks=[])
+    used = {n["component"] for n in _components(
+        page.build_page(report, {"total": 2}, report.views))}
+    assert "VProgressLinear" not in used
+
+
+def test_form_conditional_show_uses_host_syntax():
+    """
+    条件显示必须写成宿主的 Vue 插值语法。
+
+    宿主认的是 ``"show": "{{key}}"``，表达式里直接写 model 键名。0.0.7 之前
+    写的是 ``"!!model.notify"``——宿主不认，后果是**条件静默失效**：该隐藏的
+    控件一直在，用户填了不生效的配置还以为生效了。
+
+    这不是样式问题，是功能问题，所以按硬门禁钉住：任何 ``show`` 值都必须
+    匹配 ``{{...}}``，且里面不能出现 ``model.`` 前缀或 JS 的 ``!!``。
+    """
+    form = page.build_form()
+    checked = 0
+    for node in _components(form):
+        props = node.get("props") or {}
+        if "show" not in props:
+            continue
+        checked += 1
+        expr = props["show"]
+        assert re.fullmatch(r"\{\{\s*[^{}]+\s*\}\}", expr), (
+            f"show 值必须包在 {{{{ }}}} 里，当前是 {expr!r}"
+        )
+        inner = expr.strip("{} ").strip()
+        assert "model." not in inner, (
+            f"表达式里应直接写 model 键名，不要加 model. 前缀：{expr!r}"
+        )
+        assert "!!" not in inner, f"宿主不支持 JS 的 !! 取反：{expr!r}"
+
+    assert checked >= 2, "表单里应至少有两处条件显示（仅在有风险时通知、摘要周期）"
+
+
+def test_conditional_show_references_existing_model():
+    """条件显示引用的键必须真的在表单里，否则条件永远为假。"""
+    form = page.build_form()
+    models = {n["props"]["model"] for n in _components(form)
+              if isinstance(n.get("props"), dict) and n["props"].get("model")}
+    checked = 0
+    for node in _components(form):
+        expr = (node.get("props") or {}).get("show")
+        if not expr:
+            continue
+        checked += 1
+        key = expr.strip("{} ").strip()
+        assert key in models, f"show 引用了表单里不存在的键：{key}"
+
+    assert checked >= 2
+
+
+# ---------------------------------------------------------------- 样式作用域
+
+
+def test_css_is_scoped_under_root_class():
+    """
+    页面注入的 CSS 必须全部限定在 .ptrk 下。
+
+    这段样式是 ``{"component": "style"}``，会被插进宿主主文档的 ``<head>``。
+    裸选择器（``.v-card`` / ``html`` / ``body`` / ``:root``）一旦出现，就会改到
+    整个主程序界面，而且关掉插件对话框后仍然生效。
+
+    这条断言是硬门禁：改样式时如果想让某个规则全局生效，必须先想清楚后果。
+    """
+    css = page._PAGE_CSS
+    # 去掉注释再检查，避免注释里的示例被误判
+    body = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+
+    for selector in re.findall(r"(^|\})\s*([^{}@]+?)\s*\{", body):
+        head = selector[1].strip()
+        for part in head.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            assert part.startswith(".ptrk"), f"裸露选择器会污染主程序：{part}"
+            # .ptrk 与其派生类都必须落在根类之下，不能只写 .ptrk-hero
+            assert part == ".ptrk" or part.startswith(".ptrk ") \
+                or part.startswith(".ptrk-") or part.startswith(".ptrk."), part
+
+
+def test_css_uses_theme_variables_for_colors():
+    """
+    颜色必须取宿主 CSS 变量，不能写死色值。
+
+    写死 ``#fff`` / ``#333`` 在深色主题下会瞎（浅底黑字叠在黑底上）。
+    RGB 三元组形式 ``rgb(var(--v-theme-error))`` 才能跟着主题走。
+    """
+    css = page._PAGE_CSS
+    hardcoded = re.findall(r"(?<![-#\w])(#[0-9a-fA-F]{3,8})\b", css)
+    assert not hardcoded, f"样式里出现写死的色值：{hardcoded}"
+
+
+def test_style_node_is_first():
+    """style 必须排在最前，否则首帧会先闪一下无样式内容。"""
+    blocks = page.build_page(None, {}, [])
+    assert blocks[0]["component"] == "style"
+
+
+def test_detail_mode_also_carries_style():
+    """
+    单站详情模式同样必须带 style 节点。
+
+    这是一个真实回归：详情分支曾自己拼 ``[_node(ROOT_CLASS, ...)]``，
+    漏掉了 style，于是主表页正常、点进单站后整页无样式（hero 变成裸文字流）。
+    因为不报错、也不影响其它页面，只能靠断言把它钉住。
+    """
+    view = _view("a.com")
+    blocks = page.build_page(None, {}, [view], detail_domain="a.com")
+    assert blocks[0]["component"] == "style", "详情页缺少 style，整页会没有样式"
+    assert blocks[1]["component"] == "div"
+    assert blocks[1]["props"]["class"] == page.ROOT_CLASS
+
+
 # ---------------------------------------------------------------- 数字一致性
 
 
@@ -334,17 +519,17 @@ def _stat_values(blocks: list) -> dict:
     """
     从顶部数字条里取出「标签 -> 数值」。
 
-    数字条的结构是 VCol 内 [数值 div, 标签 div, 可选 hint div]，
-    所以按 VCol 切块再按顺序取前两个文本即可。
+    数字条的结构是 .ptrk-metric 内 [名称, 数值, 可选说明]，
+    锚点单独一个 .ptrk-anchor__value。
     """
     result = {}
-    for node in _components(blocks):
-        if node.get("component") != "VCol":
-            continue
-        texts = [c.get("text") for c in (node.get("content") or [])
-                 if isinstance(c, dict) and c.get("text")]
-        if len(texts) >= 2:
-            result[texts[1]] = texts[0]
+    for node in _by_class(blocks, "ptrk-metric"):
+        items = node.get("content") or []
+        if len(items) >= 2:
+            result[items[0].get("text")] = items[1].get("text")
+    anchor = _by_class(blocks, "ptrk-anchor__value")
+    if anchor:
+        result["需立即处理"] = anchor[0]["text"]
     return result
 
 
@@ -379,7 +564,7 @@ def test_header_site_count_splits_mp_and_library():
     「站点」这一格要交代清楚有多少在 MP、多少只在规则库。
 
     原来 hint 写死"MoviePilot 中的"，但这个数其实把"有规则但未入 MP"
-    也算进去了。用户去 MP 里数会对不上，然后开始不信这一页。
+    也算了进去。用户去 MP 里数会对不上，然后开始不信这一页。
     """
     views = (
         [_view("inmp.com", in_mp=True, with_rule=True)]
@@ -394,27 +579,119 @@ def test_header_site_count_splits_mp_and_library():
 
 def test_hero_cell_is_action_count():
     """
-    主锚点必须是「需立即处理」，且它排在第一格。
+    主锚点必须是「需立即处理」，并且是整页唯一被放大的数字。
 
-    六个数字一样大等于六个都不重要。原来 42 和 3 字号相同，
-    用户扫一眼不知道该看哪个；现在只有一个被放大。
+    六个数字一样大等于六个都不重要。现在锚点独立成一个色块，
+    参考指标四格统一字号，层级差由布局而不是字号硬撑。
     """
     risks = [_risk(RiskKind.LOGIN_DUE, RiskLevel.CRITICAL, f"a{i}.com") for i in range(3)]
     report = Report(generated_at="2026-12-09 11:00:00",
                     views=[_view("a.com")], risks=risks)
     blocks = page.build_page(report, {"total": 1}, report.views)
 
-    first_col = next(n for n in _components(blocks) if n.get("component") == "VCol")
-    head = first_col["content"][0]
-    assert head["text"] == "3"
-    # 主锚点用 h4，其余格子用 h6——层级差就是靠这个体现的
-    assert "text-h4" in head["props"]["class"]
-    assert any(c.get("text") == "需立即处理" for c in first_col["content"])
+    hero = _by_class(blocks, "ptrk-hero")
+    assert hero, "顶部必须是锚点 + 指标的二维布局"
+    anchor = _by_class(hero, "ptrk-anchor__value")[0]
+    assert anchor["text"] == "3"
+    # 有账号风险时不能挂"没事"的修饰类，否则色块会变绿
+    assert "ptrk-anchor--clear" not in str(_by_class(hero, "ptrk-anchor")[0]["props"]["class"])
+
+
+def test_hero_turns_clear_when_no_action_risk():
+    """没有账号风险时锚点转绿并明说"没有需要马上处理的"，不能只显示 0。"""
+    report = Report(generated_at="2026-12-09 11:00:00", views=[_view("a.com")],
+                    risks=[_risk(RiskKind.RULE_INCOMPLETE, RiskLevel.INFO)])
+    blocks = page.build_page(report, {"total": 1}, report.views)
+
+    hero = _by_class(blocks, "ptrk-hero")
+    anchor_box = _by_class(hero, "ptrk-anchor")[0]
+    assert "ptrk-anchor--clear" in str(anchor_box["props"]["class"])
+    assert any("没有需要马上处理的" in t for t in _texts(anchor_box))
 
 
 def test_empty_group_badge_is_check_not_zero():
     """空组的徽标是对勾，不是 0。0 需要解读，对勾不需要。"""
-    views = [_view("allgood.com", in_mp=True, with_rule=True)]
-    report = Report(generated_at="2026-12-09 11:00:00", views=views, risks=[])
     titles = {t: n for n, t in _panel_titles(page._risk_panels([]))}
     assert titles.get("账号风险") == "✓"
+
+
+# ---------------------------------------------------------------- 可信度条
+
+
+def test_trust_meter_reports_ratio_not_just_counts():
+    """
+    可信度条必须直接给出比例，而不是让人自己比两个数。
+
+    「已核对 5 / 共 10」需要心算；「50% 原文已核对」一眼就知道。
+    """
+    report = Report(generated_at="2026-12-09 11:00:00", views=[_view("a.com")], risks=[])
+    stats = {"total": 10, "by_confidence": {"verified": 5, "unverified": 5}}
+    meter = page._trust_meter(stats, report)
+
+    texts = _texts([meter]) + [meter["props"].get("aria-label", "")]
+    assert any("50% 原文已核对" in t for t in texts), texts
+
+
+def test_trust_meter_segments_match_counts():
+    """分段条的宽度之和必须等于 100%，否则比例是错的。"""
+    stats = {"total": 10, "by_confidence": {"verified": 6, "unverified": 3, "stale": 1}}
+    meter = page._trust_meter(stats, None)
+
+    segs = [n for n in _components([meter])
+            if "ptrk-meter__seg" in str((n.get("props") or {}).get("class"))]
+    widths = [float(re.search(r"width:([\d.]+)%", s["props"]["style"]).group(1)) for s in segs]
+    assert len(widths) == 3
+    assert abs(sum(widths) - 100.0) < 0.01
+
+
+def test_trust_meter_never_green_when_mostly_unverified():
+    """
+    绝大多数规则未核对时，页面不允许给"可信度良好"。
+
+    一个 80% 未核对的规则库如果显示绿色结论，用户会以为数据靠得住，
+    这比不显示更危险。
+    """
+    stats = {"total": 10, "by_confidence": {"verified": 1, "unverified": 9}}
+    meter = page._trust_meter(stats, None)
+    verdicts = [n for n in _walk_texts(meter) if "可信度良好" in n]
+    assert not verdicts
+    assert any("可靠性偏低" in t for t in _walk_texts(meter))
+
+
+def test_trust_meter_empty_library_is_idle_not_success():
+    """规则库为空时不能显示绿色：没有数据不等于数据很好。"""
+    meter = page._trust_meter({"total": 0}, None)
+    assert any("规则库为空" in t for t in _walk_texts(meter))
+    assert not any("良好" in t for t in _walk_texts(meter))
+
+
+def _walk_texts(node) -> list:
+    """递归收集文本，供可信度条这类局部断言使用。"""
+    out: list = []
+    flat: list = []
+    _walk(node, flat)
+    for item in flat:
+        value = _text_of(item)
+        if value:
+            out.append(value)
+    return out
+
+
+# ---------------------------------------------------------------- 提示文案
+
+
+def test_source_explanation_is_split_into_short_lines():
+    """
+    数据来源说明必须拆成多行短文本。
+
+    原来是一整段长文本塞进 VAlert，对话框底部会把最后一行切掉
+    （用户截图里「站点规...」就是被切掉的尾巴）。拆行后每行都短，
+    怎么折行都不会丢字。
+    """
+    blocks = page.build_page(None, {}, [])
+    alerts = [n for n in _components(blocks) if n.get("component") == "VAlert"]
+    tail = next(a for a in alerts if "原文已核对" in str(a))
+    lines = [_text_of(c) for c in tail.get("content") or []]
+    lines = [x for x in lines if x]
+    assert len(lines) >= 2, "长说明必须拆行"
+    assert all(len(x) < 80 for x in lines), [len(x) for x in lines]

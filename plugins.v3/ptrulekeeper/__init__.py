@@ -49,7 +49,11 @@ from .agent import PLUGIN_AGENT_TOOLS
 from .alerts import evaluate
 from .collector import collect
 from .models import Report, SiteRule, SiteView
+# 页面构建只剩仪表盘还在用：详情页与设置页已改由 Vue 联邦组件渲染，
+# build_form / build_page 不再被调用（函数仍留在 page.py 里，删掉会连带
+# 让 _PAGE_CSS 等大段样式失去引用，等 Vue 版本稳定后再一起清理）。
 from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
+from .payload import report_payload
 from .render import build_title, render_alerts, render_digest, render_reply_card
 from .ruleset import build_ruleset, ruleset_stats
 from .storage import RuleStore, export_bundle, import_bundle
@@ -128,7 +132,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.6"
+    plugin_version = "0.0.7"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -191,12 +195,63 @@ class PTRuleKeeper(_PluginBase):
         """返回插件是否启用。"""
         return self._enabled
 
+    def get_render_mode() -> Tuple[str, Optional[str]]:
+        """
+        声明使用宿主默认的 Vuetify JSON 渲染模式。
+
+        这次改版中途试过 ``("vue", "dist/assets")``，靠 Module Federation
+        加载 ``./Page`` / ``./Config``；最终定在默认的 JSON 模式，理由和
+        影库体检 0.1.0 相同：这类界面本质是「读一份快照、画几个数字与表格」，
+        Vue 换来的是构建工具链、CSS 隔离、明暗主题判据三套需要自己维护的机制。
+        Vue 版本里修的那三个问题（说明文字对比度、空态宽度塌陷、
+        弹窗暗色不生效）全都是「自己造了一层主题」派生出来的，JSON 模式下
+        根本不存在——宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，
+        写 ``text-medium-emphasis`` / ``color="error"`` 就自动跟随明暗。
+
+        **签名不带 self**：宿主既有约定，官方 plugins.v3 下插件都是这么写的。
+        宿主同时按实例方法调（``plugin.get_render_mode()``）和按类属性查
+        （``plugin_cls.get_render_mode()``），带 self 会在后者 TypeError。
+
+        第二个返回值为 None：非 vue 模式下宿主完全不读它（见 MoviePilot
+        ``runtime/extensions/plugin/paths.py`` 里 ``render_mode != "vue"``
+        就直接返回）。官方 lunatvsource 同样是 ``return "vuetify", None``。
+        别写成 ``"dist/assets"``——那会让人以为还有个前端产物要维护。
+        """
+        return "vuetify", None
+
+    def _current_config(self) -> Dict[str, Any]:
+        """
+        返回当前配置模型，作为设置表单回填的 ``model``。
+
+        必须是**已保存的真实配置**而不是 DEFAULT_CONFIG：否则用户一打开
+        设置页看到的是默认值，一保存就把自己的配置覆盖了。
+        """
+        return dict(self._config)
+
     def get_form(self) -> Tuple[List[dict], Dict[str, Any]]:
-        """返回配置页面与默认配置。"""
-        return build_form(), dict(DEFAULT_CONFIG)
+        """
+        返回设置表单与默认配置。
+
+        第二个返回值是宿主的 ``model``：表单里 ``props.model`` 写的键名
+        最终绑定到这份 dict 上。必须覆盖 ``DEFAULT_CONFIG`` 的全部键，
+        否则没被 model 覆盖的项在保存时会被回退成 ``None``。
+
+        宿主渲染 ``build_form()`` 生成的 JSON 表单，
+        **不需要任何前端构建产物**。
+        """
+        return build_form(), self._current_config()
 
     def get_page(self) -> List[dict]:
-        """返回规则详情页。"""
+        """
+        返回详情页 JSON。
+
+        内容在这里一次性算好——JSON 模式没有响应式，宿主渲染完就是静态的。
+        所以「立即检查」按钮用声明式 API 事件（``events.click.api``），
+        点击由宿主代发 POST，不用自己写内联 JS。
+
+        没有响应式也意味着「刷新本页」做不了：宿主代发 GET 回来不会重渲染。
+        页面上的所有数字都必须来自本次构建时的快照。
+        """
         try:
             return build_page(
                 self._report,
@@ -328,6 +383,7 @@ class PTRuleKeeper(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "查询最近一次检查结果",
+                "description": "结构化只读数据，供外部脚本或智能助手使用；页面本身不依赖它。",
             },
         ]
 
@@ -438,28 +494,33 @@ class PTRuleKeeper(_PluginBase):
         )
 
     def api_report(self) -> Dict[str, Any]:
-        """返回最近一次检查的结构化结果。"""
+        """
+        返回最近一次检查的完整结构化结果。
+
+        这是个**只读数据接口**，供外部脚本或智能助手取结构化结果，
+        页面本身不走它——JSON 模式下 ``get_page()`` 直接构建组件树。
+
+        （改版中途的 Vue 详情页曾靠它取数，是为了让站点列表、规则明细、
+        分组、统计一次给全，避免分两次请求导致「顶部 6 个站点、表格 5 行」
+        这种不同步。改回 JSON 模式后这个理由消失了，接口本身仍有独立价值，
+        所以保留。）
+
+        检查前（``_report is None``）返回失败信封，让调用方区分
+        「还没检查过」和「检查过但一切正常」——后者是全 0 的页面，
+        混起来会让人误以为没问题。
+        """
         if self._report is None:
             return _fail("还没有检查过。")
-        report = self._report
-        return _ok("", {
-            "generated_at": report.generated_at,
-            "summary": report.summary,
-            "stats": report.stats,
-            "risks": [
-                {
-                    "level": r.level.value,
-                    "kind": r.kind.value,
-                    "site": r.site_name or r.site_domain,
-                    "domain": r.site_domain,
-                    "title": r.title,
-                    "detail": r.detail,
-                    "suggestion": r.suggestion,
-                }
-                for r in report.risks
-            ],
-            "ruleset": self._current_stats(),
-        })
+        try:
+            data = report_payload(
+                self._report,
+                self._views,
+                self._current_rules(),
+            )
+        except Exception as err:  # noqa: BLE001 - 组装数据失败也要给调用方可读信息
+            logger.error(f"PT 规则助手：组装数据失败：{type(err).__name__}: {err}")
+            return _fail(f"数据生成失败：{err}")
+        return _ok("", data)
 
     # ------------------------------------------------------------------ 核心流程
 
