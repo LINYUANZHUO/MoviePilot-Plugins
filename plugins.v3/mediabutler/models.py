@@ -80,9 +80,26 @@ class Alert(BaseModel):
     hint: str = Field(default="", description="去哪处理、怎么处理的一句话建议")
 
     def to_line(self) -> str:
-        """渲染为通知正文中的一行。"""
+        """
+        渲染为通知正文中的一条。
+
+        ``detail`` 是多行文本（``alerts.py`` 里用 ``\\n`` 拼出来的并列事实，
+        例如「某剧：权限拒绝」逐条一行）。**每一行都要单独缩进**：
+        只给首行加前缀时，后续行会顶格显示，读者看到的是
+
+            [严重] 8 个订阅超过 7 天无进展，疑似订阅源整体失效
+                剧集0：10 天无更新，仍缺 3 集
+            剧集1：11 天无更新，仍缺 3 集      ← 顶格，像是另一条独立的告警
+            另有 3 条未列出                    ← 「另有」也顶格，脱离了上文
+
+        纯文本渠道没有缩进层级、没有项目符号，缩进是唯一的从属信号。
+        所以这里按行拆分再逐行加前缀，而不是给整段加一次。
+        """
         text = f"[{self.level.label}] {self.title}"
-        return f"{text}\n    {self.detail}" if self.detail else text
+        if not self.detail:
+            return text
+        rows = [row for row in str(self.detail).splitlines() if row.strip()]
+        return "\n".join([text] + [f"    {row}" for row in rows])
 
 
 class Snapshot(BaseModel):

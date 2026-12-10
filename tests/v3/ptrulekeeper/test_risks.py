@@ -25,6 +25,7 @@ from plugins.v3.ptrulekeeper.models import (
     Confidence,
     HrMode,
     LoginPolicy,
+    Risk,
     RiskKind,
     RiskLevel,
     RuleSource,
@@ -1063,3 +1064,61 @@ class TestExportImport:
         assert back.hr_seed_hours == 36
         assert back.box_allowed is False
         assert back.login_ban_days == 90
+
+
+# ----------------------------------------------------------------------
+# 通知正文的缩进
+#
+# 纯文本渠道（微信、Telegram、邮件）没有缩进层级也没有项目符号，
+# 缩进是唯一的从属信号。只给首行加前缀时，后续明细会顶格显示，
+# 读者会把它们当成另一条独立的告警。这个缺陷只影响通知正文——
+# 页面走的是组件树（detail_lines 逐行渲染），所以界面截图看不出来。
+# ----------------------------------------------------------------------
+
+
+class TestRiskNoticeIndent:
+    """``Risk.to_line`` 逐行缩进。"""
+
+    def _risk(self, detail: str = "", suggestion: str = "") -> Risk:
+        return Risk(
+            kind=RiskKind.SHARE_RATIO_LOW,
+            level=RiskLevel.CRITICAL,
+            site_domain="pt.example.com",
+            title="分享率低于站点要求",
+            detail=detail,
+            suggestion=suggestion,
+        )
+
+    def test_every_detail_row_is_indented(self):
+        """多行 detail 的每一行都要缩进，不能只有第一行。"""
+        risk = self._risk(detail="分享率 0.31，要求 0.40\n下载量 812 GB\n上传量 251 GB")
+        rows = risk.to_line().split("\n")
+        assert rows[0].startswith("[严重]") or rows[0].startswith("[")
+        assert len(rows) == 4
+        assert all(r.startswith("   ") for r in rows[1:]), (
+            "每条明细都要缩进；顶格会让读者以为它是独立的一条告警。\n"
+            + "\n".join(rows)
+        )
+
+    def test_suggestion_rows_also_indented(self):
+        """建议也可能多行，同样要逐行缩进并保留箭头。"""
+        risk = self._risk(detail="分享率 0.31", suggestion="多挂种\n或下载免费种子")
+        rows = risk.to_line().split("\n")
+        tips = [r for r in rows if "→" in r]
+        assert len(tips) == 2, f"两条建议都应该带箭头并缩进：{rows!r}"
+        assert all(r.startswith("   → ") for r in tips)
+
+    def test_blank_rows_dropped(self):
+        """detail 里的空行要丢掉，不能留下只有缩进的空行。"""
+        risk = self._risk(detail="第一行\n\n第三行\n")
+        rows = risk.to_line().split("\n")
+        assert len(rows) == 3, f"空行应被丢弃：{rows!r}"
+        assert all(r.startswith("   ") and r.strip() for r in rows[1:])
+
+    def test_line_without_detail_or_suggestion(self):
+        """既无明细也无建议时，只输出一行标题。"""
+        risk = self._risk()
+        line = risk.to_line()
+        assert "\n" not in line
+        assert line == line.strip()
+

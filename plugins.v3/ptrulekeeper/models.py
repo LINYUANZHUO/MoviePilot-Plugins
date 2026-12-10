@@ -374,11 +374,30 @@ class Risk(BaseModel):
     dedupe_key: str = Field(default="", description="用于通知去重")
 
     def to_line(self) -> str:
-        """渲染成通知里的一行。"""
+        """
+        渲染成通知里的一条。
+
+        ``detail`` 与 ``suggestion`` 都可能包含多行（``detail`` 是逐条并列的
+        事实，例如「某站分享率 0.31」逐行一条）。**每一行都要单独缩进**：
+        只给首行加前缀时，后续行会顶格显示，读者看到的是
+
+            [严重] 3 个站点的分享率低于要求
+                pt1.example.com：分享率 0.31
+            pt2.example.com：分享率 0.45       ← 顶格，像是另一条独立的告警
+
+        纯文本渠道没有缩进层级、没有项目符号，缩进是唯一的从属信号。
+        """
         head = f"[{self.level.label}] {self.title}"
-        body = f"\n   {self.detail}" if self.detail else ""
-        tip = f"\n   → {self.suggestion}" if self.suggestion else ""
-        return f"{head}{body}{tip}"
+        lines = [head]
+        for row in (self.detail or "").splitlines():
+            if row.strip():
+                lines.append(f"   {row}")
+        if self.suggestion:
+            # 建议也可能多行，与 detail 保持同样的逐行缩进
+            for row in str(self.suggestion).splitlines():
+                if row.strip():
+                    lines.append(f"   → {row}")
+        return "\n".join(lines)
 
 
 class SiteView(BaseModel):

@@ -1248,6 +1248,77 @@ class TestAlertCardLayout:
         )
         assert "提示项" in collapsed, "提示项应在折叠区里"
 
+    def test_all_urgent_alerts_expand_regardless_of_count(self):
+        """
+        严重与注意项**按级别**全部展开，不按条数截断。
+
+        曾经有过一个 ``_ALERT_OPEN_LIMIT = 3`` 常量、注释写着「卡片默认展开的
+        条数」，但它没有任何引用——读代码的人会以为「超过 3 条自动折叠」这个
+        策略存在，实际行为是无条件全展开。
+
+        这条测试钉住当前真实行为：5 条严重项必须 5 条都在折叠区外。
+        如果将来改成按条数折叠，这里会失败，提醒改的人同时更新注释。
+        """
+        report = sample_report()
+        report["alerts"] = [
+            {"level": "critical", "title": f"严重{i}", "detail": "d", "hint": "h"}
+            for i in range(5)
+        ]
+        tree = build_page("MediaButler", report, 20, "需要立即处理")
+        panels = [n for n in _walk(tree) if n.get("component") == "VExpansionPanels"]
+        collapsed = _texts(panels) if panels else []
+        for i in range(5):
+            assert f"严重{i}" not in collapsed, (
+                f"严重项{i} 被折起来了；当前策略是严重项全部展开"
+            )
+        # 5 条都必须作为卡片出现在页面上
+        cards = self._alert_cards(tree)
+        card_text = _texts(cards).replace("\n", "")
+        for i in range(5):
+            assert f"严重{i}" in card_text, (
+                f"严重项{i} 应作为卡片渲染；现有卡片文本：{card_text[:120]!r}"
+            )
+
+    def test_no_dead_alert_limit_constant(self):
+        """
+        ``page`` 模块里不该再有定义了却没人读的 ``*ALERT*LIMIT*`` 常量。
+
+        死常量的害处不是浪费一行，而是它的注释描述了一个不存在的策略。
+
+        **判据必须走 AST，不能用 ``source.count(name)``**：常量名往往也出现
+        在解释性注释里（本插件就写了「这里曾有一个 ``_ALERT_OPEN_LIMIT``」），
+        字符串计数会把注释算成「被使用」，变异验证时抓不住。
+        这里只统计 ``ast.Name`` 形式的真实读取——属性访问、函数参数都算读取，
+        字符串、注释、docstring 一律不算。
+        """
+        import ast
+        import inspect
+
+        from plugins.v3.mediabutler import page as page_module
+
+        source = inspect.getsource(page_module)
+        module_ast = ast.parse(source)
+
+        defined = set()
+        for node in module_ast.body:
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and "ALERT" in target.id \
+                            and "LIMIT" in target.id:
+                        defined.add(target.id)
+
+        # 统计所有作为 Name 被读取的位置（排除定义语句本身的 target）
+        loaded = set()
+        for node in ast.walk(module_ast):
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+                loaded.add(node.id)
+
+        dead = sorted(defined - loaded)
+        assert not dead, (
+            f"这些常量定义了却从没被读取：{dead}。"
+            "请删掉，或补上真正的实现——注释承诺行为而代码没有，比没有注释更难发现。"
+        )
+
 
 class TestPageCopy:
     """提示语要能直接指导操作，不能让人读完还得猜。"""

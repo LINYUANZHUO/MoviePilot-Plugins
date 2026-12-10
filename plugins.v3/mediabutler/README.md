@@ -303,6 +303,71 @@ python -m pytest tests/v3/mediabutler --collect-only -q
 而错的数字比没有数字更误导。宿主级契约测试在
 `tests/host/test_host_contract.py`，同样用 `--collect-only` 查。
 
+## 0.0.19：通知正文的多行明细逐行缩进
+
+通知正文（微信、Telegram、邮件）里，一条异常的多行明细只有**第一行**带缩进，
+后续行顶格显示。实际渲染出来是这样：
+
+```
+[严重] 8 个订阅超过 7 天无进展，疑似订阅源整体失效
+    剧集0：10 天无更新，仍缺 3 集
+剧集1：11 天无更新，仍缺 3 集          ← 顶格，像是另一条独立的告警
+剧集2：12 天无更新，仍缺 3 集
+另有 3 条未列出                        ← 「另有」也顶格，脱离了上文
+[注意] 有 8 条整理记录失败              ← 和上面混成一片
+```
+
+### 根因
+
+`Alert.to_line()` 写的是 `f"{text}\n    {self.detail}"`——把整段 detail
+当成一个字符串，只在那一段前面加了一次缩进。而 `alerts.py` 里的 detail
+是用 `"\n".join(...)` 拼出来的多条明细（`MAX_FAILED_LINES = 5` 条，
+超出部分追加「另有 N 条未列出」），每一条本该是独立一行。
+
+纯文本渠道没有缩进层级、没有项目符号，**缩进是唯一的从属信号**。少缩进
+之后，读者看到的是若干条并列的告警，其中「另有 3 条未列出」最容易被读成
+新起的一项。
+
+### 为什么界面截图看不出来
+
+页面（详情页的异常卡片）走的是组件树，`page._alert_card()` 把 detail 用
+`replace("\n", "；")` 压成一句话，渲染成一段正文——它压根不经过
+`to_line()`。所以这个缺陷**只影响通知正文**，本地跑测试、点按钮、截图
+全都发现不了，只有真收到推送才看得到。
+
+### 改法
+
+按行拆分再逐行加前缀，空行丢弃：
+
+```python
+rows = [row for row in str(self.detail).splitlines() if row.strip()]
+return "\n".join([text] + [f"    {row}" for row in rows])
+```
+
+`PTRuleKeeper` 的 `Risk.to_line()` 是同一处写法（`f"\n   {self.detail}"`）
+的复制，建议行也多行时只给首行加了箭头，一并修正。
+
+### 守卫
+
+- `TestRender::test_every_detail_row_is_indented` — 三条失败明细必须三条都缩进
+- `TestRender::test_alert_to_line_indents_all_rows` — 单独测 `to_line` 这一层
+- `TestRender::test_to_line_drops_blank_detail_rows` — 空行不能变成「只有缩进」
+- `TestRender::test_to_line_without_detail_is_single_line` — 无 detail 时不留空行
+
+三条变异（退回单行缩进、加回只缩进首行、suggestion 整段加箭头）全部被抓。
+
+### 顺带清掉一个死常量
+
+`page.py` 里曾有 `_ALERT_OPEN_LIMIT = 3`，注释写着「卡片默认展开的条数，
+六条全展开要滚动好几屏」。它**从未被任何代码引用**——实际策略是按级别
+折叠（严重与注意全展开、提示类收起），不是按条数折叠。注释承诺了一个不
+存在的策略，读代码的人会以为「超过 3 条会自动折叠」。
+
+已删除并补上说明。守卫 `test_no_dead_alert_limit_constant` 用 AST 扫
+模块级 `*ALERT*LIMIT*` 常量，只统计 `ast.Name` 形式的真实读取——
+**不能用 `source.count(name)`**，因为常量名也出现在那段解释性注释里，
+字符串计数会把它算成「已使用」，变异验证时抓不住（第一版就是这么错的）。
+
 ## 0.0.18：异常列表改成卡片式
 
 异常原先是一张四列表格（级别 / 异常 / 说明 / 怎么处理），后两列是长文本。

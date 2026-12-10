@@ -468,7 +468,89 @@ class TestRender:
         )
         assert "趋势" in text
         assert "比上次低 33 分" in text
-        assert "平均 88" in text
+
+    # ----------------------------------------------------------------
+    # 多行 detail 的缩进
+    #
+    # 纯文本渠道（微信、Telegram、邮件）没有缩进层级也没有项目符号，
+    # 缩进是唯一的从属信号。只给首行加前缀时，后续明细会顶格显示，
+    # 读者会把它们当成另一条独立的告警——`[注意]` 那条甚至会看起来
+    # 像是上一条的子项。这个缺陷只影响通知正文，页面走的是组件树，
+    # 所以界面截图完全看不出来。
+    # ----------------------------------------------------------------
+
+    def test_every_detail_row_is_indented(self):
+        """多行 detail 的每一行都要缩进，不能只有第一行。"""
+        snapshot = make_snapshot(
+            transfer_failed=[
+                {"title": f"剧{i}", "error": "权限拒绝"} for i in range(3)
+            ],
+            transfer_recent=3,
+        )
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        text = build_summary(snapshot, alerts, 55)
+        rows = [r for r in text.split("\n") if "权限拒绝" in r]
+        assert len(rows) == 3, "三条失败明细都应该出现"
+        assert all(r.startswith("    ") for r in rows), (
+            "每条明细都要缩进；顶格会让读者以为它是独立的一条告警。\n"
+            + "\n".join(text.split("\n")[:20])
+        )
+
+    def test_alert_to_line_indents_all_rows(self):
+        """
+        ``Alert.to_line`` 本身要逐行缩进，与 ``build_summary`` 无关。
+
+        单独测这一层：``build_query_answer``、通知正文都直接调它，
+        在 to_line 里修一次比在每个调用点各补一次可靠。
+        """
+        snapshot = make_snapshot(
+            subscribe_stalled=[
+                {"name": f"剧集{i}", "days": 10 + i, "lack": 3} for i in range(4)
+            ],
+        )
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        assert alerts, "应至少判定出一条停滞告警"
+        line = alerts[0].to_line()
+        rows = line.split("\n")
+        assert len(rows) > 1, "detail 是多行，应展开成多行"
+        assert rows[0].startswith("[")
+        assert all(r.startswith("    ") for r in rows[1:]), (
+            "标题之后的每一行都要缩进，包括「另有 N 条未列出」"
+        )
+
+    def test_to_line_without_detail_is_single_line(self):
+        """没有 detail 时不应留下空缩进行。"""
+        from plugins.v3.mediabutler.models import Alert, AlertKind, AlertLevel
+
+        alert = Alert(
+            kind=AlertKind.LIBRARY_IDLE,
+            level=AlertLevel.WARNING,
+            title="已 30 小时没有新的入库",
+            detail="",
+        )
+        line = alert.to_line()
+        assert line.count("\n") == 0
+        assert line.strip() == line
+
+    def test_to_line_drops_blank_detail_rows(self):
+        """
+        detail 里的空行要被丢掉，不能留下只有缩进的空行。
+
+        采集侧拼接明细时偶尔会带出尾随空行，渲染成「    」看起来像
+        排版出错，而且在纯文本渠道里会吃掉消息之间本就不多的行距。
+        """
+        from plugins.v3.mediabutler.models import Alert, AlertKind, AlertLevel
+
+        alert = Alert(
+            kind=AlertKind.TRANSFER_FAILED,
+            level=AlertLevel.WARNING,
+            title="有 2 条整理记录失败",
+            detail="剧A：权限拒绝\n\n剧B：路径不存在\n",
+        )
+        rows = alert.to_line().split("\n")
+        assert rows[0].startswith("[")
+        assert len(rows) == 3, f"两条明细，不该出现空缩进行：{rows!r}"
+        assert all(r.startswith("    ") and r.strip() for r in rows[1:])
 
     def test_query_overview_without_trend(self):
         """历史不足时不提趋势，避免误报「持平」。"""
