@@ -74,10 +74,10 @@ class Alert(BaseModel):
     level: AlertLevel = Field(description="严重级别")
     title: str = Field(description="一句话标题，用于列表和通知")
     detail: str = Field(default="", description="补充说明，含具体数字或原因")
-    # 相同 dedupe_key 的异常在冷却窗口内只通知一次
+    # 相同 dedupe_key 的异常在冷却窗口内只通知一次（冷却由 dedupe.NotifyState 实现，
+    # 宿主并不消费这个字段）
     dedupe_key: str = Field(default="", description="去重键")
-    # 关联的可点击链接（如订阅页、整理失败页）
-    link: Optional[str] = Field(default=None, description="相关页面链接")
+    hint: str = Field(default="", description="去哪处理、怎么处理的一句话建议")
 
     def to_line(self) -> str:
         """渲染为通知正文中的一行。"""

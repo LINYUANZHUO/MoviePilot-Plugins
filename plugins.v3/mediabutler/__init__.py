@@ -26,12 +26,20 @@ from app.sdk.plugin import _PluginBase
 from . import ai as ai_module
 from .alerts import AlertRules, health_label, health_score
 from .collector import build_snapshot
-from .models import Alert, Report, Snapshot
+from .dedupe import NotifyState
+from .history import History
+# Report 被外部引用（测试与宿主），Alert/Snapshot 只在本模块内部由采集与判定产出，
+# 这里不再一并导入——未被使用的导入会让人误以为它们是对外接口。
+from .models import Report
 from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
 from .render import build_query_answer, build_rich_content, build_summary
 
 # 巡检结果在插件数据目录中的文件名
 REPORT_FILE = "report.json"
+# 通知去重状态（上次发送时间与级别）的文件名
+DEDUPE_FILE = "notify_state.json"
+# 健康分趋势（最近若干次的分数）的文件名
+HISTORY_FILE = "history.json"
 # 定时服务 ID
 SERVICE_ID = "MediaButler.Inspect"
 # 状态图标
@@ -82,6 +90,9 @@ def normalize_config(config: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     merged["stalled_days"] = _as_int(merged.get("stalled_days"), 7, minimum=1)
     merged["idle_hours"] = _as_int(merged.get("idle_hours"), 0, minimum=0)
     merged["repeat_failures"] = _as_int(merged.get("repeat_failures"), 3, minimum=0)
+    merged["notify_cooldown_hours"] = _as_int(
+        merged.get("notify_cooldown_hours"), 12, minimum=0
+    )
     merged["storage_warn_percent"] = min(
         100, _as_int(merged.get("storage_warn_percent"), 90, minimum=1)
     )
@@ -96,7 +107,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.1.0"
+    plugin_version = "0.2.0"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -107,6 +118,7 @@ class MediaButler(_PluginBase):
     _enabled = False
     _config: Dict[str, Any]
     _report: Optional[Report] = None
+    _history: Optional[History] = None
     _running = False
     _lock: Optional[threading.Lock] = None
 
@@ -132,6 +144,7 @@ class MediaButler(_PluginBase):
         if self._lock is None:
             self._lock = threading.Lock()
         self._report = self._load_report()
+        self._history = History.load(self._history_path())
         logger.info(
             f"影库体检：{'已启用' if self._enabled else '未启用'}"
             f"，巡检周期 {self._config['cron']}，窗口 {self._config['window_hours']} 小时"
@@ -282,7 +295,23 @@ class MediaButler(_PluginBase):
             score,
             health_label(score),
             enabled=True,
+            trend=self._trend(),
         )
+
+    def _trend(self) -> Dict[str, Any]:
+        """
+        当前趋势信息，供详情页与查询接口使用。
+
+        :return: 含 ``delta``/``average``/``count`` 的字典；无历史时各项为 None
+        """
+        history = self._history
+        if history is None:
+            return {"delta": None, "average": None, "count": 0}
+        return {
+            "delta": history.trend(),
+            "average": history.average(),
+            "count": len(history),
+        }
 
     def get_dashboard_meta(self) -> List[Dict[str, str]]:
         """声明一个仪表盘卡片。"""
@@ -308,6 +337,7 @@ class MediaButler(_PluginBase):
                 score,
                 health_label(score),
                 enabled=True,
+                trend=self._trend(),
             )
         return (
             {"cols": 12, "md": 6},
@@ -366,13 +396,19 @@ class MediaButler(_PluginBase):
             )
             self._report = report
             self._save_report(report)
+            # 趋势只记分数：报告文件每次覆盖，不记就永远看不到「从多少掉下来的」
+            if self._history is None:
+                self._history = History()
+            self._history.add(datetime.now(), score)
+            self._history.dump(self._history_path())
             logger.info(f"影库体检：巡检完成，健康分 {score}，异常 {len(alerts)} 项")
 
             should_notify = self._config["notify"] if notify is None else bool(notify)
             if should_notify:
                 # 仅在异常时通知的开关只对定时巡检生效，手动触发时用户期待看到结果
                 if notify is True or not self._config["only_when_abnormal"] or alerts:
-                    self._push(report, score)
+                    # 手动触发是「用户此刻点名要结果」，跳过冷却；定时巡检才去重
+                    self._push(report, score, force=notify is True)
                 else:
                     logger.info("影库体检：本次巡检无异常，按配置跳过通知")
             return report
@@ -383,28 +419,60 @@ class MediaButler(_PluginBase):
             self._running = False
             lock.release()
 
-    def _push(self, report: Report, score: int) -> None:
-        """推送巡检结果；富文本不可用或渠道不支持时自动回退纯文本。"""
+    def _push(self, report: Report, score: int, force: bool = False) -> bool:
+        """
+        推送巡检结果；富文本不可用或渠道不支持时自动回退纯文本。
+
+        :param report: 巡检结果
+        :param score: 健康分
+        :param force: 跳过冷却，本次异常全部推送
+        :return: 是否真的发出了通知；全部被冷却压下时返回 False
+
+        去重在这里做而不是在 ``inspect`` 里：只有真正要发消息时才该消耗冷却窗口。
+        若在判定阶段就刷新时间戳，持续存在的问题会永远等不到下一次提醒
+        ——用户漏看一次就再也不会被提醒。
+        """
         try:
+            state = NotifyState.load(self._dedupe_path())
+            now = datetime.now()
+            cooldown = 0.0 if force else float(self._config["notify_cooldown_hours"])
+            to_send, suppressed = state.decide(report.alerts, now, cooldown)
+            state.dump(self._dedupe_path())
+
+            if report.alerts and not to_send:
+                # 有异常但全在冷却期内：不发消息，但要留日志说明为什么安静
+                logger.info(
+                    f"影库体检：{len(suppressed)} 项异常均在上次通知的冷却期内，本次不重复推送"
+                )
+                return False
+
             title = "影库体检"
             if self._config["score_emoji"]:
                 worst = report.alerts[0].level.value if report.alerts else ""
                 title = f"{_STATUS_EMOJI.get(worst, '✅')} {title}"
-            if report.alerts:
-                title = f"{title}（{len(report.alerts)} 项异常）"
+            if to_send:
+                title = f"{title}（{len(to_send)} 项异常）"
 
-            text = report.summary
+            # 正文只讲这次真正发出去的内容：说「5 项异常」却只列 2 条会让人以为漏了
+            text = build_summary(report.snapshot, to_send, score)
             if report.ai_summary:
                 text = f"{text}\n\n【AI 解读】\n{report.ai_summary}"
+            if suppressed:
+                text = (
+                    f"{text}\n\n另有 {len(suppressed)} 项异常与此前通知重复，"
+                    f"按冷却设置（{self._config['notify_cooldown_hours']} 小时）未重复推送。"
+                )
 
             kwargs: Dict[str, Any] = {}
             if self._config["rich_text"]:
-                rich = build_rich_content(report.snapshot, report.alerts, score)
+                rich = build_rich_content(report.snapshot, to_send, score)
                 if rich is not None:
                     kwargs["rich_content"] = rich
             self.post_message(mtype=MessageType.Plugin, title=title, text=text, **kwargs)
+            return True
         except Exception as err:  # noqa: BLE001 - 通知失败不应影响巡检结果保存
             logger.error(f"影库体检：通知发送失败：{type(err).__name__}: {err}")
+            return False
 
     # ------------------------------------------------------------------
     # 持久化
@@ -413,6 +481,14 @@ class MediaButler(_PluginBase):
     def _report_path(self) -> Path:
         """返回巡检结果的保存路径。"""
         return self.get_data_path() / REPORT_FILE
+
+    def _dedupe_path(self) -> Path:
+        """返回通知去重状态的保存路径。"""
+        return self.get_data_path() / DEDUPE_FILE
+
+    def _history_path(self) -> Path:
+        """返回健康分趋势的保存路径。"""
+        return self.get_data_path() / HISTORY_FILE
 
     def _save_report(self, report: Report) -> None:
         """把巡检结果写入插件数据目录，不写回源码目录。"""
@@ -495,7 +571,9 @@ class MediaButler(_PluginBase):
         if self._report is None:
             return "影库体检还没有巡检记录。请先在插件页完成一次巡检，或等待下次定时任务。"
         score = health_score(self._report.snapshot, self._report.alerts)
-        return build_query_answer(self._report.snapshot, self._report.alerts, score, scope)
+        return build_query_answer(
+            self._report.snapshot, self._report.alerts, score, scope, trend=self._trend()
+        )
 
     def get_query_hint(self) -> str:
         """返回最近一次巡检的一句话状态，供需要摘要的场景使用。"""

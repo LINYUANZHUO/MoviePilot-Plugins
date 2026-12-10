@@ -80,13 +80,35 @@ def _iso(value: Optional[datetime]) -> Optional[str]:
     return value.strftime("%Y-%m-%d %H:%M:%S") if value else None
 
 
-def _paged(fetch: Any, filters: Any) -> Tuple[List[Any], Optional[str]]:
+def _paged(
+    fetch: Any,
+    filters: Any,
+    stop_before: Optional[datetime] = None,
+    stop_when: Optional[Any] = None,
+) -> Tuple[List[Any], Optional[str]]:
     """
-    按页读取全部记录。
+    按页读取记录，可选的提前停止。
 
     :param fetch: SDK 的同步分页函数
     :param filters: 筛选模型或字典
+    :param stop_before: 读到「整页都早于该时刻」时停止翻页；None 表示读全部
+    :param stop_when: 收到已读记录列表、判断「需要的东西已经拿全了」的谓词；
+        None 表示窗口内的读完就算拿全。与 ``stop_before`` 同时满足才停
     :return: 记录列表与错误说明；出错时返回已读取的部分
+
+    **为什么可以提前停**：宿主 ``QueryPageRequest`` 的默认排序是
+    ``date DESC``（``QuerySort`` 默认 field=DATE、direction=DESC），
+    所以翻到某一页时只要该页记录全部早于窗口起点，后面每一页只会更早。
+    下载与整理历史可能上万条，全量读完再在 Python 里按时间过滤，
+    对一个有几万条历史的库是几十次数据库往返——其实只需要前一两页。
+
+    判据用「整页记录」而不是「页内出现一条」：日期为空时宿主把记录排在
+    降序的**末尾**，页内可能混进空日期记录，只看单条会误判。
+
+    ``stop_when`` 存在的理由：整理历史除了统计窗口内的成功率，还要判断
+    「最近一次成功整理是多久以前」。如果整个窗口内都没有成功记录，
+    光满足 ``stop_before`` 就停下会让 ``idle_hours`` 变成 None——
+    而那正是「很久没入库」最该报警的情形。此时必须继续往后找。
     """
     items: List[Any] = []
     page = 1
@@ -100,8 +122,32 @@ def _paged(fetch: Any, filters: Any) -> Tuple[List[Any], Optional[str]]:
         total = int(getattr(result, "total", 0) or 0)
         if not batch or len(items) >= total:
             break
+        if stop_before is not None and _page_ends_before(batch, stop_before):
+            if stop_when is None or stop_when(items):
+                break
         page += 1
     return items, None
+
+
+def _page_ends_before(batch: List[Any], stop_before: datetime) -> bool:
+    """
+    判断这一页是否已经越过时间窗口（因而按日期降序的后续页只会更早）。
+
+    逐条看日期：只要有一条的日期**不早于** ``stop_before``，就说明窗口内的
+    内容还没读完，继续翻页。全部早于窗口、或完全没有日期时返回 True。
+
+    空日期按「已越过」处理：宿主把空日期排在降序末尾，且空日期本来也不会
+    被窗口内的统计计入，继续翻页不会得到任何有用数据。
+
+    :param batch: 当前页的记录
+    :param stop_before: 时间窗口起点
+    :return: 是否可以停止翻页
+    """
+    for item in batch:
+        happened = _parse_dt(getattr(item, "date", None))
+        if happened is not None and happened >= stop_before:
+            return False
+    return True
 
 
 def collect_subscriptions(window_start: datetime) -> Tuple[Dict[str, Any], List[str]]:
@@ -166,7 +212,8 @@ def collect_downloads(window_start: datetime) -> Tuple[Dict[str, Any], List[str]
     """
     errors: List[str] = []
     data: Dict[str, Any] = {"download_recent": 0}
-    items, error = _paged(query_sdk.list_download_history, None)
+    # 只需要窗口内的记录：宿主按日期降序返回，越过窗口即可停止翻页
+    items, error = _paged(query_sdk.list_download_history, None, stop_before=window_start)
     if error:
         errors.append(f"下载历史读取不完整：{error}")
     count = 0
@@ -182,6 +229,11 @@ def collect_transfers(window_start: datetime) -> Tuple[Dict[str, Any], List[str]
     """
     采集整理记录：窗口内总数、成功率、失败明细与最近成功时间。
 
+    **不能只按窗口提前停**：窗口内可能一条成功记录都没有，而这时
+    ``latest_transfer_at`` / ``idle_hours`` 恰恰是最该有的信息（很久没入库）。
+    所以额外要求「已经找到过一条成功记录」才允许停止翻页，
+    否则继续往后翻，直到读完或到达页数上限。
+
     :param window_start: 时间窗口起点
     :return: 指标字典与错误说明列表
     """
@@ -193,7 +245,12 @@ def collect_transfers(window_start: datetime) -> Tuple[Dict[str, Any], List[str]
         "latest_transfer_at": None,
         "idle_hours": None,
     }
-    items, error = _paged(query_sdk.list_transfer_history, None)
+    items, error = _paged(
+        query_sdk.list_transfer_history,
+        None,
+        stop_before=window_start,
+        stop_when=lambda loaded: any(bool(getattr(i, "status", False)) for i in loaded),
+    )
     if error:
         errors.append(f"整理历史读取不完整：{error}")
 

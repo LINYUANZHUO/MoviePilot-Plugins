@@ -1,8 +1,12 @@
 """
 异常判定：把采集到的指标变成可执行、可去重的告警列表。
 
-判定规则与阈值全部由配置驱动，插件不内置主观标准；每条告警都带 ``dedupe_key``，
-宿主通知有冷却窗口，避免同一问题每小时刷屏。
+判定规则与阈值全部由配置驱动，插件不内置主观标准。
+
+每条告警都带 ``dedupe_key``，但**宿主的通知链路并不消费它**——MoviePilot
+源码里 ``grep -rn "dedupe_key" app/`` 零命中，``post_message`` 只取
+title/text/rich_content。冷却完全由插件自己实现，见 ``dedupe.NotifyState``。
+这里不要写「宿主会去重」之类的注释：那会让人以为重复通知不用管。
 """
 
 from __future__ import annotations
@@ -15,6 +19,13 @@ from .models import Alert, AlertKind, AlertLevel, Snapshot
 MAX_FAILED_LINES = 5
 # 最多展示的停滞订阅数
 MAX_STALLED_LINES = 5
+
+# 量级升级阈值：1 个和 20 个不该同样处理。
+# 磁盘已经做过同样的示范（>=95% 从 warning 升 critical），这里把同一条原则
+# 用到其它规则上：数量大到一定程度，说明不是个别意外而是系统性问题。
+MANY_STALLED = 5
+MANY_FAILED = 10
+MANY_MISSING = 10
 
 
 def _as_number(value: Any, default: float) -> float:
@@ -62,22 +73,33 @@ class AlertRules:
                 for s in stalled[:MAX_STALLED_LINES]
             ]
             more = f"\n另有 {len(stalled) - MAX_STALLED_LINES} 条未列出" if len(stalled) > MAX_STALLED_LINES else ""
+            # 大面积停滞说明不是个别资源下架，而是订阅源或站点出了问题，
+            # 这跟「一两部下不到」需要完全不同的处置力度
+            if len(stalled) >= MANY_STALLED:
+                level = AlertLevel.CRITICAL
+                title = f"{len(stalled)} 个订阅超过 {self.stalled_days:g} 天无进展，疑似订阅源整体失效"
+            else:
+                level = AlertLevel.WARNING
+                title = f"{len(stalled)} 个订阅超过 {self.stalled_days:g} 天无进展"
             alerts.append(Alert(
                 kind=AlertKind.SUBSCRIBE_STALLED,
-                level=AlertLevel.WARNING,
-                title=f"{len(stalled)} 个订阅超过 {self.stalled_days:g} 天无进展",
+                level=level,
+                title=title,
                 detail="\n".join(lines) + more,
                 dedupe_key="subscribe_stalled",
-                link="#/subscribe",
+                hint="到「订阅」页看这几部是否还能搜到资源；长期无源可考虑取消订阅",
             ))
         if self.warn_missing and snapshot.subscribe_missing:
+            many = snapshot.missing_episodes >= MANY_MISSING
             alerts.append(Alert(
                 kind=AlertKind.SUBSCRIBE_MISSING,
-                level=AlertLevel.INFO,
-                title=f"{snapshot.subscribe_missing} 个订阅共缺 {snapshot.missing_episodes} 集",
+                # 缺集本身是常态（在追的剧永远缺最新一集），量大才值得注意
+                level=AlertLevel.WARNING if many else AlertLevel.INFO,
+                title=f"{snapshot.subscribe_missing} 个订阅共缺 {snapshot.missing_episodes} 集"
+                + ("，缺口偏大" if many else ""),
                 detail="订阅尚未补齐，可等自动检索或手动干预。",
                 dedupe_key="subscribe_missing",
-                link="#/subscribe",
+                hint="无需处理，宿主会按订阅设置自动检索；急用可到「订阅」页手动搜索",
             ))
         return alerts
 
@@ -93,13 +115,16 @@ class AlertRules:
             repeated = {k: v for k, v in counter.items() if self.repeat_failures and v >= self.repeat_failures}
             lines = [f"{i['title']}：{i['error']}" for i in failed[:MAX_FAILED_LINES]]
             more = f"\n另有 {len(failed) - MAX_FAILED_LINES} 条未列出" if len(failed) > MAX_FAILED_LINES else ""
+            # 零散几条失败是偶发（某个源失效、某个文件权限不对）；
+            # 一次十几条失败几乎一定是系统性的（路径配错、密码过期、磁盘满）
+            many = len(failed) >= MANY_FAILED
             alerts.append(Alert(
                 kind=AlertKind.TRANSFER_FAILED,
-                level=AlertLevel.WARNING,
-                title=f"有 {len(failed)} 条整理记录失败",
+                level=AlertLevel.CRITICAL if many else AlertLevel.WARNING,
+                title=f"有 {len(failed)} 条整理记录失败" + ("，疑似系统性问题" if many else ""),
                 detail="\n".join(lines) + more,
                 dedupe_key="transfer_failed",
-                link="#/history?tab=organize",
+                hint="到「历史记录 → 整理记录」看失败原因，多为权限、路径或命名识别问题",
             ))
             if repeated:
                 top = sorted(repeated.items(), key=lambda x: x[1], reverse=True)[:3]
@@ -109,7 +134,7 @@ class AlertRules:
                     title=f"{len(repeated)} 部媒体反复整理失败",
                     detail="\n".join(f"{name}：{count} 次" for name, count in top),
                     dedupe_key="transfer_repeated",
-                    link="#/history?tab=organize",
+                    hint="同一条反复失败通常是命名或目录权限问题，建议到「历史记录 → 整理记录」查看详细报错",
                 ))
         if self.idle_hours and snapshot.idle_hours is not None and snapshot.idle_hours >= self.idle_hours:
             alerts.append(Alert(
@@ -118,7 +143,7 @@ class AlertRules:
                 title=f"已 {snapshot.idle_hours:g} 小时没有新的入库",
                 detail=f"最近一次成功整理：{snapshot.latest_transfer_at or '无记录'}",
                 dedupe_key="library_idle",
-                link="#/history?tab=organize",
+                hint="检查订阅是否有新集、下载器是否在线；若确实没有新内容可忽略",
             ))
         return alerts
 
@@ -135,7 +160,7 @@ class AlertRules:
                 title=f"{len(down_servers)} 个媒体服务器不可用",
                 detail="\n".join(f"{s['name']}：{s.get('detail') or '无响应'}" for s in down_servers),
                 dedupe_key="mediaserver_down",
-                link="#/setting?tab=mediaserver",
+                hint="到「设置 → 媒体服务器」检查地址、密钥与服务端是否在线",
             ))
         down_downloaders = [d for d in snapshot.downloaders if not d.get("ok")]
         if down_downloaders:
@@ -146,7 +171,7 @@ class AlertRules:
                 title=f"{len(down_downloaders)} 个下载器不可用",
                 detail="\n".join(f"{d['name']}：{d.get('detail') or '无响应'}" for d in down_downloaders),
                 dedupe_key="downloader_down",
-                link="#/setting?tab=downloader",
+                hint="到「设置 → 下载器」检查地址与密码，下载器离线会让整条自动化停摆",
             ))
         return alerts
 
@@ -184,7 +209,7 @@ class AlertRules:
             title=f"{len(disks)} 块磁盘剩余空间不足",
             detail="\n".join(lines),
             dedupe_key="storage_low",
-            link="#/setting?tab=directory",
+            hint="到「设置 → 目录」确认路径对应哪块盘，清理或迁移后本项会自动消失",
         )]
 
     # ------------------------------------------------------------------

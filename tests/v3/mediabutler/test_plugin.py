@@ -203,6 +203,119 @@ class TestAlertRules:
         assert len(keys) == len(set(keys))
 
 
+class TestSeverityByMagnitude:
+    """
+    量级决定严重程度：1 个和 20 个不该同样处理。
+
+    磁盘早就做过这个示范（>=95% 从 warning 升 critical）。同一条原则用在
+    其它规则上：一次十几条整理失败几乎一定是系统性问题（路径配错、密码过期、
+    磁盘满），而零散一两条多为偶发——两者需要的反应时间完全不同。
+
+    优化前这些规则一律是固定级别，健康分也对量级不敏感：20 个订阅停滞和
+    1 个订阅停滞扣一样的分。
+    """
+
+    def test_many_stalled_escalates_to_critical(self):
+        """大面积停滞说明订阅源整体失效，不是个别资源下架。"""
+        from plugins.v3.mediabutler.alerts import MANY_STALLED
+
+        stalled = [
+            {"name": f"剧{i}", "state": "R", "days": 30.0, "lack": 1}
+            for i in range(MANY_STALLED)
+        ]
+        snapshot = make_snapshot(subscribe_stalled=stalled)
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        alert = [a for a in alerts if a.kind.value == "subscribe_stalled"][0]
+        assert alert.level is AlertLevel.CRITICAL
+        assert "疑似订阅源整体失效" in alert.title
+
+    def test_few_stalled_stays_warning(self):
+        """少量停滞是常态，仍是警告而不是严重。"""
+        from plugins.v3.mediabutler.alerts import MANY_STALLED
+
+        stalled = [
+            {"name": f"剧{i}", "state": "R", "days": 30.0, "lack": 1}
+            for i in range(MANY_STALLED - 1)
+        ]
+        snapshot = make_snapshot(subscribe_stalled=stalled)
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        alert = [a for a in alerts if a.kind.value == "subscribe_stalled"][0]
+        assert alert.level is AlertLevel.WARNING
+        assert "整体失效" not in alert.title
+
+    def test_many_failures_escalates_to_critical(self):
+        """一次大量整理失败多为系统性问题。"""
+        from plugins.v3.mediabutler.alerts import MANY_FAILED
+
+        failed = [
+            {"title": f"片{i}", "error": "权限不足", "path": f"/{i}",
+             "date": "2026-12-08 07:00:00"}
+            for i in range(MANY_FAILED)
+        ]
+        snapshot = make_snapshot(transfer_success_rate=0.0, transfer_failed=failed)
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        alert = [a for a in alerts if a.kind.value == "transfer_failed"][0]
+        assert alert.level is AlertLevel.CRITICAL
+        assert "疑似系统性问题" in alert.title
+
+    def test_few_failures_stays_warning(self):
+        from plugins.v3.mediabutler.alerts import MANY_FAILED
+
+        failed = [
+            {"title": f"片{i}", "error": "权限不足", "path": f"/{i}",
+             "date": "2026-12-08 07:00:00"}
+            for i in range(MANY_FAILED - 1)
+        ]
+        snapshot = make_snapshot(transfer_success_rate=0.0, transfer_failed=failed)
+        alerts = AlertRules(default_options()).evaluate(snapshot)
+        alert = [a for a in alerts if a.kind.value == "transfer_failed"][0]
+        assert alert.level is AlertLevel.WARNING
+        assert "系统性" not in alert.title
+
+    def test_large_missing_escalates_from_info(self):
+        """缺集本身是常态，缺口大到一定程度才值得提醒。"""
+        from plugins.v3.mediabutler.alerts import MANY_MISSING
+
+        few = AlertRules(default_options()).evaluate(
+            make_snapshot(subscribe_missing=2, missing_episodes=3)
+        )
+        assert [a for a in few if a.kind.value == "subscribe_missing"][0].level is AlertLevel.INFO
+
+        many = AlertRules(default_options()).evaluate(
+            make_snapshot(subscribe_missing=8, missing_episodes=MANY_MISSING)
+        )
+        alert = [a for a in many if a.kind.value == "subscribe_missing"][0]
+        assert alert.level is AlertLevel.WARNING
+        assert "缺口偏大" in alert.title
+
+    def test_score_sensitive_to_magnitude(self):
+        """
+        健康分必须随量级变化。
+
+        同等类型的问题，1 个和 20 个扣同样的分，等于告诉用户「处理一个就够了」。
+        """
+        one = AlertRules(default_options()).evaluate(make_snapshot(
+            subscribe_stalled=[{"name": "剧", "state": "R", "days": 30.0, "lack": 1}],
+        ))
+        many = AlertRules(default_options()).evaluate(make_snapshot(
+            subscribe_stalled=[
+                {"name": f"剧{i}", "state": "R", "days": 30.0, "lack": 1}
+                for i in range(20)
+            ],
+        ))
+        snapshot = make_snapshot()
+        assert health_score(snapshot, many) < health_score(snapshot, one)
+
+    def test_thresholds_are_ordered(self):
+        """量级阈值必须大于「少量」区间，否则小问题也被当系统性故障。"""
+        from plugins.v3.mediabutler.alerts import MANY_FAILED, MANY_MISSING, MANY_STALLED
+
+        assert MANY_STALLED >= 3
+        assert MANY_FAILED >= 3
+        assert MANY_MISSING >= 3
+
+
+
 class TestHealthScore:
     """健康分计算。"""
 
@@ -341,6 +454,36 @@ class TestRender:
         """没有本地目录时应给出明确说明而非空白。"""
         text = build_query_answer(make_snapshot(), [], 100, "storage")
         assert "网盘" in text
+
+    def test_query_overview_includes_trend(self):
+        """
+        概览要说明与上次相比的变化。
+
+        用户问「最近怎么样」时，孤零零一句「62 分」没有信息量：
+        它可能是长期如此，也可能是刚从 95 掉下来，处置方向完全不同。
+        """
+        text = build_query_answer(
+            make_snapshot(), [], 62, "overview",
+            trend={"delta": -33, "average": 88.0, "count": 5},
+        )
+        assert "趋势" in text
+        assert "比上次低 33 分" in text
+        assert "平均 88" in text
+
+    def test_query_overview_without_trend(self):
+        """历史不足时不提趋势，避免误报「持平」。"""
+        text = build_query_answer(make_snapshot(), [], 85, "overview",
+                                  trend={"delta": None, "average": None, "count": 1})
+        assert "趋势" not in text
+
+    def test_query_alert_scope_ignores_trend(self):
+        """alert 范围只讲异常，不混入趋势——用户问的是「哪里出问题了」。"""
+        text = build_query_answer(
+            make_snapshot(), [], 62, "alert",
+            trend={"delta": -33, "average": 88.0, "count": 5},
+        )
+        assert "趋势" not in text
+
 
 
 class TestPage:
@@ -511,3 +654,172 @@ class TestReportRoundTrip:
         assert len(restored.alerts) == len(alerts)
         assert restored.alerts[0].level is alerts[0].level
         assert restored.summary == report.summary
+
+
+class TestPushDedupe:
+    """
+    推送时的去重行为。
+
+    宿主的 ``dedupe_key`` 是死字段（``grep -rn "dedupe_key" app/`` 零命中），
+    重复通知完全靠插件自己压，所以这里必须逐项钉住——包括「什么时候故意不压」。
+    """
+
+    def _plugin(self, tmp_path, config=None):
+        """
+        构造一个能推送的插件实例。
+
+        数据目录指到临时目录：``_push`` 要读写去重状态文件，
+        真去碰插件数据目录会污染开发机。
+        """
+        plugin = MediaButler.__new__(MediaButler)
+        plugin._config = normalize_config({"enabled": True, **(config or {})})
+        plugin._enabled = True
+        plugin._report = None
+        plugin._running = False
+        plugin._lock = __import__("threading").Lock()
+        plugin.get_data_path = lambda: tmp_path
+        return plugin
+
+    def _report(self, alerts=None):
+        """构造一份带指定异常的巡检结果。"""
+        from plugins.v3.mediabutler import Report
+
+        snapshot = make_snapshot()
+        return Report(
+            snapshot=snapshot,
+            alerts=list(alerts or []),
+            summary=build_summary(snapshot, list(alerts or []), 90),
+        )
+
+    def _disk_alert(self, level=AlertLevel.WARNING):
+        """一条磁盘告急异常。"""
+        from plugins.v3.mediabutler.models import Alert, AlertKind
+
+        return Alert(
+            kind=AlertKind.STORAGE_LOW,
+            level=level,
+            title="1 块磁盘剩余空间不足",
+            detail="仓库：已用 92%",
+            dedupe_key="storage_low",
+        )
+
+    def test_second_identical_push_is_suppressed(self, tmp_path):
+        """
+        同一异常在冷却期内只推一次。
+
+        优化前的行为是每次巡检都发——磁盘 92% 持续一周就是 7 条一模一样的通知。
+        """
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        assert plugin._push(self._report([self._disk_alert()]), 75) is True
+        assert plugin._push(self._report([self._disk_alert()]), 75) is False
+        assert len(sent) == 1, "第二次推送应被冷却压掉"
+
+    def test_critical_escalation_is_pushed(self, tmp_path):
+        """冷却期内级别恶化必须立刻推，这是「变化」不是「重复」。"""
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        plugin._push(self._report([self._disk_alert(AlertLevel.WARNING)]), 75)
+        plugin._push(self._report([self._disk_alert(AlertLevel.CRITICAL)]), 50)
+        assert len(sent) == 2
+
+    def test_cooldown_zero_pushes_every_time(self, tmp_path):
+        """用户把冷却设为 0 就是要求每次都发。"""
+        sent = []
+        plugin = self._plugin(tmp_path, {"notify_cooldown_hours": 0})
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        for _ in range(3):
+            plugin._push(self._report([self._disk_alert()]), 75)
+        assert len(sent) == 3
+
+    def test_force_ignores_cooldown(self, tmp_path):
+        """
+        手动触发（``force=True``）必须跳过冷却。
+
+        用户此刻点名要结果，还拿「12 小时内说过了」去挡他，等于不回应。
+        """
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        plugin._push(self._report([self._disk_alert()]), 75)
+        plugin._push(self._report([self._disk_alert()]), 75, force=True)
+        assert len(sent) == 2
+
+    def test_title_counts_only_pushed_alerts(self, tmp_path):
+        """
+        标题里的异常数必须是真正发出去的条数。
+
+        说「3 项异常」却只列 1 条，用户会以为通知被截断或漏报了。
+        """
+        from plugins.v3.mediabutler.models import Alert, AlertKind
+
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        idle = Alert(kind=AlertKind.LIBRARY_IDLE, level=AlertLevel.WARNING,
+                     title="已 30 小时没有新的入库", dedupe_key="library_idle")
+        plugin._push(self._report([self._disk_alert()]), 75)       # 先占住 storage_low
+        plugin._push(self._report([self._disk_alert(), idle]), 60)  # 只有 idle 是新的
+
+        assert "（1 项异常）" in sent[-1]["title"], "标题应只数这次发出去的"
+        assert "storage_low" not in str(sent[-1].get("rich_content") or "")
+
+    def test_suppressed_count_mentioned(self, tmp_path):
+        """被压下的条数要在正文里说明，否则用户看到异常数变少会以为好转了。"""
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        from plugins.v3.mediabutler.models import Alert, AlertKind
+
+        idle = Alert(kind=AlertKind.LIBRARY_IDLE, level=AlertLevel.WARNING,
+                     title="已 30 小时没有新的入库", dedupe_key="library_idle")
+        plugin._push(self._report([self._disk_alert()]), 75)
+        plugin._push(self._report([self._disk_alert(), idle]), 60)
+
+        assert "未重复推送" in sent[-1]["text"]
+
+    def test_no_alerts_still_pushes(self, tmp_path):
+        """没有异常时（关了「仅异常时通知」）照常发，不受去重影响。"""
+        sent = []
+        plugin = self._plugin(tmp_path, {"only_when_abnormal": False})
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+
+        assert plugin._push(self._report([]), 100) is True
+        assert len(sent) == 1
+
+    def test_push_failure_returns_false(self, tmp_path):
+        """发送抛异常时返回 False，不能向上传播打断巡检。"""
+        plugin = self._plugin(tmp_path)
+
+        def boom(**kwargs):
+            raise RuntimeError("渠道不可用")
+
+        plugin.post_message = boom
+        assert plugin._push(self._report([self._disk_alert()]), 75) is False
+
+    def test_state_survives_reload(self, tmp_path):
+        """
+        去重状态要落盘。
+
+        否则每次重启 MoviePilot 都清一次冷却，一天重启几次就发几次。
+        """
+        sent = []
+        plugin = self._plugin(tmp_path)
+        plugin.post_message = lambda **kwargs: sent.append(kwargs)
+        plugin._push(self._report([self._disk_alert()]), 75)
+
+        assert (tmp_path / "notify_state.json").exists()
+
+        fresh = self._plugin(tmp_path)
+        fresh.post_message = lambda **kwargs: sent.append(kwargs)
+        assert fresh._push(self._report([self._disk_alert()]), 75) is False
+        assert len(sent) == 1, "重启后仍应记得上次已通知过"
+

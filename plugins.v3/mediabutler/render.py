@@ -110,13 +110,14 @@ def build_rich_content(snapshot: Snapshot, alerts: List[Alert], score: int) -> A
 
 
 def build_query_answer(snapshot: Snapshot, alerts: List[Alert], score: int,
-                       scope: str) -> str:
+                       scope: str, trend: Optional[Dict[str, Any]] = None) -> str:
     """
     为智能助手构造回答文本。
 
     与通知正文的区别：这里可以说得更直接，并按用户问的侧重点裁剪内容。
 
     :param scope: ``overview`` 概览、``alert`` 只看异常、``storage`` 只看存储
+    :param trend: 趋势信息，含 ``delta``/``average``/``count``；None 表示无历史
     :return: 回答文本
     """
     if scope == "alert":
@@ -131,4 +132,33 @@ def build_query_answer(snapshot: Snapshot, alerts: List[Alert], score: int,
             + ("（偏紧）" if s.get("low") else "")
             for s in snapshot.storages
         )
-    return build_summary(snapshot, alerts, score)
+    text = build_summary(snapshot, alerts, score)
+    # 概览里补一句趋势：用户问「最近怎么样」时，「比上次低 33 分」比孤零零的
+    # 「62 分」有用得多——它能立刻说明是刚出事还是一直如此
+    line = _trend_line(trend)
+    if line:
+        text = f"{text}\n\n【趋势】{line}"
+    return text
+
+
+def _trend_line(trend: Optional[Dict[str, Any]]) -> Optional[str]:
+    """
+    把趋势信息写成一句话；历史不足时返回 None。
+
+    只在有两次以上记录时说话：只有一条就说「持平」会让人以为趋势稳定，
+    而实际上我们根本不知道上一次是多少。
+    """
+    if not trend or trend.get("delta") is None:
+        return None
+    delta = int(trend["delta"])
+    if delta > 0:
+        head = f"比上次高 {delta} 分"
+    elif delta < 0:
+        head = f"比上次低 {abs(delta)} 分"
+    else:
+        head = "与上次持平"
+    count = trend.get("count")
+    average = trend.get("average")
+    if count and average is not None:
+        return f"{head}，最近 {count} 次平均 {average} 分"
+    return head

@@ -155,7 +155,7 @@ SAMPLE_REPORT: Dict[str, Any] = {
             "title": "磁盘余量不足",
             "detail": "/media 仅剩 80.0 GB\n再撑 3 天",
             "dedupe_key": "k1",
-            "link": None,
+            "hint": "到「设置 → 目录」确认路径对应哪块盘，清理或迁移后本项会自动消失",
         },
         {
             "kind": "transfer_failed",
@@ -163,7 +163,7 @@ SAMPLE_REPORT: Dict[str, Any] = {
             "title": "3 条整理失败",
             "detail": "最近 24 小时有 3 条失败",
             "dedupe_key": "k2",
-            "link": None,
+            "hint": "到「历史记录 → 整理记录」看失败原因，多为权限、路径或命名识别问题",
         },
     ],
     "summary": "健康分 65\n磁盘告急",
@@ -748,6 +748,57 @@ class TestDashboard:
         elements = build_dashboard(sample_report(alerts=[]), 100, "运行良好")
         assert "未发现异常" in _texts(elements)
 
+
+class TestTrendRendering:
+    """
+    趋势展示。
+
+    ``report.json`` 每次覆盖，只留最新一次。不展示趋势的话，
+    用户看到「健康分 62」无从判断是「一直如此」还是「刚从 95 掉下来」。
+    """
+
+    def test_down_trend_shown(self):
+        """分数下降要说清降了多少。"""
+        elements = build_dashboard(SAMPLE_REPORT, 62, "存在明显问题",
+                                   trend={"delta": -33, "average": 88.0, "count": 5})
+        assert "比上次低 33 分" in _texts(elements)
+
+    def test_up_trend_shown(self):
+        elements = build_dashboard(SAMPLE_REPORT, 90, "运行良好",
+                                   trend={"delta": 12, "average": 78.0, "count": 5})
+        assert "比上次高 12 分" in _texts(elements)
+
+    def test_flat_trend_shown(self):
+        elements = build_dashboard(SAMPLE_REPORT, 85, "基本正常，有需关注项",
+                                   trend={"delta": 0, "average": 85.0, "count": 3})
+        assert "与上次持平" in _texts(elements)
+
+    def test_no_trend_when_insufficient_history(self):
+        """
+        只有一次记录时不显示趋势。
+
+        没有参照却说「持平」，会让人以为趋势稳定，而实际上什么都不知道。
+        """
+        elements = build_dashboard(SAMPLE_REPORT, 85, "基本正常，有需关注项",
+                                   trend={"delta": None, "average": None, "count": 1})
+        text = _texts(elements)
+        assert "比上次" not in text
+        assert "持平" not in text
+
+    def test_page_score_meta_includes_trend(self):
+        """详情页的健康分卡片副标题也要带趋势。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 62, "存在明显问题",
+                          trend={"delta": -33, "average": 88.0, "count": 5})
+        assert "比上次低 33 分" in _texts(tree)
+
+    def test_page_without_trend_keeps_plain_status(self):
+        """没趋势时副标题就是状态文字，不能出现空括号之类。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        text = _texts(tree)
+        assert "存在明显问题" in text
+        assert "比上次" not in text
+
+
     def test_disabled_state(self):
         """未启用时给一句话，而不是空白。"""
         elements = build_dashboard(None, 0, "", enabled=False)
@@ -924,6 +975,111 @@ class TestPageCopy:
         result = plugin.api_run()
         assert result["success"] is False
         assert "启用" in result["message"]
+
+
+class TestAlertHint:
+    """
+    异常表的「怎么处理」一列。
+
+    背景：``Alert.link`` 曾经在八条规则里都赋了 ``#/subscribe`` 这类内部路由，
+    但页面与通知一处都没读，也没法验证内部 hash 路由在详情弹窗里能否跳转
+    （官方 v3 插件里 ``"href": "#/...`` 零使用，``component: a`` 仅 2 处且都是外链）。
+    与其放一个点了没反应的链接，不如给一句纯文本的处置建议。
+    """
+
+    def test_every_rule_has_hint(self):
+        """八条规则都要有处理建议，否则用户知道有问题却不知道去哪。"""
+        from plugins.v3.mediabutler.alerts import AlertRules
+        from plugins.v3.mediabutler.models import Snapshot
+        from plugins.v3.mediabutler.page import DEFAULT_CONFIG
+
+        # 构造能同时触发全部八条规则的快照
+        snapshot = Snapshot(
+            collected_at="2026-12-10 09:00:00",
+            subscribe_total=10,
+            subscribe_active=5,
+            subscribe_missing=2,
+            missing_episodes=6,
+            subscribe_stalled=[{"name": "某剧", "state": "R", "days": 30, "lack": 2}],
+            download_recent=3,
+            transfer_recent=5,
+            transfer_success_rate=40.0,
+            transfer_failed=[
+                {"title": "某片", "error": "权限不足", "path": "/a", "date": "2026-12-10 08:00:00"},
+                {"title": "某片", "error": "权限不足", "path": "/b", "date": "2026-12-10 08:01:00"},
+                {"title": "某片", "error": "权限不足", "path": "/c", "date": "2026-12-10 08:02:00"},
+            ],
+            latest_transfer_at="2026-12-05 09:00:00",
+            idle_hours=96.0,
+            mediaservers=[{"name": "Emby", "ok": False, "detail": "连接已断开"}],
+            downloaders=[{"name": "QB", "ok": False, "detail": "无法读取任务列表"}],
+            storages=[{"name": "仓库 / /mnt", "percent": 96.0, "free": 40.0,
+                       "total": 1000.0, "low": True, "device": "1"}],
+        )
+        options = dict(DEFAULT_CONFIG)
+        options.update({"idle_hours": 24, "repeat_failures": 3})
+        alerts = AlertRules(options).evaluate(snapshot)
+
+        assert len(alerts) == 8, f"应触发全部八条规则，实际 {len(alerts)} 条"
+        missing = [a.kind.value for a in alerts if not a.hint.strip()]
+        assert not missing, f"这些异常缺少处理建议：{missing}"
+
+    def test_hint_rendered_in_page_table(self):
+        """hint 要真的出现在详情页表格里，只写进模型不算数。"""
+        tree = build_page("MediaButler", SAMPLE_REPORT, 65, "存在明显问题")
+        headers = [
+            str(n.get("text") or "") for n in _walk(tree)
+            if n.get("component") == "th"
+        ]
+        assert "怎么处理" in headers, "异常表应有「怎么处理」列"
+
+        texts = _texts(tree)
+        assert "检查地址" in texts or "历史记录" in texts, "表格里应有具体的处置建议"
+
+    def test_hint_not_in_notification_summary(self):
+        """
+        处理建议不进通知。
+
+        通知的首要任务是让人一眼看到「出了什么问题」；塞进一堆操作指引，
+        结论就被淹了。而且通知渠道排版能力有限，长文本会被折叠。
+        """
+        from plugins.v3.mediabutler.alerts import AlertRules
+        from plugins.v3.mediabutler.models import Snapshot as SnapshotModel
+        from plugins.v3.mediabutler.page import DEFAULT_CONFIG
+        from plugins.v3.mediabutler.render import build_summary
+
+        snapshot = SnapshotModel(
+            collected_at="2026-12-10 09:00:00",
+            subscribe_total=10,
+            transfer_recent=5,
+            transfer_success_rate=100.0,
+            download_recent=3,
+            storages=[
+                {"name": "仓库 / /mnt", "percent": 96.0, "free": 40.0,
+                 "total": 1000.0, "low": True, "device": "1"},
+            ],
+        )
+        alerts = AlertRules(dict(DEFAULT_CONFIG)).evaluate(snapshot)
+        assert alerts, "该快照应产生磁盘告警"
+        text = build_summary(snapshot, alerts, 70)
+        for alert in alerts:
+            assert alert.hint, "磁盘告警应带处理建议"
+            assert alert.hint not in text, "通知正文不该包含处理建议"
+
+    def test_link_field_removed(self):
+        """
+        ``Alert`` 不能再有 ``link`` 字段。
+
+        留着它等于留一个「看起来已经做了跳转」的错觉：字段有值、页面不读，
+        下次维护的人还会以为界面是可点的。
+        """
+        from plugins.v3.mediabutler.models import Alert
+
+        assert "link" not in Alert.model_fields, (
+            "link 字段没有任何消费方，也不应重新加回来——"
+            "官方 v3 插件里内部 hash 路由的 href 零使用，无法验证能否跳转"
+        )
+
 
 
 # ---------------------------------------------------------------------------

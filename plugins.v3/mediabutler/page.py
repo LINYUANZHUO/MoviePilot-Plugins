@@ -57,6 +57,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "use_ai": True,
     "rich_text": True,
     "score_emoji": True,
+    # 同一异常重复通知的冷却小时数；0 表示每次都发
+    "notify_cooldown_hours": 12,
 }
 
 # 健康分阈值，与 alerts.health_label 同一套口径
@@ -75,6 +77,27 @@ def _score_color(score: int) -> str:
     if score >= _SCORE_WARN:
         return "warning"
     return "error"
+
+
+def _score_meta(status: str, trend: Optional[Dict[str, Any]]) -> str:
+    """
+    健康分卡片的副标题：状态 + 与上次相比的变化。
+
+    **只记录了一次时说「首次记录」，不说「持平」**：没有参照就断言「没变化」，
+    会让人以为趋势稳定，而实际上我们根本不知道上次是多少。
+
+    :param status: 健康分的文字标签
+    :param trend: 含 ``delta``/``count`` 的趋势信息，None 表示不显示
+    :return: 一行副标题
+    """
+    if not trend or trend.get("delta") is None:
+        return status
+    delta = int(trend["delta"])
+    if delta > 0:
+        return f"{status} · 比上次高 {delta} 分"
+    if delta < 0:
+        return f"{status} · 比上次低 {abs(delta)} 分"
+    return f"{status} · 与上次持平"
 
 
 # ---------------------------------------------------------------------------
@@ -382,6 +405,7 @@ def build_page(
     score: int,
     status: str,
     enabled: bool = True,
+    trend: Optional[Dict[str, Any]] = None,
 ) -> List[dict]:
     """
     构造详情页。
@@ -391,6 +415,8 @@ def build_page(
     :param score: 健康分
     :param status: 健康分的文字标签
     :param enabled: 插件是否启用
+    :param trend: 趋势信息，含 ``delta``（与上次相比）、``average``、``count``；
+        为 None 表示记录不足，不显示
     :return: Vuetify JSON 元素列表
     """
     if not enabled:
@@ -429,7 +455,9 @@ def build_page(
         (
             "健康分",
             f"{score}",
-            status,
+            # 趋势信息塞在健康分的副标题里：这是它的自然归属，
+            # 单独占一格会让四宫格变五格、在窄屏上挤成一列
+            _score_meta(status, trend),
             color,
             "mdi-heart-pulse",
         ),
@@ -514,7 +542,7 @@ def build_page(
     if alerts:
         elements.append(_section(f"异常 {len(alerts)} 项", [
             _table(
-                ["级别", "异常", "说明"],
+                ["级别", "异常", "说明", "怎么处理"],
                 [
                     [
                         _LEVEL_LABEL.get(str(a.get("level")), "提示"),
@@ -522,6 +550,8 @@ def build_page(
                         # detail 同时服务通知与详情页：通知无表格要带数字，
                         # 这里已有「异常」列，detail 只作为补充说明保留
                         str(a.get("detail") or "—").replace("\n", "；"),
+                        # hint 只在这里出现，不进通知：通知里摆一堆操作指引会盖过结论本身
+                        str(a.get("hint") or "—"),
                     ]
                     for a in alerts
                 ],
@@ -627,6 +657,7 @@ def build_dashboard(
     score: int,
     status: str,
     enabled: bool = True,
+    trend: Optional[Dict[str, Any]] = None,
 ) -> List[dict]:
     """
     构造仪表盘卡片内容。
@@ -664,6 +695,17 @@ def build_dashboard(
             ],
         }
     ]
+
+    # 趋势单独一行放在卡片底部：卡片很小，混进上面那行会被挤掉
+    delta = (trend or {}).get("delta")
+    if delta is not None:
+        if delta > 0:
+            arrow = f"↑ 比上次高 {delta} 分"
+        elif delta < 0:
+            arrow = f"↓ 比上次低 {abs(delta)} 分"
+        else:
+            arrow = "与上次持平"
+        elements.append(_text(arrow, "text-caption text-medium-emphasis"))
 
     if alerts:
         worst = alerts[0]
@@ -807,6 +849,13 @@ def build_form() -> List[dict]:
                              cols=12, md=4),
                         _col([_switch("score_emoji", "标题显示状态图标",
                                       "在通知标题前加 ✅ / ⚠️ / ❌")], cols=12, md=4),
+                    ]),
+                    _row([
+                        _col([
+                            _number("notify_cooldown_hours", "重复通知冷却（小时）",
+                                    "同一异常在此期间只提醒一次，填 0 每次都提醒；"
+                                    "问题变严重时会立刻提醒，不受冷却限制")
+                        ], cols=12, md=4),
                     ]),
                 ]),
                 _form_group("AI 解读", [

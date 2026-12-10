@@ -94,6 +94,30 @@ def _page(items, total):
     return SimpleNamespace(items=items, total=total, page=1, count=len(items))
 
 
+FMT = "%Y-%m-%d %H:%M:%S"
+
+
+def _rec(when, **kwargs):
+    """
+    构造一条历史记录。
+
+    时间字段必须叫 ``date``：宿主三个快照（订阅/下载/整理）的时间字段都是这个名字
+    （``app/schemas/query.py``）。写成别的名字会让 ``_parse_dt`` 恒返回 None，
+    提前停止于是在第一页就误判为「已越过窗口」，采集结果静默变成 0——
+    而所有不校验计数的测试都会照常通过。
+    """
+    base = {"date": None, "status": False, "errmsg": None, "title": "某条", "src": "", "path": ""}
+    if when is not None:
+        base["date"] = when.strftime(FMT) if isinstance(when, datetime) else when
+    base.update(kwargs)
+    return SimpleNamespace(**base)
+
+
+def _many(count, when, **kwargs):
+    """构造一整页记录，用来模拟宿主每页 200 条的返回规模。"""
+    return [_rec(when, **kwargs) for _ in range(count)]
+
+
 class TestPaged:
     """分页读取的边界处理。"""
 
@@ -163,6 +187,195 @@ class TestPaged:
         items, error = collector._paged(fetch, None)
         assert items == [1, 2]
         assert "数据库连接中断" in error
+
+
+class TestPageEndsBefore:
+    """单页窗口判定：决定能否提前停止翻页的原子判据。"""
+
+    def test_all_older_than_window(self):
+        """整页都早于窗口 → 可以停。"""
+        window = datetime(2026, 12, 1)
+        batch = [_rec(datetime(2026, 11, 30, 12)), _rec(datetime(2026, 11, 29))]
+        assert collector._page_ends_before(batch, window) is True
+
+    def test_one_inside_window_keeps_going(self):
+        """
+        页内有记录不早于窗口时，不能停。
+
+        真实排序是 date DESC，所以窗口内的记录在页内**靠前**。这个用例只是
+        把「逐条检查」的语义钉住，不涉及空日期。
+        """
+        window = datetime(2026, 12, 1)
+        batch = [_rec(datetime(2026, 12, 1, 8)), _rec(datetime(2026, 11, 30, 12))]
+        assert collector._page_ends_before(batch, window) is False
+
+    def test_boundary_equal_is_inside(self):
+        """恰好等于窗口起点算窗口内，不能因为差一秒把边界记录丢掉。"""
+        window = datetime(2026, 12, 1, 12, 0, 0)
+        assert collector._page_ends_before([_rec(window)], window) is False
+
+    def test_null_date_treated_as_passed(self):
+        """
+        空日期按「已越过」处理。
+
+        宿主对空日期用 nullslast()，它们排在降序末尾，本来也不会被窗口统计计入；
+        若不这样处理，一页全是空日期时永远等不到停止条件。
+        """
+        window = datetime(2026, 12, 1)
+        assert collector._page_ends_before([_rec(None), _rec(None)], window) is True
+
+    def test_null_date_does_not_mask_real_record(self):
+        """
+        页尾是空日期、页内还有窗口内记录时，不能被空日期骗着停页。
+
+        这是「逐条检查」而非「只看最后一条」的唯一真实理由。
+        宿主对空日期用 nullslast()，所以真实返回顺序必然是
+        ``[窗口内的新记录, ..., 空日期]``——空日期正好落在页尾。
+        此时只看最后一条会把它当成「整页已过期」，于是连同页内那条
+        窗口内记录一起丢掉，下载数直接少算。
+
+        用例必须按宿主的真实排序构造：把窗口内记录放在空日期之后，
+        是降序排列下不可能出现的顺序，那样测出来的东西没有意义。
+        """
+        window = datetime(2026, 12, 1)
+        batch = [_rec(datetime(2026, 12, 5)), _rec(datetime(2026, 11, 20)), _rec(None)]
+        assert collector._page_ends_before(batch, window) is False
+
+    def test_all_null_dates_stops(self):
+        """整页都是空日期时可以停：它们不会被窗口统计计入，继续翻也拿不到数据。"""
+        window = datetime(2026, 12, 1)
+        assert collector._page_ends_before([_rec(None), _rec(None)], window) is True
+
+    def test_empty_batch(self):
+        """空页视为已到底。"""
+        assert collector._page_ends_before([], datetime(2026, 12, 1)) is True
+
+
+class TestPagedEarlyStop:
+    """翻页提前停止——采集性能优化的核心，也是唯一可能静默丢数据的改动。"""
+
+    def _sequential(self, pages, calls, total=10 ** 6):
+        """按页号返回预置内容的 fetch，并记录实际请求过的页号。"""
+        def fetch(filters, page):
+            calls.append(page["page"])
+            index = page["page"] - 1
+            batch = pages[index] if index < len(pages) else []
+            return _page(batch, total)
+
+        return fetch
+
+    def test_stops_when_whole_page_older(self):
+        """第二页已全部早于窗口时不再请求第三页。"""
+        window = datetime(2026, 12, 1)
+        calls = []
+        pages = [
+            _many(3, datetime(2026, 12, 2)),
+            _many(3, datetime(2026, 11, 1)),
+        ]
+        items, error = collector._paged(self._sequential(pages, calls), None, stop_before=window)
+        assert calls == [1, 2], "整页越过窗口后应立即停止，不该再请求第三页"
+        assert len(items) == 6
+        assert error is None
+
+    def test_no_stop_without_stop_before(self):
+        """不传 stop_before 时保持旧行为：一直读到总数取完。"""
+        calls = []
+        pages = [_many(2, datetime(2026, 11, 1)) for _ in range(4)]
+        items, _ = collector._paged(self._sequential(pages, calls, total=8), None)
+        assert calls == [1, 2, 3, 4]
+
+    def test_stop_when_blocks_early_stop(self):
+        """
+        stop_when 不满足时，即使整页越过窗口也继续翻。
+
+        整理历史要靠这个机制去找「最近一次成功」：窗口内一条成功都没有时，
+        正是最该报「很久没入库」的时刻，此时停下会让 idle_hours 变 None，
+        等于把最该报的警变成了「无异常」。
+        """
+        window = datetime(2026, 12, 1)
+        calls = []
+        pages = [
+            _many(2, datetime(2026, 11, 1)),
+            _many(2, datetime(2026, 10, 1)),
+            [_rec(datetime(2026, 9, 1), status=True)],
+        ]
+        items, _ = collector._paged(
+            self._sequential(pages, calls),
+            None,
+            stop_before=window,
+            stop_when=lambda loaded: any(bool(getattr(i, "status", False)) for i in loaded),
+        )
+        assert calls == [1, 2, 3], "还没找到成功记录，必须继续往后翻"
+        assert any(bool(item.status) for item in items)
+
+    def test_stop_when_allows_stop_once_satisfied(self):
+        """已经找到成功记录后，越过窗口即可停，不必读完全部历史。"""
+        window = datetime(2026, 12, 1)
+        calls = []
+        pages = [
+            [_rec(datetime(2026, 12, 2), status=True), _rec(datetime(2026, 12, 1, 12), status=False)],
+            _many(2, datetime(2026, 10, 1)),
+        ]
+        items, _ = collector._paged(
+            self._sequential(pages, calls),
+            None,
+            stop_before=window,
+            stop_when=lambda loaded: any(bool(getattr(i, "status", False)) for i in loaded),
+        )
+        assert calls == [1, 2], "第二页已越过窗口且已有成功记录，应在此停止"
+
+    def test_error_after_early_stop_not_reported(self):
+        """提前停止后不再发请求，因此不会凭空产生错误。"""
+        window = datetime(2026, 12, 1)
+        calls = []
+
+        def fetch(filters, page):
+            calls.append(page["page"])
+            if page["page"] == 1:
+                # 整页都早于窗口，应当在此停止
+                return _page([_rec(datetime(2026, 11, 20))], 10 ** 6)
+            raise RuntimeError("不该走到这里")
+
+        items, error = collector._paged(fetch, None, stop_before=window)
+        assert calls == [1]
+        assert error is None, "停止后不再请求，就不该有错误"
+        assert len(items) == 1
+
+
+class TestCollectDownloads:
+
+    def test_counts_only_window(self, monkeypatch):
+        """窗口内的条数才算数，窗口外的一律不计数。"""
+        window = datetime(2026, 12, 1)
+        items = [
+            _rec(datetime(2026, 12, 3)),
+            _rec(datetime(2026, 12, 2)),
+            _rec(datetime(2026, 11, 1)),
+            _rec(None),
+        ]
+        monkeypatch.setattr(collector.query_sdk, "list_download_history",
+                            lambda f, p: _page(items, len(items)))
+        data, errors = collector.collect_downloads(window)
+        assert data["download_recent"] == 2
+        assert errors == []
+
+    def test_passes_window_start_so_paging_can_stop(self, monkeypatch):
+        """
+        必须把窗口起点交给分页层。
+
+        否则下载历史（可能上万条）会被整表读完再在 Python 里过滤，
+        这正是优化前的行为。
+        """
+        window = datetime(2026, 12, 1)
+        captured = {}
+
+        def fake_paged(fetch, filters, stop_before=None, stop_when=None):
+            captured["stop_before"] = stop_before
+            return [], None
+
+        monkeypatch.setattr(collector, "_paged", fake_paged)
+        collector.collect_downloads(window)
+        assert captured["stop_before"] == window
 
 
 # ----------------------------------------------------------------------
@@ -310,6 +523,77 @@ class TestCollectTransfers:
                             lambda f, p: _page(items, len(items)))
         data, _ = collector.collect_transfers(now - timedelta(hours=1))
         assert len(data["transfer_failed"][0]["error"]) <= 200
+
+    def test_finds_latest_success_beyond_window(self, monkeypatch):
+        """
+        窗口内一条整理记录都没有时，必须继续往后翻找上一次成功。
+
+        这是提前停止最容易踩的坑，也是 ``stop_when`` 存在的唯一理由。
+        注意场景必须是「第一页就整页越过窗口」：此时单看窗口条件就会停，
+        latest_transfer_at 变 None、idle_hours 变 None，而「很久没入库」
+        恰恰是最该报警的情形——采集层把一个明确的告警丢了，页面还显示一切正常。
+
+        窗口内只是「有失败记录」的页不会触发这个 bug（那一页本来就在窗口内，
+        不会满足停止条件），所以那种场景测不出问题。
+        """
+        now = datetime.now()
+        window = now - timedelta(hours=24)
+        calls = []
+
+        def fetch(filters, page):
+            calls.append(page["page"])
+            if page["page"] == 1:
+                # 整页都早于窗口：单看窗口条件即可停止
+                return _page(
+                    [_rec(now - timedelta(days=3), status=False, errmsg="失败了"),
+                     _rec(now - timedelta(days=4), status=False, errmsg="也失败了")],
+                    10 ** 6,
+                )
+            # 更早的地方有一条成功记录
+            return _page([_rec(now - timedelta(days=9), status=True)], 10 ** 6)
+
+        monkeypatch.setattr(collector.query_sdk, "list_transfer_history", fetch)
+        data, errors = collector.collect_transfers(window)
+
+        assert calls == [1, 2], "还没找到任何成功记录，不能在第 1 页停下"
+        assert data["latest_transfer_at"] is not None, "应找到窗口外的上一次成功"
+        assert data["idle_hours"] == pytest.approx(9 * 24, abs=0.5)
+        assert data["transfer_recent"] == 0, "窗口内无记录，计数应为 0"
+        assert data["transfer_success_rate"] is None, "窗口内无记录时成功率为 None，不是 0"
+        assert errors == []
+
+    def test_stops_once_window_beyond_and_success_found(self, monkeypatch):
+        """窗口内已有成功记录时，越过窗口即可停止，不必读完整个历史。"""
+        now = datetime.now()
+        window = now - timedelta(hours=24)
+        calls = []
+
+        def fetch(filters, page):
+            calls.append(page["page"])
+            if page["page"] == 1:
+                return _page([_rec(now - timedelta(hours=1), status=True)], 10 ** 6)
+            return _page([_rec(now - timedelta(days=30), status=True)], 10 ** 6)
+
+        monkeypatch.setattr(collector.query_sdk, "list_transfer_history", fetch)
+        data, _ = collector.collect_transfers(window)
+
+        assert calls == [1, 2], "第 2 页已越过窗口且已有成功记录，应停止"
+        assert data["transfer_recent"] == 1
+        assert data["idle_hours"] == pytest.approx(1.0, abs=0.2)
+
+    def test_success_rate_zero_is_not_mistaken_for_none(self, monkeypatch):
+        """
+        成功率 0.0 与「窗口内无记录」（None）必须区分。
+
+        page.py 曾用 ``rate or 100`` 判色，把 0.0 变成 100。这里钉住采集层：
+        窗口内有记录且全失败时，返回的是 0.0。
+        """
+        now = datetime.now()
+        monkeypatch.setattr(collector.query_sdk, "list_transfer_history",
+                            lambda f, p: _page([_rec(now, status=False, errmsg="e")], 1))
+        data, _ = collector.collect_transfers(now - timedelta(hours=1))
+        assert data["transfer_success_rate"] == 0.0
+        assert data["transfer_success_rate"] is not None
 
 
 class TestProbe:
