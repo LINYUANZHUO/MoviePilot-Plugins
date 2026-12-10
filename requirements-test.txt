@@ -11,3 +11,15 @@
 pytest>=8.0
 pytest-asyncio>=0.24
 pydantic>=2.0
+# apscheduler 是**宿主**的运行时依赖（MoviePilot 的 pyproject 写
+# apscheduler~=3.11.2），插件本身不打包它。但 ``get_service()`` 里用
+# ``CronTrigger.from_crontab`` 把 cron 表达式转成触发器，于是「定时任务有没有
+# 注册上」这件事能不能测，取决于测试环境装没装它。
+#
+# 不装的时候 ``from apscheduler...`` 抛 ModuleNotFoundError，被插件的
+# except 兜住 → 返回空列表 → 断言「启用后有 1 个 service」失败。本地能过是因为
+# .venv 里恰好有这个包（跟着别的依赖进来的），CI 干净环境就红——三个用例
+# 挂了整整一个发布周期都没被发现，因为本地永远是绿的。
+#
+# 钉住下限而非精确版本，理由同上面：宿主升级时这里跟着放宽会更接近真实环境。
+apscheduler>=3.11
