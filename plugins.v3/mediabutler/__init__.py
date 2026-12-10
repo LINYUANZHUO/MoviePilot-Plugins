@@ -108,7 +108,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/yzmdc/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.20"
+    plugin_version = "0.0.21"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "yzmdc"
     author_url = "https://github.com/yzmdc/MoviePilot-Plugins"
@@ -420,6 +420,51 @@ class MediaButler(_PluginBase):
             self._running = False
             lock.release()
 
+    def _ai_for_notification(
+        self,
+        report: Report,
+        score: int,
+        to_send: List[Any],
+        suppressed: List[Any],
+    ) -> Optional[str]:
+        """
+        取一段与**本次真正发出的内容**范围一致的 AI 解读。
+
+        为什么不能直接用 ``report.ai_summary``：那段解读是 ``inspect`` 阶段按
+        **全部**告警生成的，而正文只列通过冷却的 ``to_send``。两者范围不同时
+        会出现自相矛盾的通知，实测形态是：
+
+            健康分：55/100（存在明显问题）
+            【异常 1 项】
+            [严重] 服务器挂C
+            【AI 解读】
+            磁盘已满、服务器不可用，建议先清盘再查服务。   ← 磁盘那条没发出来
+
+        用户读到的是「只有 1 项异常」外加一条针对未发出告警的建议，要么去清一块
+        没报警的盘，要么开始怀疑整条通知。
+
+        处理原则：
+        - 没有任何告警被冷却压下（常见情形）时，沿用巡检阶段那份，不重复消耗模型。
+        - 有告警被压下、范围不一致时，按 ``to_send`` 重新生成一次。
+        - 用户关掉了 AI 解读就不补生成，只丢弃范围不符的旧稿。
+
+        :param report: 巡检结果（含快照与全部告警）
+        :param score: 健康分
+        :param to_send: 本次真正会发出的告警
+        :param suppressed: 被冷却压下的告警
+        :return: 可写入正文的解读文本；没有则 None
+        """
+        if not self._config.get("use_ai"):
+            # 未开启 AI 时不补生成；旧稿若范围不符也不能用，否则同样矛盾
+            return None if suppressed else report.ai_summary
+        if not suppressed:
+            return report.ai_summary
+        try:
+            return ai_module.summarize(report.snapshot, to_send, score)
+        except Exception as err:  # noqa: BLE001 - 解读失败不影响通知正文与告警
+            logger.debug(f"影库体检：按实际发送范围重生成解读失败：{type(err).__name__}: {err}")
+            return None
+
     def _push(self, report: Report, score: int, force: bool = False) -> bool:
         """
         推送巡检结果；富文本不可用或渠道不支持时自动回退纯文本。
@@ -458,8 +503,9 @@ class MediaButler(_PluginBase):
 
             # 正文只讲这次真正发出去的内容：说「5 项异常」却只列 2 条会让人以为漏了
             text = build_summary(report.snapshot, to_send, score)
-            if report.ai_summary:
-                text = f"{text}\n\n【AI 解读】\n{report.ai_summary}"
+            ai_text = self._ai_for_notification(report, score, to_send, suppressed)
+            if ai_text:
+                text = f"{text}\n\n【AI 解读】\n{ai_text}"
             if suppressed:
                 text = (
                     f"{text}\n\n另有 {len(suppressed)} 项异常与此前通知重复，"

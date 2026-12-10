@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 import pytest
@@ -387,6 +388,32 @@ class TestHealthScore:
     def test_partial_data_not_capped(self):
         """只要有一项指标非 0，就不算数据缺失，分数照常按告警扣。"""
         assert health_score(make_snapshot(subscribe_total=1, subscribe_active=1), []) == 100
+
+    def test_all_zero_with_errors_also_capped(self):
+        """
+        三项全为 0 **且带有采集错误**时同样要封顶，而且不能比无错误时更乐观。
+
+        这是真实缺陷：健康分原先复用 ``data_is_incomplete``，而那个判据要求
+        ``not snapshot.errors``——它的语义是「有显式错误时由错误提示负责，
+        不必再重复说数据可能不完整」，对**页面提示**是对的，对**打分**正好相反。
+
+        实测旧行为：三类数据全读不到、采集报了 1 个错，健康分 97「运行良好」；
+        而一个错都不报、数据同样为空时反而是 60 分「存在明显问题」。
+        也就是说「读数据真的失败了」比「读到了但库里是空的」得分更高，
+        最该警惕的情形给出了最乐观的结论。
+        """
+        empty = make_snapshot(
+            subscribe_total=0, subscribe_active=0, subscribe_missing=0,
+            missing_episodes=0, transfer_recent=0, download_recent=0,
+            transfer_success_rate=None, latest_transfer_at=None, idle_hours=None,
+        )
+        broken = empty.model_copy(update={"errors": ["订阅列表读取不完整：TimeoutError"]})
+        assert health_score(broken, []) <= 60, (
+            f"采集失败却给出 {health_score(broken, [])} 分，"
+            f"而无错误同样空数据是 {health_score(empty, [])} 分——判据反了"
+        )
+        assert health_label(health_score(broken, [])) != "运行良好"
+        assert health_score(broken, []) <= health_score(empty, [])
 
     @pytest.mark.parametrize("score,expected", [
         (100, "运行良好"), (95, "运行良好"), (80, "基本正常，有需关注项"),
@@ -956,3 +983,80 @@ class TestPushDedupe:
         assert fresh._push(self._report([self._disk_alert()]), 75) is False
         assert len(sent) == 1, "重启后仍应记得上次已通知过"
 
+
+
+class TestChannelParity:
+    """
+    两个通知渠道列出的告警条数必须一致。
+
+    真实缺陷：``build_summary`` 默认 ``max_alerts=6``，``build_rich_content``
+    里写死 ``alerts[:8]``。10 项异常时，支持富文本的渠道（Telegram、企业微信卡片）
+    看到 8 条，不支持富文本的渠道（纯文本 SMS、部分 Webhook）看到 6 条。
+    同一个插件只因为用户配了不同渠道，结论范围就不一样——这是最难被发现的
+    一类不一致：两边看起来都「正常工作」，只有并排比较才看得出来。
+    """
+
+    def _alerts(self, count):
+        from plugins.v3.mediabutler.models import Alert, AlertKind, AlertLevel
+
+        return [
+            Alert(kind=AlertKind.TRANSFER_FAILED, level=AlertLevel.WARNING,
+                  title=f"失败案例{i}", detail="x", dedupe_key=f"k{i}")
+            for i in range(count)
+        ]
+
+    def test_both_channels_list_same_count(self):
+        """10 项异常时，两条渠道列出的条数必须相同。"""
+        from plugins.v3.mediabutler.models import Snapshot
+        from plugins.v3.mediabutler.render import build_rich_content, build_summary
+
+        alerts = self._alerts(10)
+        snapshot = Snapshot(collected_at="2026-12-10 10:00:00", subscribe_total=1)
+
+        text = build_summary(snapshot, alerts, 40)
+        rich = build_rich_content(snapshot, alerts, 40)
+
+        titles = [a.title for a in alerts]
+        text_count = sum(1 for t in titles if f"] {t}" in text)
+        rich_count = sum(
+            1 for t in titles if any(t in (b.title or "") for b in rich.blocks)
+        )
+        assert text_count == rich_count, (
+            f"纯文本列出 {text_count} 条，富文本列出 {rich_count} 条——"
+            f"同一份数据在两个渠道范围不同"
+        )
+
+    def test_both_channels_share_one_limit_constant(self):
+        """
+        上限必须来自同一个常量，不能一处默认参数、一处字面量。
+
+        用「默认参数值」而不是检查源码字符串来断言：源码里出现
+        ``alerts[:6]`` 也可能只是恰好写成 6，真正要锁的是
+        ``build_summary`` 的默认值就取自这个常量。这样有人只改其中一个数字时，
+        这条会挂，而不是靠肉眼比对两处。
+        """
+        from plugins.v3.mediabutler import render
+
+        assert hasattr(render, "DEFAULT_MAX_ALERTS"), (
+            "两处上限应共用 render.DEFAULT_MAX_ALERTS，而不是各自写数字"
+        )
+        default = inspect.signature(render.build_summary).parameters["max_alerts"].default
+        assert default == render.DEFAULT_MAX_ALERTS, (
+            f"build_summary 的 max_alerts 默认值是 {default}，"
+            f"而共用常量是 {render.DEFAULT_MAX_ALERTS}"
+        )
+
+    def test_rich_channel_truncates_at_the_shared_limit(self):
+        """富文本渠道的实际截断位置必须等于共用常量。"""
+        from plugins.v3.mediabutler.models import Snapshot
+        from plugins.v3.mediabutler.render import DEFAULT_MAX_ALERTS, build_rich_content
+
+        limit = DEFAULT_MAX_ALERTS
+        alerts = self._alerts(limit + 3)
+        snapshot = Snapshot(collected_at="2026-12-10 10:00:00", subscribe_total=1)
+        rich = build_rich_content(snapshot, alerts, 40)
+        titles = [a.title for a in alerts]
+        listed = [t for t in titles if any(t in (b.title or "") for b in rich.blocks)]
+        assert len(listed) == limit, (
+            f"富文本列出 {len(listed)} 条，共用上限是 {limit} 条"
+        )

@@ -325,3 +325,114 @@ class TestResilience:
         report = plugin.inspect(notify=False)
         assert report.snapshot.subscribe_total == 1
         assert report.snapshot.errors
+
+
+class TestAiScopeMatchesBody:
+    """
+    AI 解读只能描述**真正会发出去**的内容。
+
+    真实缺陷：``inspect`` 按全部告警生成 AI 解读，``_push`` 的正文却只列
+    通过冷却的 ``to_send``。冷却期内的告警被正文静默略过，AI 却照样点评它们，
+    用户会看到「异常 1 项：服务器挂」，紧接着「建议先清理磁盘」——而磁盘
+    那条根本没发出来。用户要么去清一块没报警的盘，要么开始怀疑整个通知。
+    """
+
+    def _report(self, alerts):
+        from plugins.v3.mediabutler.models import Report, Snapshot
+
+        return Report(
+            snapshot=Snapshot(collected_at="2026-12-10 10:00:00", subscribe_total=3),
+            alerts=alerts,
+            summary="",
+            ai_summary="【旧稿】磁盘已满、服务器不可用，建议先清盘再查服务。",
+        )
+
+    def _alert(self, title, key):
+        from plugins.v3.mediabutler.models import Alert, AlertKind, AlertLevel
+
+        return Alert(kind=AlertKind.TRANSFER_FAILED, level=AlertLevel.CRITICAL,
+                     title=title, dedupe_key=key)
+
+    def test_ai_only_sees_alerts_that_will_be_sent(self, plugin, monkeypatch):
+        """AI 生成时的输入必须与正文一致，不能包含被冷却压下的告警。"""
+        from plugins.v3.mediabutler import ai as ai_module
+        from plugins.v3.mediabutler.dedupe import NotifyState
+
+        # 这个用例验证「范围不一致时重生成」，所以必须开启 AI；
+        # plugin fixture 默认关着 AI。
+        plugin._config = {**plugin._config, "use_ai": True}
+
+        # 先让前两条进入冷却
+        old = datetime.now() - timedelta(minutes=5)
+        state = NotifyState({"disk": {"at": old, "level": "critical"},
+                             "server": {"at": old, "level": "critical"}})
+        state.dump(plugin._dedupe_path())
+
+        disk = self._alert("磁盘满", "disk")
+        server = self._alert("服务器挂", "server")
+        fresh = self._alert("整理失败", "transfer")
+        report = self._report([disk, server, fresh])
+
+        seen = {}
+
+        def fake_summarize(snapshot, alerts, score):
+            seen["titles"] = [a.title for a in alerts]
+            return "只看得到真正发出的那几条。"
+
+        monkeypatch.setattr(ai_module, "summarize", fake_summarize)
+        pushed = []
+        monkeypatch.setattr(MediaButler, "post_message", lambda self, **k: pushed.append(k), raising=True)
+
+        plugin._push(report, 40)
+
+        assert seen["titles"] == ["整理失败"], (
+            f"AI 看到的告警是 {seen['titles']}，正文只发「整理失败」——"
+            f"解读范围与正文范围必须一致"
+        )
+        assert pushed and "磁盘" not in pushed[0]["text"]
+
+    def test_no_ai_call_when_everything_suppressed(self, plugin, monkeypatch):
+        """全部被冷却压下时不发消息，也就不该消耗模型额度。"""
+        from plugins.v3.mediabutler import ai as ai_module
+        from plugins.v3.mediabutler.dedupe import NotifyState
+
+        old = datetime.now() - timedelta(minutes=5)
+        state = NotifyState({"disk": {"at": old, "level": "critical"}})
+        state.dump(plugin._dedupe_path())
+
+        report = self._report([self._alert("磁盘满", "disk")])
+        called = []
+        monkeypatch.setattr(ai_module, "summarize",
+                            lambda *a, **k: called.append(1) or "不该被调用")
+
+        assert plugin._push(report, 40) is False
+        assert called == [], "没有通知发出，却仍然调用了大模型"
+
+    def test_force_reuses_existing_summary_without_extra_call(self, plugin, monkeypatch):
+        """
+        手动触发跳过冷却，全部告警都会发出，范围本来就一致——不该再调一次模型。
+
+        这条是上面那条的对照组：判断「要不要重生成」看的是范围是否一致，
+        而不是「有没有被压下过」。force 模式下 ``suppressed`` 为空，
+        沿用巡检阶段生成的旧稿即可，省一次几十秒的模型调用。
+        """
+        from plugins.v3.mediabutler import ai as ai_module
+        from plugins.v3.mediabutler.dedupe import NotifyState
+
+        plugin._config = {**plugin._config, "use_ai": True}
+        old = datetime.now() - timedelta(minutes=5)
+        NotifyState({"disk": {"at": old, "level": "critical"}}).dump(plugin._dedupe_path())
+
+        called = []
+        monkeypatch.setattr(ai_module, "summarize",
+                            lambda *a, **k: called.append(1) or "不该被调用")
+        pushed = []
+        monkeypatch.setattr(MediaButler, "post_message", lambda self, **k: pushed.append(k), raising=True)
+        report = self._report([self._alert("磁盘满", "disk"),
+                               self._alert("服务器挂", "server")])
+        plugin._push(report, 40, force=True)
+
+        assert called == [], "范围一致时不该重复调用模型"
+        # 旧稿照旧用上，说明「不重生成」不等于「丢掉解读」
+        assert pushed and "【旧稿】" in pushed[0]["text"]
+

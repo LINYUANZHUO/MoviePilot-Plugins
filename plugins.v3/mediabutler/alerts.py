@@ -234,12 +234,44 @@ class AlertRules:
         return alerts
 
 
+def data_is_unreadable(snapshot: Snapshot) -> bool:
+    """
+    三项核心指标是否一个都没读到，**不看采集错误**。
+
+    这是「我们什么都没看到」的判据本体，与「要不要给用户提示」分开：
+
+    - 打分要用它。读不到数据就必须压低可信度，哪怕采集过程一条错误都没报
+      （读到一个空的库，和读失败，用户看到的结果都一样是 0）。
+    - 页面提示不用它。页面上有显式错误时会单独列出「部分数据未能读取」，
+      再叠一句「数据可能不完整」是同一件事说两遍。
+
+    **为什么必须与 ``data_is_incomplete`` 分开**：这两个判据看起来只差一个
+    ``not snapshot.errors``，方向却是相反的。曾经健康分直接复用
+    ``data_is_incomplete``，结果是「三类数据全读不到 + 采集报错」得 97 分
+    「运行良好」，而没有报错的同样空数据反而是 60 分——**读数据真的失败了
+    比读到了但库里是空的得分更高**，最该警惕的情形拿到了最乐观的结论。
+
+    :param snapshot: 采集快照
+    :return: 是否三项都没读到
+    """
+    return (
+        (snapshot.subscribe_total or 0) == 0
+        and (snapshot.transfer_recent or 0) == 0
+        and (snapshot.download_recent or 0) == 0
+    )
+
+
 def data_is_incomplete(snapshot: Snapshot) -> bool:
     """
-    数据是否明显不完整。
+    是否应在页面上提示「本次数据可能不完整」。
 
-    订阅、整理、下载三项同时为 0 且没有采集错误时判为不完整——这通常意味着
-    MoviePilot 的相应数据源读不到，而不是「库里真的一切正常」。
+    三项全为 0 **且没有采集错误**时判为不完整——这通常意味着 MoviePilot 的
+    相应数据源读不到，而不是「库里真的一切正常」。有错误时由错误提示负责，
+    不再重复说「可能不完整」。
+
+    注意这个判据只服务**页面提示**。打分必须用 ``data_is_unreadable``：
+    它的 ``not snapshot.errors`` 条件会让「采集真的失败了」漏过封顶，
+    反而给出最乐观的分数。
 
     判据放在 alerts 里而不是 page 里：健康分与详情页都要用它，
     两处各写一份迟早会不一致。``page.data_is_incomplete`` 保留为兼容入口。
@@ -247,12 +279,7 @@ def data_is_incomplete(snapshot: Snapshot) -> bool:
     :param snapshot: 采集快照
     :return: 是否应视为数据缺失
     """
-    return (
-        (snapshot.subscribe_total or 0) == 0
-        and (snapshot.transfer_recent or 0) == 0
-        and (snapshot.download_recent or 0) == 0
-        and not snapshot.errors
-    )
+    return data_is_unreadable(snapshot) and not snapshot.errors
 
 
 def health_score(snapshot: Snapshot, alerts: List[Alert]) -> int:
@@ -261,10 +288,14 @@ def health_score(snapshot: Snapshot, alerts: List[Alert]) -> int:
 
     扣分只依赖已判定的告警，保证同一份数据得出的分数稳定可复现。
 
-    **数据不完整时不给满分**：三项指标全为 0 通常意味着读不到数据，此时若显示
+    **数据读不到时不给满分**：三项指标全为 0 通常意味着读不到数据，此时若显示
     「100 分 · 运行良好」，用户会以为一切安好，而实际上我们什么都没看到。
     这类「假的好消息」比明确报错更伤信任，因此封顶到 60（落在「存在明显问题」
     区间），让分数与页面上「数据可能不完整」的警告保持一致。
+
+    用 ``data_is_unreadable`` 而不是 ``data_is_incomplete``：后者的
+    ``not snapshot.errors`` 条件会让「读失败且有报错」这种最该警惕的情形漏过
+    封顶。打分关心「看见了什么」，不关心「有没有一并报错」。
 
     :param snapshot: 采集快照
     :param alerts: 已判定的告警
@@ -275,7 +306,7 @@ def health_score(snapshot: Snapshot, alerts: List[Alert]) -> int:
         score -= {AlertLevel.CRITICAL: 25, AlertLevel.WARNING: 10, AlertLevel.INFO: 2}.get(alert.level, 2)
     # 采集失败说明数据不完整，本身也应降低可信度
     score -= min(len(snapshot.errors), 3) * 3
-    if data_is_incomplete(snapshot):
+    if data_is_unreadable(snapshot):
         # 不直接判 0：磁盘余量这类指标仍可能是真的，所以只封顶不归零
         score = min(score, 60)
     return max(0, min(100, score))

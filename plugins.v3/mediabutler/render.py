@@ -21,8 +21,20 @@ def _fmt_count(value: int) -> str:
     return str(value or 0)
 
 
+# 单条通知最多列出的告警条数。
+#
+# **必须两条渠道共用同一个值**：``build_summary``（纯文本）与
+# ``build_rich_content``（富文本）是同一个结论的两种排版，不是两个结论。
+# 曾经一处用默认参数 6、一处写死 8，10 项异常时支持富文本的渠道看到 8 条、
+# 纯文本渠道看到 6 条——用户换个通知渠道，看到的异常范围就变了，而两边
+# 都「看起来正常」，只有并排比较才看得出来。
+#
+# 取值 6 是实测结论：320px 窄屏下 6 条告警 ≈ 1 屏多一点，再长就得滑很久。
+DEFAULT_MAX_ALERTS = 6
+
+
 def build_summary(snapshot: Snapshot, alerts: List[Alert], score: int,
-                  max_alerts: int = 6) -> str:
+                  max_alerts: int = DEFAULT_MAX_ALERTS) -> str:
     """
     生成纯文本摘要正文。
 
@@ -102,7 +114,7 @@ def build_rich_content(snapshot: Snapshot, alerts: List[Alert], score: int) -> A
                 f"{s['name']}：{s['percent']}%（剩 {s['free']} GB）" for s in snapshot.storages[:3]
             ),
         ))
-    for alert in alerts[:8]:
+    for alert in alerts[:DEFAULT_MAX_ALERTS]:
         blocks.append(NotificationBlock(title=f"[{alert.level.label}] {alert.title}", text=alert.detail or None))
     if alerts:
         blocks.append(NotificationBlock(title="", text=f"共 {len(alerts)} 项异常，更多详情见插件页"))
