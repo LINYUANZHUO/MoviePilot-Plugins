@@ -165,6 +165,10 @@ model 键名，既没有 `model.` 前缀也没有 JS 的 `!!`。参照官方 `im
 测试：`MyPlugins/tests/v3/ptrulekeeper/`（326 项单元测试）
 宿主契约：`MyPlugins/tests/host/test_host_contract_ptrulekeeper.py`（31 项，需在宿主环境运行）
 
+版本说明分两层写，别混：`package.v3.json` 的 `history` 是**市场页的发布公告**，
+一句话说清「改了什么、影响是什么」，上限 300 字（有测试守）；下面这种带根因
+和排查过程的详细说明写在本节。市场页上没人读得完一千字，等于没有说明。
+
 ```bash
 # 单元测试
 python -m pytest MyPlugins/tests/v3/ptrulekeeper/ -q

@@ -135,6 +135,38 @@ def test_readme_version_table_matches(plugin_id: str) -> None:
     )
 
 
+# history 单条说明的字数上限。实测最长的 v0.1.1 是 224 字，留一点余量取 300。
+# 原文写到过 1160 字——市场页上没人会读完，等于没有说明。
+_HISTORY_MAX_CHARS = 300
+
+
+@pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
+def test_history_entry_is_concise(plugin_id: str) -> None:
+    """
+    ``history`` 是市场页的发布公告，不是排查日志。
+
+    这里守的是一条容易被破坏的界限：**说清「改了什么、影响是什么」就够**，
+    根因推导、文件行号、宿主源码路径、测试用例名属于插件 README 的更新记录，
+    不该塞进市场页。原文最长一条写到 1160 字，读者要读完才能知道修了什么，
+    实际效果等同于没写。
+
+    上限取 300 字：现有最长 224 字（MediaButler v0.1.1，四项优化各一句），
+    仍有余量把三四个改动点说清楚。
+    """
+    for index_name in ("package.v3.json", "package.json"):
+        history = _load(index_name)[plugin_id]["history"]
+        too_long = {
+            version: len(text)
+            for version, text in history.items()
+            if len(text) > _HISTORY_MAX_CHARS
+        }
+        assert not too_long, (
+            f"{index_name} 里 {plugin_id} 这些版本的说明超过 {_HISTORY_MAX_CHARS} 字："
+            f"{too_long}。市场页的说明只需说清改了什么、影响是什么；"
+            "根因推导与排查过程请写进插件 README 的更新记录。"
+        )
+
+
 @pytest.mark.parametrize("plugin_id", sorted(PLUGINS))
 def test_plugin_dir_uses_lowercase_id(plugin_id: str) -> None:
     """
