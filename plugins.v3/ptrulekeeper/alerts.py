@@ -39,6 +39,7 @@ from .models import (
     RiskKind,
     RiskLevel,
     SiteView,
+    join_name,
 )
 
 # 分享率告警阈值。低于 1.0 给提醒（WARNING）；低于 0.6 判 CRITICAL。
@@ -158,7 +159,7 @@ def check_login_risk(view: SiteView, last_manual_login: str = "") -> List[Risk]:
                 level=level,
                 site_domain=view.domain,
                 site_name=view.display_name(),
-                title=f"{view.display_name()} {head}",
+                title=join_name(view.display_name(), head),
                 detail=detail,
                 suggestion=_login_suggestion(rule, view),
                 dedupe_key=f"login:{view.domain}:{remain // 7}",
@@ -172,7 +173,7 @@ def check_login_risk(view: SiteView, last_manual_login: str = "") -> List[Risk]:
             level=RiskLevel.WARNING,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 要求手动登录，但未记录登录日期",
+            title=join_name(view.display_name(), "要求手动登录，但未记录登录日期"),
             detail=(
                 f"站点 {limit} 天{limit_label}会封号，且自动访问不算活跃。"
                 "本插件无法得知你上次登录时间，请到站点确认后填写「上次手动登录日期」，"
@@ -248,7 +249,7 @@ def check_hr_risk(view: SiteView, hr_required_seed_hours: Optional[float] = None
         level=level,
         site_domain=view.domain,
         site_name=view.display_name(),
-        title=f"{view.display_name()} 有 H&R 规则但你当前没有做种",
+        title=join_name(view.display_name(), "有 H&R 规则但你当前没有做种"),
         detail=detail,
         suggestion="到站点 H&R 页面确认待完成记录；保种时长不足的种子先别删。",
         dedupe_key=f"hr:{view.domain}",
@@ -350,7 +351,7 @@ def check_ratio_risk(view: SiteView) -> List[Risk]:
         level=level,
         site_domain=view.domain,
         site_name=view.display_name(),
-        title=f"{view.display_name()} 分享率 {value:.2f}",
+        title=join_name(view.display_name(), f"分享率 {value:.2f}"),
         detail=(
             f"当前分享率 {value:.2f}，低于 {RATIO_WARN:g}。{target}{scale}"
             "持续低于 1.0 在多数站点会被降级或警告，低到 0.6 以下常见于限流甚至封号。"
@@ -374,7 +375,7 @@ def check_credential_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.WARNING,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 凭据可能已失效",
+            title=join_name(view.display_name(), "凭据可能已失效"),
             detail=f"MoviePilot 报告：{view.credential_error}",
             suggestion="重新登录站点并更新 Cookie。开了浏览器渲染的站需在 MP 里刷新 Cookie。",
             dedupe_key=f"cred:{view.domain}",
@@ -385,7 +386,7 @@ def check_credential_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.INFO,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 未配置任何凭据",
+            title=join_name(view.display_name(), "未配置任何凭据"),
             detail="站点在 MoviePilot 里已添加，但没有 Cookie / API Key / Token，任何自动化都用不了。",
             suggestion="补充 Cookie 或 API Key；本插件不依赖凭据，但其他功能会。",
             dedupe_key=f"nocred:{view.domain}",
@@ -410,7 +411,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
                 level=RiskLevel.INFO,
                 site_domain=view.domain,
                 site_name=view.display_name(),
-                title=f"{view.display_name()} 还没有规则档案",
+                title=join_name(view.display_name(), "还没有规则档案"),
                 detail=(
                     "这个站在 MoviePilot 里已配置，但本插件没有它的规则资料。"
                     "不代表它没有 H&R——只是不知道。"
@@ -427,7 +428,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.INFO,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 规则缺 {len(missing)} 项",
+            title=join_name(view.display_name(), f"规则缺 {len(missing)} 项"),
             detail="缺：" + "、".join(missing),
             suggestion="对照站点规则页补齐，再在插件设置页的「录入规则」粘贴保存；"
                        "不确认的项宁可留空，不要猜。",
@@ -441,7 +442,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.WARNING,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 的规则可能已过时",
+            title=join_name(view.display_name(), "的规则可能已过时"),
             detail=f"最后更新于 {rule.updated_at}，已超过一年。站点规则常有调整。",
             suggestion="到站点规则页核对一遍，确认后把规则标为「原文已核对」。",
             dedupe_key=f"stale:{view.domain}",
@@ -452,7 +453,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.INFO,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 的规则来自预置，原文未经核对",
+            title=join_name(view.display_name(), "的规则来自预置，原文未经核对"),
             detail=(
                 "内置预置只是起点。核对规则原文不等于规则适用于你——"
                 "很多站对高等级用户豁免 H&R（如 GGN 的 Elite）。"
@@ -478,7 +479,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             level=RiskLevel.INFO,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 的规则带适用条件",
+            title=join_name(view.display_name(), "的规则带适用条件"),
             detail=rule.applies_to_note,
             suggestion="确认你的账号等级是否满足上述条件，不满足时按更严格的要求执行。",
             dedupe_key=f"applies:{view.domain}",
@@ -503,7 +504,7 @@ def check_checkin_risk(view: SiteView, checkin_configured: Optional[bool] = None
             level=RiskLevel.INFO,
             site_domain=view.domain,
             site_name=view.display_name(),
-            title=f"{view.display_name()} 有签到但未配置",
+            title=join_name(view.display_name(), "有签到但未配置"),
             detail=f"站点支持{rule.checkin.label}，你还没为该站配置签到。",
             suggestion="用 AutoSignIn 等插件配置签到；本插件只做提示，不代签。",
             dedupe_key=f"checkin:{view.domain}",

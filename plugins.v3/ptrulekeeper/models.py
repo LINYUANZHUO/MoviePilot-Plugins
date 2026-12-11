@@ -25,6 +25,61 @@ from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
+def _is_cjk(char: str) -> bool:
+    """
+    这个字符是否属于「不需要和前后文留空格」的书写系统。
+
+    覆盖 CJK 汉字、扩展 A、兼容区，以及全角标点（「」《》等）和中文标点。
+    全角标点也算进来是有原因的：站名「家园（新）」后面接「的规则」时，
+    右边那个 ``）`` 已经带足了视觉间隙，再补一个空格反而更空。
+    """
+    if not char:
+        return False
+    code = ord(char)
+    return (
+        0x4E00 <= code <= 0x9FFF        # CJK 统一汉字
+        or 0x3400 <= code <= 0x4DBF     # 扩展 A
+        or 0xF900 <= code <= 0xFAFF     # 兼容汉字
+        or 0x3000 <= code <= 0x303F     # CJK 标点（「」《》、。）
+        or 0xFF00 <= code <= 0xFFEF     # 全角字符
+        or 0x3040 <= code <= 0x30FF     # 日文假名（站名里偶见）
+    )
+
+
+def join_name(name: str, rest: str) -> str:
+    """
+    把站名和它后面的说明文字拼起来，按需决定要不要插空格。
+
+    ## 为什么不能直接写 f"{name} 的规则"
+
+    中文排版里汉字之间不加空格，``家园 的规则`` 中间多一个空格，读起来像
+    排版漏了。但站名可能是拉丁文——``CarPT 的规则`` **必须**有空格，否则
+    两个词粘成 ``CarPT的规则``。同一个字符串模板没法同时满足这两种。
+
+    ## 为什么不在调用处各写一个 if
+
+    这类拼接在本项目里有十几个点（``alerts.py`` 的风险标题、``agent.py``
+    的工具描述）。逐个写判断的后果不是「写错一次」，而是**每个点各错一次，
+    而且新加的点一定会漏**——毕竟它看起来只是拼个字符串。
+    收进一个函数，新加的地方没有别的写法可选。
+
+    :param name: 站名，可能中文、可能拉丁、也可能是域名
+    :param rest: 紧跟其后的中文说明，如 ``"的规则可能已过时"``
+    :return: 拼好的字符串。``rest`` 以 ASCII 字符开头时总是带空格。
+    """
+    name = (name or "").strip()
+    rest = (rest or "").lstrip()
+    if not name:
+        return rest
+    if not rest:
+        return name
+    if _is_cjk(name[-1]):
+        return name + rest
+    # 拉丁站名（CarPT / HDSky / 域名）与后面的汉字之间要有空格。
+    # rest 已 lstrip 过，所以这里一定需要补一个，不会出现两个空格。
+    return name + " " + rest
+
+
 class RuleSource(str, Enum):
     """规则数据的来源。展示时必须明确标出，用户才知道该不该信。"""
 

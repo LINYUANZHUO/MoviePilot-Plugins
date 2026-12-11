@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional, Type
 
 from pydantic import BaseModel, Field
 
-from .models import Confidence, HrMode, Report, SiteRule, SiteView
+from .models import Confidence, HrMode, Report, SiteRule, SiteView, join_name
 from .ruleset import find_rule, search_rules
 
 # 一次返回的站点上限。太多会挤爆模型上下文，模型反而看不清关键信息。
@@ -333,7 +333,7 @@ if MoviePilotTool is not object:
         def get_tool_message(self, **kwargs: object) -> Optional[str]:
             """生成执行提示。"""
             site = str(kwargs.get("site") or "").strip()
-            return f"查询 {site} 的站点规则" if site else "查询 PT 站点规则"
+            return join_name(site, "的站点规则") if site else "查询 PT 站点规则"
 
         async def run(  # type: ignore[override]
             self,

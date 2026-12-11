@@ -43,7 +43,7 @@
     "name": "PT规则助手",
     "description": "整理 PT 站点规则档案：H&R 范围与保种时长、签到方式、多久不登录封号、刷流与盒子限制。结合 MoviePilot 已有站点与账号数据提醒保号风险。不访问任何 PT 站点页面，不签到、不刷流、不下种。",
     "labels": "工具,站点,通知,智能助手",
-    "version": "0.0.25",
+    "version": "0.0.26",
     "icon": "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png",
     "author": "linyz1130",
     "level": 1,
@@ -51,6 +51,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/plugins.v3/ptrulekeeper/README.md",
     "history": {
+      "v0.0.26": "修掉中文站名后多一个空格（家园 的规则 → 家园的规则），拉丁站名仍有空格。",
       "v0.0.25": "详情页账号区补全上传下载做种体积魔力值；新增全站账号存量四格：上传、下载、做种数、做种体积。",
       "v0.0.24": "三条二手出处的规则不再标「已核对」：出处不是站点规则页的降为待核对。",
       "v0.0.23": "修复导入会把同站点未提供的字段清空：现在只补写规则包明确写了的字段。",
