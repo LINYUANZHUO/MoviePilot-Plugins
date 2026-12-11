@@ -106,42 +106,92 @@ def test_partial_import_keeps_fields_it_did_not_mention():
     assert merged.name == "家园"
 
 
-def test_partial_import_does_not_downgrade_verified_confidence():
+def test_import_takes_the_more_conservative_confidence():
     """
-    导入方的「未核对」不能把用户的「已核对」打成未核对。
+    合并置信度时取**更保守**的一方：已核对 + 未核对 → 未核对。
 
-    导入包的 ``confidence`` 一律是 ``unverified``（``import_bundle`` 的固定行为，
-    因为别人分享的规则没理由比内置预置更可信）。如果直接采用它，
-    每导一次就把全部已核对规则降级一次——那是信息的净损失，不是谨慎。
+    ## 为什么名字不是「不降级」
+
+    这条用例原来是 ``test_partial_import_does_not_downgrade_verified_confidence``
+    + "不能把已核对打成未核对"，而断言写的是 ``is UNVERIFIED``——**名字和
+    断言相反**。读名字的人会以为降级是被禁止的，然后去「修」合并函数，
+    把正确行为改坏；或者觉得这条与下一条重复而删掉。
+    判据是「名与断言必须同向」，不是「名字听起来合理」。
+
+    ## 为什么降级而不是保留已核对
+
+    导入包的 ``confidence`` 一律是 ``unverified``（``import_bundle`` 的固定
+    行为：别人分享的规则没理由比内置预置更可信）。混进了一个别人给的数字之后，
+    整条规则就不能再替你作证——哪怕那个数字恰好与你核对过的一致。
+    「未核对」只影响提示强度，不影响数据完整性，所以这是可接受的降级。
+    真正要防的是**反向**（见下一条）：不能因为导入方声称已核对就往上抬。
     """
     existing = _verified_rule()
     incoming = _import('{"hdhome.org": {"hr_seed_hours": 48}}')
 
     merged, _ = merge_imported_rule(existing, incoming)
 
-    # 这里取的是 **unverified**：混进了一个别人给的数字，整条就不能再替你作证。
-    # 「未核对」只影响提示强度，不影响数据完整性，所以这是可接受的降级。
     assert merged.confidence is Confidence.UNVERIFIED
 
 
 def test_import_cannot_upgrade_confidence_too():
     """
-    反向也不行：导入方声称「已核对」，不能把用户的「未核对」抬成已核对。
+    反方向必须被挡住：导入方声称「已核对」，不能把用户的「未核对」抬上去。
 
     这条比上一条更重要。「已核对」是本插件对用户的承诺，只能由用户自己给。
-    一个陌生人的分享包说自己核对过，没有理由替他背书。
+    一个陌生人的分享包说自己核对过，没有理由替他背书——升级比降级更危险：
+    降级只是提示变弱，升级会让用户**跳过自己复核这一步**。
+
+    参数化四种组合，把「取更保守」钉成一张表。只测其中两种的话，
+    把「保留原有」那支写反仍然全绿。
     """
-    existing = _verified_rule()
-    existing.confidence = Confidence.UNVERIFIED
-    # 手工造一个声称已核对的导入条目：import_bundle 会强制改成 unverified，
-    # 所以这里绕过它，直接模拟"将来某个导入路径允许带 confidence"的情形
+    # (原有, 导入方, 期望) —— 期望恒为更保守的一方
+    combos = [
+        (Confidence.VERIFIED, Confidence.UNVERIFIED, Confidence.UNVERIFIED),
+        (Confidence.UNVERIFIED, Confidence.VERIFIED, Confidence.UNVERIFIED),
+        (Confidence.VERIFIED, Confidence.VERIFIED, Confidence.VERIFIED),
+        (Confidence.UNVERIFIED, Confidence.UNVERIFIED, Confidence.UNVERIFIED),
+        (Confidence.STALE, Confidence.VERIFIED, Confidence.STALE),
+        (Confidence.VERIFIED, Confidence.STALE, Confidence.STALE),
+    ]
+    for existing_conf, incoming_conf, expected in combos:
+        existing = _verified_rule()
+        existing.confidence = existing_conf
+        # 手工造：import_bundle 会强制把导入条目改成 unverified，
+        # 所以绕过它，直接模拟「将来某个导入路径允许带 confidence」
+        incoming = _import('{"hdhome.org": {"hr_seed_hours": 48}}')
+        incoming.confidence = incoming_conf
+
+        merged, _ = merge_imported_rule(existing, incoming)
+
+        assert merged.confidence is expected, (
+            f"原有 {existing_conf.value} + 导入 {incoming_conf.value} "
+            f"得到 {merged.confidence.value}，应为更保守的 {expected.value}"
+        )
+
+
+def test_refusing_an_upgrade_is_reported_to_the_user():
+    """
+    「拒绝抬高」这件事要能说出来，不能悄悄忽略。
+
+    静默拒绝与静默接受在数据上一样（都保持未核对），但信任完全不同：说了，
+    用户知道自己的「未核对」是被**刻意**保住的；不说，用户看到导入包里写着
+    「已核对」而自己的仍是未核对，会以为导入没生效。
+
+    这条原来挂在 ``test_import_cannot_upgrade_confidence_too`` 里，把它改成
+    参数化循环后那句断言被挤掉了——**重构测试时丢掉一条断言，是覆盖率的净损失，
+    而测试数量还从 15 变成了 15**（改名抵消了）。所以单独拆出来。
+    """
+    existing = SiteRule(domain="hdhome.org", confidence=Confidence.UNVERIFIED,
+                        hr_seed_hours=48)
     incoming = _import('{"hdhome.org": {"hr_seed_hours": 48}}')
     incoming.confidence = Confidence.VERIFIED
 
-    merged, notes = merge_imported_rule(existing, incoming)
+    _merged, notes = merge_imported_rule(existing, incoming)
 
-    assert merged.confidence is Confidence.UNVERIFIED
-    assert any("已核对" in note for note in notes), "抬高被拒这件事要能说出来"
+    assert any("已核对" in note for note in notes), (
+        f"抬高被拒却没有提示；notes={notes}"
+    )
 
 
 def test_new_domain_is_added_as_is():
