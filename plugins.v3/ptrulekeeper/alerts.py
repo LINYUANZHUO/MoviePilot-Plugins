@@ -456,6 +456,16 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             detail=(
                 "内置预置只是起点。核对规则原文不等于规则适用于你——"
                 "很多站对高等级用户豁免 H&R（如 GGN 的 Elite）。"
+                # 这一句是 0.0.24 加的：预置里有几条的出处是转载站或第三方整理，
+                # 不是站点自己的规则页。用户有权知道「这条的数字是从哪来的」，
+                # 否则他会以为「预置＝官方数据」。
+                # 外层已经判断了 source == "builtin"，这里只需判断有没有出处。
+                + (
+                    f"这条的出处是 {rule.source_url}，不是站点自己的规则页，"
+                    "数字可能已被转述过。"
+                    if rule.source_url
+                    else "这条连出处链接都没有，不建议直接采信。"
+                )
             ),
             suggestion="对照站点规则页确认原文，再确认适用等级，然后标为「原文已核对」。",
             dedupe_key=f"unverified:{view.domain}",

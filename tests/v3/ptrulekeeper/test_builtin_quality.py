@@ -91,3 +91,88 @@ class TestBuiltinConsistency:
         assert "冲突" in (rule.special_note or "") or "两种说法" in (rule.special_note or ""), (
             "说明里必须点出数据存在冲突，否则用户不知道要不要信"
         )
+
+
+class TestVerifiedNeedsFirstPartySource:
+    """
+    「已核对」这个标签必须指向站点自己的规则页。
+
+    ## 为什么这条不能省
+
+    ``Confidence.VERIFIED`` 的注释写着「已逐条比对站点规则页原文（须有
+    rule_text + source_url）」。但原来的守卫只检查了「有没有 source_url」，
+    **没检查那个 URL 是不是站点自己的**。结果三条二手来源被标成了「原文已核对」：
+
+    - ``hdhome.org`` 的出处是 ptyqm.com 的转载
+    - ``pterclub.com`` / ``tjupt.org`` 的出处是 GitHub 上一个第三方工具的文档
+
+    这三条的数据大概没错，但「别人转载过」和「我对着站点原文逐条比过」是两件事。
+    混用的后果不是数据错，而是**标签失真**：用户看到「已核对」就不再去查了，
+    而那个标签其实只代表「某个第三方这么写过」。标签一旦失去意义，
+    用户就不再相信任何标签——这比没有标签更糟。
+
+    判据：标为 VERIFIED 的条目，``source_url`` 的主机名必须与 ``domain``
+    同域（或是其子域/父域）。这条如果早就有，那三条根本进不来。
+    """
+
+    def _first_party(self, rule) -> bool:
+        """source_url 的主机名是否属于该站点自己的域名。"""
+        from urllib.parse import urlparse
+
+        from plugins.v3.ptrulekeeper.domains import same_or_subdomain
+
+        host = (urlparse(rule.source_url or "").hostname or "").lower()
+        if not host:
+            return False
+        # 双向都算：规则页可能在 www. 前缀或某个子域上，也可能条目本身记的是子域
+        return same_or_subdomain(host, rule.domain) or same_or_subdomain(rule.domain, host)
+
+    def test_verified_entries_point_at_the_site_itself(self):
+        """
+        每个标为已核对的条目，出处必须是站点自己的页面。
+
+        用数据驱动的方式列出违规项，报错时直接给出是哪几条——
+        「某条不对」这种信息在十几条数据里没法定位。
+        """
+        bad = [
+            f"{rule.name}({rule.domain}) 的出处是 {rule.source_url}"
+            for rule in BUILTIN_RULES
+            if rule.confidence.value == "verified" and not self._first_party(rule)
+        ]
+        assert not bad, (
+            "这些条目标着「原文已核对」，但出处不是站点自己的规则页："
+            + "; ".join(bad)
+            + "。二手来源应标为 unverified，或补齐一手链接后再标已核对。"
+        )
+
+    def test_secondhand_sources_are_not_marked_verified(self):
+        """
+        二手来源（转载站、第三方文档、论坛帖）一律不得标已核对。
+
+        这条与上一条是同一契约的两个方向：上一条查「已核对的是不是一手」，
+        这条查「二手的是不是被标成了已核对」。分开写是因为失败信息不同——
+        前者要告诉你出处不对，后者要告诉你该降级。
+        """
+        secondhand_markers = ("ptyqm.com", "github.com", "linux.do", "tieba", "zhihu")
+        bad = [
+            f"{rule.name}({rule.domain}) 出处 {rule.source_url} 是二手来源，却标着已核对"
+            for rule in BUILTIN_RULES
+            if rule.confidence.value == "verified"
+            and any(marker in (rule.source_url or "") for marker in secondhand_markers)
+        ]
+        assert not bad, "; ".join(bad)
+
+    def test_at_least_one_first_party_entry_survives(self):
+        """
+        全部降级成「待核对」是另一种失真。
+
+        如果某次改动把所有条目都降成 unverified，「已核对」这个状态就永远不会
+        出现，用户也无从判断「到底有没有站是真的查清了」。至少要有一条一手出处
+        的条目撑着，证明这个标签在本插件里是可达的。
+        """
+        verified = [r for r in BUILTIN_RULES if r.confidence.value == "verified"]
+        assert verified, (
+            "内置预置里一条「已核对」都没有了。至少保留那些出处确实是站点规则页的条目"
+            "（如 ptsbao.club/rules.php、carpt.net/rules.php），否则这个标签形同虚设。"
+        )
+        assert all(self._first_party(r) for r in verified)

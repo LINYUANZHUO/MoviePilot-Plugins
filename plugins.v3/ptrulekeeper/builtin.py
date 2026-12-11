@@ -117,7 +117,10 @@ BUILTIN_RULES: List[SiteRule] = [
             "注册 7 天内无上传下载流量，账号会被删除。"
             "分享率低于 1.2 会导致封号。"
         ),
-        confidence=Confidence.VERIFIED,
+        # 出处是 ptyqm.com 的转载，不是站点自己的规则页。数字大概没错，
+        # 但「别人转载过」和「对着站点原文比过」是两件事——标成已核对会
+        # 让用户跳过自己复核这一步。详见 test_builtin_quality 里的同域守卫。
+        confidence=Confidence.UNVERIFIED,
         rule_text=(
             "1、注册7天内无上下载流量，账号会被删除。"
             "2、封存账号的用户连续 360 天不登录将被封禁帐号；未封存账号的用户连续 90 天不登录将被封禁帐号。"
@@ -205,7 +208,9 @@ BUILTIN_RULES: List[SiteRule] = [
             "必须定期手动登录。封存能保存半年；安哥拉猫/Veteran User 及以上封存后保号。"
             "开启 2FA 后 VPN 代理可随意使用。"
         ),
-        confidence=Confidence.VERIFIED,
+        # 出处是第三方工具整理的登录监控文档，不是猫站自己的 wiki。
+        # 原文里提到「官方 wiki」，但那是转述者说的，本插件没有一手链接。
+        confidence=Confidence.UNVERIFIED,
         rule_text=(
             "猫站(PTerClub)未封存的账号连续 60 天不登录会被禁用,只认你自己手动登录,"
             "自动签到和工具访问都不算(官方 wiki「账号保留规则」)。"
@@ -231,7 +236,9 @@ BUILTIN_RULES: List[SiteRule] = [
             "或者实际上传增量超过 5TiB 且做种积分增量超过 30 万，才算活跃。只访问网页不算。"
             "站点禁止自动签到。"
         ),
-        confidence=Confidence.VERIFIED,
+        # 出处是第三方工具文档里的登录监控说明，不是站点规则页。
+        # 这条讲的是「活跃判定」，站点的口径可能随等级调整，用户该自己去看。
+        confidence=Confidence.UNVERIFIED,
         rule_text=(
             "北洋园(TJUPT)威震一方以下的账号,180 天内要签到过 1 天、发过 1 个种子"
             "(或趣味盒、论坛新主题),或者实际上传增量超过 5 TiB 且做种积分增量超过 30 万,"
