@@ -76,7 +76,7 @@ CSS 隔离、明暗主题判据三套要自己维护的机制——期间修的�
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .models import (
     CheckinMode,
@@ -154,6 +154,17 @@ _RISK_GROUP_OF = {
     "rule_stale": GROUP_DATA,
     "checkin_missing": GROUP_OPTIONAL,
 }
+
+# ---- 站点清单分组：按「这个站在 MP 里有没有、规则库里有没有」分 ----
+#
+# 顺序即优先级，不是按字母或数量排。「配了 MP 但没规则」排第一：它正在用，
+# 但插件不知道它的规矩——风险未知比规则不完整更麻烦。
+_SITE_GROUPS = [
+    ("已配 MP 但无规则档案", "warning",
+     "这些站正在用，但插件不知道它们的规矩——风险未知比规则不完整更麻烦"),
+    ("已配 MP 且有规则", "success", "资料齐全，按规则校核即可"),
+    ("有规则但未加入 MP", "grey", "资料在库里，MoviePilot 里没配这个站"),
+]
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -383,7 +394,7 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
             if _RISK_GROUP_OF.get(r.kind.value, GROUP_DATA) == GROUP_ACTION
         )
 
-    # 与 _site_panels() 同口径：已配进 MP 但规则库里没有这个站
+    # 与 _site_groups() 同口径：已配进 MP 但规则库里没有这个站
     no_rule_count = sum(1 for v in views if v.in_mp and v.rule is None)
     total_rules = stats.get("total", 0)
 
@@ -515,10 +526,17 @@ def _trust_meter(stats: Dict[str, Any], report: Optional[Report]) -> dict:
     return _node("ptrk-meter", content=content)
 
 
-def _expansion_panels(panels: List[dict]) -> dict:
-    """把若干折叠面板组装成组。"""
+def _expansion_panels(panels: List[dict], multiple: bool = True) -> dict:
+    """
+    把若干折叠面板组装成组。
+
+    :param multiple: 是否允许同时展开多个。风险分组要能并排比对，所以默认
+        允许；站点清单一次只看一个，传 ``False`` —— 展开另一个时前一个自动
+        收起，正是「点开一个看一个」。这个开关由 Vuetify 的 ``multiple`` 决定，
+        不需要后端记住哪个是展开的。
+    """
     return {"component": "VExpansionPanels",
-            "props": {"variant": "accordion", "multiple": True, "flat": True},
+            "props": {"variant": "accordion", "multiple": multiple, "flat": True},
             "content": panels}
 
 
@@ -717,9 +735,12 @@ def _action_bar(plugin_id: str) -> dict:
     三条说明都不是装饰，每一条都在回答「点了之后会怎样」——JSON 模式没有
     响应式，宿主代发完请求不会重渲染，用户很容易以为按钮没反应：
 
-    - **检查完要关掉弹窗再打开才看得到新数字**。这是 JSON 模式的硬限制：
-      组件树是打开弹窗那一刻算好的快照。不讲清的话，用户点完「立即检查」
-      看到进度条转一圈、页面纹丝不动，只会认为它坏了。
+    - **检查跑完后宿主会重新拉取本页**。``PluginDataDialog.handleAction()``
+      在 Vuetify 模式下会重调 ``loadPluginUIData()``，也就是再发一次
+      ``GET plugin/page/{id}``，整棵组件树重建、数字随之更新。**此前这里写的
+      是「关掉本窗口再打开才看得到结果」，那是错的**——用户照着做了一轮
+      多余操作，还会以为插件没生效。真要提醒的只有一件事：检查本身要跑几十秒，
+      期间进度框一直转，那是正常现象，不是卡死。
     - **摘要设有 90 秒冷却**。冷却期内点按钮返回「刚刚已发送过，请 XX 秒后再试」，
       事先不知道有这个机制就会以为出故障。
     - **导出只含自己录入/导入的规则**。内置预置是随插件分发的，导出它等于
@@ -730,8 +751,8 @@ def _action_bar(plugin_id: str) -> dict:
         _button("发送摘要", "digest", plugin_id, color="secondary"),
         _button("导出规则库", "export", plugin_id, color="grey"),
         _node("ptrk-actions__note",
-              "点「立即检查」会真的跑一遍，但本页是打开时的快照，"
-              "数字不会自己变——关掉本窗口再打开才能看到结果。"),
+              "点「立即检查」会真的跑一遍，跑完宿主会重新拉取本页，数字随之更新；"
+              "中途进度框一直转是正常的，检查本身就要几十秒。"),
         _node("ptrk-actions__note",
               "摘要设有 90 秒冷却：连点或定时任务同时触发时只会发出一条，不会重复推送。"),
         _node("ptrk-actions__note",
@@ -742,16 +763,16 @@ def _action_bar(plugin_id: str) -> dict:
 # ---------------------------------------------------------------------- 表格
 
 
-def _table(headers: List[str], rows: List[dict], cls: str = "") -> dict:
+def _table(headers: List[str], rows: List[dict]) -> dict:
     """
     生成紧凑表格。表头只给文字，样式全部由 .ptrk-table 控制。
 
-    ``cls`` 用于附加版式修饰类（如 ``ptrk-table--sites`` 的列宽分配）。
+    现在只剩两列的「项目 / 要求」小表：多列大表已经改成一行一站的折叠清单，
+    列宽分配那一套（``table-layout: fixed`` + 百分比列宽）也随之删掉了。
     """
     return {
         "component": "VTable",
-        "props": {"density": "compact", "hover": True,
-                  "class": "ptrk-table" + (f" {cls}" if cls else "")},
+        "props": {"density": "compact", "hover": True, "class": "ptrk-table"},
         "content": [
             {
                 "component": "thead",
@@ -766,82 +787,19 @@ def _table(headers: List[str], rows: List[dict], cls: str = "") -> dict:
     }
 
 
-def _rule_table(views: List[SiteView], limit: int = MAX_ROWS) -> dict:
-    """
-    规则总表。
-
-    每一行都带来源与可信度标签，这是页面最重要的信息——比具体的数字还重要，
-    因为它决定用户该不该信这些数字。
-    """
-    rows: List[dict] = []
-    for view in views[:limit]:
-        rule = view.rule
-        site_cell = {"component": "td", "props": {"class": "text-start"}, "content": [
-            {"component": "div", "props": {"class": "font-weight-medium"},
-             "text": view.display_name()},
-            _muted(view.domain),
-        ]}
-
-        if rule is None:
-            rows.append({
-                "component": "tr",
-                "content": [
-                    site_cell,
-                    {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
-                    {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
-                    {"component": "td", "props": {"class": "text-caption"}, "text": "—"},
-                    {"component": "td", "content": [_chip("无规则档案", "grey")],
-                     "props": {"class": "text-start"}},
-                    {"component": "td", "content": [
-                        _chip("待补充", "warning") if view.in_mp else _chip("未加入 MP", "grey"),
-                    ], "props": {"class": "text-start"}},
-                ],
-            })
-            continue
-
-        conf = rule.effective_confidence()
-        rows.append({
-            "component": "tr",
-            "content": [
-                site_cell,
-                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
-                 "text": _hr_summary(rule)},
-                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
-                 "text": _login_summary(rule)},
-                {"component": "td", "props": {"class": "text-caption text-no-wrap text-start"},
-                 "text": rule.checkin.label if rule.checkin is not None else "未查到"},
-                {"component": "td", "props": {"class": "text-start"}, "content": [
-                    _chip(conf.label, _CONFIDENCE_COLORS.get(conf, "grey")),
-                    _chip(rule.source.label, _SOURCE_COLORS.get(rule.source, "grey"),
-                          **{"class": "ms-1"}),
-                ]},
-                {"component": "td", "props": {"class": "text-start"}, "content": [
-                    _chip("MP 已配置", "success") if view.in_mp else _chip("未加入 MP", "grey"),
-                ]},
-            ],
-        })
-
-    if not rows:
-        rows = [{
-            "component": "tr",
-            "content": [{
-                "component": "td",
-                "props": {"colspan": 6, "class": "text-caption text-medium-emphasis text-center py-4"},
-                "text": "规则库为空。先在 MoviePilot 添加站点，或点下方「录入规则」。",
-            }],
-        }]
-
-    return _table(["站点", "H&R", "不登录封号", "签到", "数据可信度", "MoviePilot"],
-                  rows, cls="ptrk-table--sites")
-
-
 def _hr_summary(rule: SiteRule) -> str:
-    """H&R 一栏的摘要文本。"""
+    """
+    H&R 一栏的摘要文本。
+
+    **不能直接用 ``rule.hr_mode.label``**：它的值是「全站 H&R」「部分种子 H&R」，
+    而这一项的标签本身已经写了「H&R」，拼起来是「H&R 全站 H&R 72h」——同一行
+    里说了两遍 H&R。这是截图核对时才发现的，纯读代码看不出来（各自都正确）。
+    """
     if rule.hr_mode is None:
         return "未查到"
     if rule.hr_mode is HrMode.NONE:
-        return "无 H&R"
-    text = rule.hr_mode.label
+        return "无"
+    text = "全站" if rule.hr_mode is HrMode.FULL else "部分种子"
     if rule.hr_seed_hours is not None:
         text += f" {rule.hr_seed_hours:g}h"
     return text
@@ -860,39 +818,99 @@ def _login_summary(rule: SiteRule) -> str:
     return text
 
 
-def _site_panels(views: List[SiteView]) -> List[dict]:
+def _site_groups(views: List[SiteView]) -> List[Tuple[str, str, str, List[SiteView]]]:
     """
-    站点总表按状态分组折叠。
+    按状态把站点分成三组，空组不返回。
 
+    返回 ``[(标题, 配色, 说明, 站点列表)]``，**元组的顺序就是优先级**。
     分组不是为了好看，而是回答三个不同的问题：
-    「哪些站我已经配好且查清楚了」→ 可以不用管
     「哪些站配了但没规则」→ 最该补的，因为风险未知
+    「哪些站配好且查清楚了」→ 可以不用管
     「哪些站有规则但 MP 里没有」→ 要不要加进 MP
-
-    中间那组排在最前面：它才是用户真正需要动手的部分。
     """
-    ready = [v for v in views if v.in_mp and v.rule is not None]
-    no_rule = [v for v in views if v.in_mp and v.rule is None]
-    not_in_mp = [v for v in views if not v.in_mp]
+    buckets: Dict[str, List[SiteView]] = {
+        "已配 MP 但无规则档案": [v for v in views if v.in_mp and v.rule is None],
+        "已配 MP 且有规则": [v for v in views if v.in_mp and v.rule is not None],
+        "有规则但未加入 MP": [v for v in views if not v.in_mp],
+    }
+    return [(title, color, hint, buckets[title])
+            for title, color, hint in _SITE_GROUPS if buckets[title]]
 
-    spec = [
-        ("已配 MP 但无规则档案", no_rule, "warning",
-         "这些站正在用，但插件不知道它们的规矩——风险未知比规则不完整更麻烦"),
-        ("已配 MP 且有规则", ready, "success",
-         "资料齐全，按规则校核即可"),
-        ("有规则但未加入 MP", not_in_mp, "grey",
-         "资料在库里，MoviePilot 里没配这个站"),
+
+def _site_group_head(title: str, count: int, color: str, hint: str) -> dict:
+    """
+    一组站点的小标题：标题 + 数量 + 一句「这组是什么」。
+
+    不用 ``_section()``：那是整页级别的分区标题（带竖线和延伸细线），
+    这里只是「站点清单」下面的二级分组，用同一套视觉会把层级拉平，
+    三组标题看起来像是三个互不相干的大区块。
+    """
+    return _node("ptrk-group", content=[
+        _node("ptrk-group__title", title),
+        _chip(str(count), color),
+        _node("ptrk-group__hint", hint),
+    ])
+
+
+def _login_missing(rule: SiteRule) -> bool:
+    """
+    「不登录封号」这一项是否属于「插件根本没有这项资料」。
+
+    ``LoginPolicy.NONE`` 是站点明说没有登录要求，那时这项是有资料的；
+    只有封号天数、封存天数、登录策略三样都空着才算没资料。
+    """
+    if rule.login_ban_days is not None or rule.login_ban_days_sealed is not None:
+        return False
+    return rule.login_policy in (None, LoginPolicy.UNKNOWN)
+
+
+def _key_items(rule: SiteRule) -> List[dict]:
+    """
+    行内的硬要求摘要。
+
+    只放会直接导致封号或限速的三项：H&R、不登录封号、签到。
+    盒子只在站点确实有规定时才出现——「没查到盒子规则」不是风险，
+    摆进每一行只会让所有站看起来都有问题，真正有规定的那条反而被淹掉。
+    """
+    pairs: List[Tuple[str, str, bool]] = [
+        ("H&R", _hr_summary(rule), rule.hr_mode is None),
+        ("封号", _login_summary(rule), _login_missing(rule)),
+        ("签到", rule.checkin.label if rule.checkin is not None else "未查到",
+         rule.checkin is None),
     ]
+    if rule.box_allowed is not None:
+        pairs.append(("盒子", "允许" if rule.box_allowed else "不允许", False))
 
-    panels: List[dict] = []
-    for title, items, color, hint in spec:
-        if not items:
-            continue
-        body: List[dict] = [_muted(hint), _rule_table(items)]
-        if len(items) > MAX_ROWS:
-            body.append(_muted(f"只显示前 {MAX_ROWS} 个，共 {len(items)} 个。"))
-        panels.append(_panel(title, len(items), color, body))
-    return panels
+    items: List[dict] = []
+    for label, value, missing in pairs:
+        cls = "ptrk-row__key" + (" ptrk-row__key--missing" if missing else "")
+        items.append(_node(cls, content=[_span(label), _b(value)]))
+    return items
+
+
+def _site_row(view: SiteView) -> List[dict]:
+    """
+    站点清单里的一行。
+
+    **一行只放「哪个站、三条硬要求、数据可不可信」**——这三样决定用户是否
+    需要点开它。域名跟在站名后面而不是另起一行：它是唯一标识，但扫读靠的是
+    站名；站名与域名相同时不重复显示。
+    """
+    row: List[dict] = [_node("ptrk-row__name", view.display_name())]
+    if view.domain and view.domain != view.display_name():
+        row.append(_node("ptrk-row__domain", view.domain))
+
+    rule = view.rule
+    if rule is None:
+        row.append(_node("ptrk-row__none", "没有规则档案——不知道它的要求"))
+        row.append(_chip("待补充", "warning", **{"class": "ptrk-row__state"}))
+        return row
+
+    row.append(_node("ptrk-row__keys", content=_key_items(rule)))
+    conf = rule.effective_confidence()
+    row.append(_chip(conf.label, _CONFIDENCE_COLORS.get(conf, "grey"),
+                     **{"class": "ptrk-row__state"}))
+    return row
 
 
 def _risk_card(risk: Risk) -> dict:
@@ -976,36 +994,33 @@ def _risk_panels(risks: List[Risk]) -> List[dict]:
 
 def _site_panel(view: SiteView) -> dict:
     """
-    单个站点的规则卡片。
+    一个站点的折叠面板：标题一行，展开是明细。
 
-    信息分组顺序按"会不会导致封号"排，不按数据模型顺序。
-    最下面单列"规则原文"，让用户能自己核对。
+    **内容顺序按「先能不能信、再是什么、最后才是原文」排。**
+    未核对警告必须排在四个数字**之前**：它解释的正是「下面这些数字可不可信」。
+    排到后面就成了先给结论再附免责声明——用户已经拿这些数字做过判断了。
+
+    面板不写 ``model-value``：宿主只透传静态 props，没有配套的 v-model 绑定，
+    写了不会生效，还会让人误以为能控制展开状态。
     """
     rule = view.rule
-    contents: List[dict] = []
+    body: List[dict] = []
 
-    # ---- 标题行 ----
-    header: List[dict] = [{
-        "component": "span",
-        "props": {"class": "text-subtitle-1 font-weight-bold me-2"},
-        "text": view.display_name(),
-    }]
+    # ---- 归属与来源 ----
+    #
+    # **这里不再重复域名**：标题行已经把「站名 + 域名」写全了，展开后紧跟一行
+    # 同样的域名是纯冗余——截图核对时才看出来（读代码时"脱开面板单独看"没问题，
+    # 展开后叠在标题下面就很明显）。面板展开时标题仍在视野里，不必再给一次。
+    tags: List[dict] = []
     if rule is not None:
-        conf = rule.effective_confidence()
-        header.append(_chip(conf.label, _CONFIDENCE_COLORS.get(conf, "grey")))
-        header.append(_chip(rule.source.label, _SOURCE_COLORS.get(rule.source, "grey"),
-                            **{"class": "ms-1"}))
-    else:
-        header.append(_chip("无规则档案", "grey"))
-    if view.in_mp:
-        header.append(_chip("MP 已配置", "success", **{"class": "ms-1"}))
-    else:
-        header.append(_chip("未加入 MP", "grey", **{"class": "ms-1"}))
-    contents.append(_node("d-flex flex-wrap align-center ga-2 mb-1", content=header))
-    contents.append(_muted(view.domain))
+        tags.append(_chip(rule.source.label, _SOURCE_COLORS.get(rule.source, "grey")))
+    tags.append(_chip("MP 已配置", "success") if view.in_mp
+                else _chip("未加入 MP", "grey"))
+    body.append(_node("ptrk-tagline", content=tags))
 
+    # ---- 能不能信 ----
     if rule is None:
-        contents.append({
+        body.append({
             "component": "VAlert",
             "props": {
                 "type": "warning", "variant": "tonal", "density": "compact",
@@ -1016,34 +1031,44 @@ def _site_panel(view: SiteView) -> dict:
                 ),
             },
         })
-    else:
-        # 未核对警告放最前面，这是页面最重要的一句话
-        if rule.confidence is not Confidence.VERIFIED:
-            contents.append({
-                "component": "VAlert",
-                "props": {
-                    "type": "warning" if rule.confidence is Confidence.UNVERIFIED else "error",
-                    "variant": "tonal", "density": "compact", "class": "mt-3",
-                    "text": (
-                        "这条规则未经你核对，可能与你账号的适用条款不同"
-                        "（例如高等级用户免疫 H&R）。请以站点规则页为准。"
-                        if rule.confidence is Confidence.UNVERIFIED else
-                        "这条规则超过一年未更新，站点规则可能已经调整，建议重新核对。"
-                    ),
-                },
-            })
-        elif rule.source is not RuleSource.USER:
-            if infer_confidence(rule) is Confidence.VERIFIED:
-                contents.append({
-                    "component": "VAlert",
-                    "props": {
-                        "type": "info", "variant": "tonal", "density": "compact",
-                        "class": "mt-3",
-                        "text": "关键字段都已是你的录入值，可以核对站点原文后把这条标为「已核对」。",
-                    },
-                })
+    elif rule.confidence is not Confidence.VERIFIED:
+        body.append({
+            "component": "VAlert",
+            "props": {
+                "type": "warning" if rule.confidence is Confidence.UNVERIFIED else "error",
+                "variant": "tonal", "density": "compact", "class": "mt-3",
+                "text": (
+                    "这条规则未经你核对，可能与你账号的适用条款不同"
+                    "（例如高等级用户免疫 H&R）。请以站点规则页为准。"
+                    if rule.confidence is Confidence.UNVERIFIED else
+                    "这条规则超过一年未更新，站点规则可能已经调整，建议重新核对。"
+                ),
+            },
+        })
+    elif rule.source is not RuleSource.USER and infer_confidence(rule) is Confidence.VERIFIED:
+        body.append({
+            "component": "VAlert",
+            "props": {
+                "type": "info", "variant": "tonal", "density": "compact",
+                "class": "mt-3",
+                "text": "关键字段都已是你的录入值，可以核对站点原文后把这条标为「已核对」。",
+            },
+        })
 
-        contents.extend(_rule_detail_rows(rule))
+    # ---- 四个硬要求 ----
+    #
+    # 无规则档案时不画这四个格子。上面那条警示已经把话说清了（「插件还不知道
+    # 这个站的规矩」），再摆三到四个写着「未查到」的虚线框，等于把同一句话说
+    # 四遍，占掉半屏还看不出任何区别。**缺资料不是缺格子，是缺那句解释。**
+    if rule is not None:
+        body.append(_reqs(rule))
+
+    # ---- 其余条款 ----
+    if rule is not None:
+        others = _other_terms_rows(rule)
+        if others is not None:
+            body.append(_section("其余条款"))
+            body.append(others)
 
     # ---- 账号现状 ----
     account: List[dict] = []
@@ -1055,136 +1080,185 @@ def _site_panel(view: SiteView) -> dict:
     if view.seeding is not None:
         account.append(_span(content=[_span("做种 "), _b(f"{view.seeding:g}")]))
     if account:
-        contents.append(_section("账号现状"))
-        contents.append(_node("ptrk-account", content=account))
+        body.append(_section("账号现状"))
+        body.append(_node("ptrk-account", content=account))
     if view.last_active:
-        contents.append(_muted(
+        body.append(_muted(
             f"数据采集于 {view.last_active}（这是采集时间，不是你的登录时间）",
             "text-caption text-disabled mt-1",
         ))
     if view.credential_error:
-        contents.append(_muted(f"凭据问题：{view.credential_error}",
-                              "text-caption text-error mt-1"))
+        body.append(_muted(f"凭据问题：{view.credential_error}",
+                           "text-caption text-error mt-1"))
 
     # ---- 规则原文 ----
+    #
+    # 原文长度不可控（有的站一整页规则），这里给一个**高度上限 + 内部滚动**，
+    # 而不是再套一层折叠面板：面板套面板要点三次才看到原文，而且内层点击会
+    # 冒泡到外层把整块收起来。滚动条一眼就能看出「还有内容」。
     if rule is not None and rule.rule_text:
-        contents.append(_section("规则原文"))
-        contents.append(_node("ptrk-quote", rule.rule_text.strip()))
+        body.append(_section("规则原文"))
+        body.append(_node("ptrk-quote ptrk-quote--scroll", rule.rule_text.strip()))
         if rule.source_url:
-            contents.append(_muted(f"出处：{rule.source_url}",
-                                   "text-caption mt-1 text-medium-emphasis"))
+            body.append(_muted(f"出处：{rule.source_url}",
+                               "text-caption mt-1 text-medium-emphasis"))
 
     return {
-        "component": "VCard",
-        "props": {"variant": "outlined", "class": "mb-3 rounded-lg"},
-        "content": [{"component": "VCardText", "content": contents}],
+        "component": "VExpansionPanel",
+        "content": [
+            {
+                "component": "VExpansionPanelTitle",
+                "content": [_node("ptrk-row", content=_site_row(view))],
+            },
+            {"component": "VExpansionPanelText", "content": body},
+        ],
     }
 
 
-def _rule_detail_rows(rule: SiteRule) -> List[dict]:
-    """把规则的各字段渲染成"标签 + 值"的紧凑行。"""
-    items: List[tuple[str, str]] = []
+def _req(name: str, value: str, note: str = "", missing: bool = False) -> dict:
+    """
+    一个硬要求格子。
+
+    :param missing: 插件没有这项资料。**必须显式标出**——显示成空白或「无」
+        等于把「不知道」说成「没有要求」，而这两件事的后果完全相反。
+    """
+    cls = "ptrk-req" + (" ptrk-req--missing" if missing else "")
+    content: List[dict] = [_node("ptrk-req__name", name),
+                           _node("ptrk-req__value", value)]
+    if note:
+        content.append(_node("ptrk-req__note", note))
+    return _node(cls, content=content)
+
+
+def _hr_note(rule: SiteRule) -> str:
+    """H&R 的补充条件，压成一行。"""
+    parts: List[str] = []
+    if rule.hr_seed_hours is not None:
+        parts.append(f"保种 {rule.hr_seed_hours:g} 小时")
+    if rule.hr_deadline_days is not None:
+        parts.append(f"{rule.hr_deadline_days:g} 天内完成")
+    if rule.hr_ratio_escape is not None:
+        parts.append(f"分享率 {rule.hr_ratio_escape:g} 可豁免")
+    if rule.hr_download_trigger is not None:
+        parts.append(f"下载达 {rule.hr_download_trigger:g}% 触发")
+    if rule.hr_ban_threshold is not None:
+        parts.append(f"累计 {rule.hr_ban_threshold} 次封号")
+    return "，".join(parts)
+
+
+def _login_note(rule: SiteRule) -> str:
+    """封号期限的补充条件。"""
+    parts: List[str] = []
+    policy = rule.login_policy
+    if policy is not None and policy not in (LoginPolicy.UNKNOWN, LoginPolicy.NONE):
+        parts.append(policy.label)
+    # 与上面重复时不再说一遍：同一句话在格子里出现两次会让人以为是两件事
+    if rule.force_manual_login and policy is not LoginPolicy.AUTO_NOT_COUNT:
+        parts.append("只认手动登录，自动探测不算")
+    return "，".join(parts)
+
+
+def _reqs(rule: SiteRule) -> dict:
+    """
+    四个硬要求的数字格。
+
+    这一块是展开后的第一眼内容：H&R、不登录封号、签到、盒子。四项都直接决定
+    「会不会被封号」或「要不要每天动手」；其余条款（保种、刷流、多 IP、
+    客户端、连坐）放在下面的表格里。
+
+    参数只接受 ``SiteRule``，不再兼容 ``None``：**无规则档案的站根本不画这一块**。
+    原来 ``rule is None`` 会产出三个写着「未查到」的虚线框，而上面那条警示
+    （「这个站还没有规则档案」）已经把同一件事说清了——同一句话说四遍，
+    占掉半屏，反而看不出重点。缺资料不是缺格子。
+    """
+    cells: List[dict] = []
 
     # H&R
-    if rule.hr_mode is not None:
-        text = rule.hr_mode.label
-        details: List[str] = []
-        if rule.hr_seed_hours is not None:
-            details.append(f"保种 {rule.hr_seed_hours:g} 小时")
-        if rule.hr_deadline_days is not None:
-            details.append(f"{rule.hr_deadline_days:g} 天内完成")
-        if rule.hr_ratio_escape is not None:
-            details.append(f"分享率 {rule.hr_ratio_escape:g} 可豁免")
-        if rule.hr_download_trigger is not None:
-            details.append(f"下载达 {rule.hr_download_trigger:g}% 触发")
-        if rule.hr_ban_threshold is not None:
-            details.append(f"累计 {rule.hr_ban_threshold} 次封号")
-        if details:
-            text += "｜" + "，".join(details)
-        items.append(("H&R", text))
+    if rule.hr_mode is None:
+        cells.append(_req("H&R", "未查到", "不代表没有 H&R 要求", missing=True))
+    elif rule.hr_mode is HrMode.NONE:
+        cells.append(_req("H&R", "无", "站点没有 H&R 要求"))
     else:
-        items.append(("H&R", "未查到 —— 需要你确认"))
+        value = "全站" if rule.hr_mode is HrMode.FULL else "部分种子"
+        cells.append(_req("H&R", value, _hr_note(rule)))
 
-    # 保种
+    # 不登录封号
+    if rule.login_ban_days is not None:
+        cells.append(_req("不登录封号", f"{rule.login_ban_days} 天", _login_note(rule)))
+    elif rule.login_ban_days_sealed is not None:
+        cells.append(_req("不登录封号",
+                          f"封存 {rule.login_ban_days_sealed} 天", _login_note(rule)))
+    elif rule.login_policy is LoginPolicy.NONE:
+        cells.append(_req("不登录封号", "无要求", ""))
+    else:
+        cells.append(_req("不登录封号", "未查到", "不代表可以长期不登录", missing=True))
+
+    # 签到
+    if rule.checkin is None:
+        cells.append(_req("签到", "未查到", "不代表站点没有签到", missing=True))
+    else:
+        value = {
+            CheckinMode.NONE: "无",
+            CheckinMode.MANUAL: "手动",
+            CheckinMode.SCRIPTABLE: "可脚本",
+        }[rule.checkin]
+        cells.append(_req("签到", value, rule.checkin_note))
+
+    # 盒子（仅在站点确有规定时出现）
+    if rule.box_allowed is not None:
+        cells.append(_req("盒子", "允许" if rule.box_allowed else "不允许", rule.box_note))
+
+    return _node("ptrk-reqs", content=cells)
+
+
+def _other_terms_rows(rule: SiteRule) -> Optional[dict]:
+    """
+    其余条款：两列小表，一行一条，没有内容时返回 ``None``。
+
+    **不含 H&R / 不登录封号 / 签到 / 盒子**——那四项已经在上面的数字格里。
+    同一件事在一屏里出现两遍，用户会开始怀疑哪个才是准的。
+    """
+    items: List[Tuple[str, str, bool]] = []
+
     seeding: List[str] = []
     if rule.seed_min_hours is not None:
         seeding.append(f"最低 {rule.seed_min_hours:g} 小时")
     if rule.seed_min_ratio is not None:
         seeding.append(f"最低分享率 {rule.seed_min_ratio:g}")
     if seeding:
-        items.append(("保种要求", "，".join(seeding)))
+        items.append(("保种要求", "，".join(seeding), False))
 
-    # 签到
-    if rule.checkin is not None:
-        text = rule.checkin.label
-        if rule.checkin_note:
-            text += f"（{rule.checkin_note}）"
-        items.append(("签到", text))
-    else:
-        items.append(("签到", "未查到"))
-
-    # 登录
-    login: List[str] = []
-    if rule.login_ban_days is not None:
-        login.append(f"{rule.login_ban_days} 天不登录封号")
-    if rule.login_ban_days_sealed is not None:
-        login.append(f"封存账号 {rule.login_ban_days_sealed} 天")
-    if rule.login_policy is not None and rule.login_policy is not LoginPolicy.UNKNOWN:
-        login.append(rule.login_policy.label)
-    if login:
-        items.append(("登录保号", "，".join(login)))
-    else:
-        items.append(("登录保号", "未查到 —— 需要你确认"))
-
-    # 刷流与盒子
     if rule.brush_allowed is not None:
-        items.append(("刷流", "允许" if rule.brush_allowed else "不允许"))
-    if rule.box_allowed is not None:
-        text = "允许" if rule.box_allowed else "不允许"
-        if rule.box_note:
-            text += f"（{rule.box_note}）"
-        items.append(("盒子", text))
-    elif rule.box_note:
-        items.append(("盒子", rule.box_note))
+        items.append(("刷流", "允许" if rule.brush_allowed else "不允许", False))
     if rule.upload_limit_note:
-        items.append(("上传限制", rule.upload_limit_note))
-
-    # 其他红线
+        items.append(("上传限制", rule.upload_limit_note, False))
     if rule.multi_ip_note:
-        items.append(("多 IP", rule.multi_ip_note))
+        items.append(("多 IP", rule.multi_ip_note, False))
     if rule.client_note:
-        items.append(("客户端", rule.client_note))
+        items.append(("客户端", rule.client_note, False))
     if rule.coalition_risk:
-        items.append(("联盟连坐", "是 —— 本站违规可能波及其他联盟站"))
+        items.append(("联盟连坐", "是 —— 本站违规可能波及其他联盟站", False))
     if rule.special_note:
-        items.append(("其他红线", rule.special_note))
-
-    # 适用条件单独一行并高亮：用户很可能就是那个"不适用"的人
+        items.append(("其他红线", rule.special_note, False))
+    # 适用条件放最后并高亮：用户很可能就是那个「不适用」的人
     if rule.applies_to_note:
-        items.append(("适用条件", rule.applies_to_note))
+        items.append(("适用条件", rule.applies_to_note, True))
+
+    if not items:
+        return None
 
     rows: List[dict] = []
-    for label, value in items:
-        cell_content: List[dict] = [{"component": "span", "text": value}]
-        # 未查到的项用醒目色，避免用户以为是"没有要求"
-        if value.startswith("未查到"):
-            cell_content = [_chip("未查到", "warning"), {
-                "component": "span",
-                "props": {"class": "ms-2 text-caption text-medium-emphasis"},
-                "text": "不代表站点没有此要求，只是本插件还没有这项资料",
-            }]
+    for label, value, emph in items:
+        key_cls = "text-start ptrk-kv__k" + (" ptrk-kv__k--emph" if emph else "")
         rows.append({
             "component": "tr",
             "content": [
-                {"component": "td", "props": {"class": "text-start ptrk-kv__k"}, "text": label},
-                {"component": "td", "props": {"class": "text-start"}, "content": cell_content},
+                {"component": "td", "props": {"class": key_cls}, "text": label},
+                {"component": "td", "props": {"class": "text-start"},
+                 "content": [{"component": "span", "text": value}]},
             ],
         })
-
-    return [_table(["项目", "要求"], rows)]
-
-
-# ---------------------------------------------------------------------- 主页面
+    return _table(["项目", "要求"], rows)
 
 
 def _page(root: List[dict]) -> List[dict]:
@@ -1237,7 +1311,6 @@ def build_page(
     views: Optional[List[SiteView]] = None,
     plugin_id: str = DEFAULT_PLUGIN_ID,
     errors: Optional[List[str]] = None,
-    detail_domain: str = "",
 ) -> List[dict]:
     """
     构建详情页。
@@ -1247,7 +1320,6 @@ def build_page(
     :param views: 站点视图
     :param plugin_id: 运行实例 ID
     :param errors: 采集过程中的错误
-    :param detail_domain: 指定展示哪个站点的详情；空则展示总表
     :return: 页面组件列表
     """
     all_views = views or (report.views if report else [])
@@ -1281,31 +1353,6 @@ def build_page(
 
     root.append(_action_bar(plugin_id))
 
-    # ---- 单站详情模式 ----
-    #
-    # 两个 return 必须走同一个出口 ``_page()``：之前这里直接
-    # ``return [_node(ROOT_CLASS, ...)]``，漏掉了 style 节点，结果是详情页
-    # 完全无样式——hero 退化成一行行裸文字，而主表页正常。这种"只有一个分支
-    # 坏掉"的 bug 靠读代码很难发现，靠截图一眼就能看到。
-    if detail_domain:
-        target = next(
-            (v for v in all_views if v.domain == detail_domain or v.display_name() == detail_domain),
-            None,
-        )
-        if target is not None:
-            root.append(_site_panel(target))
-            # 必须包一层：VCardText 是 flex 列容器（align-items: stretch），
-            # 直接放 VBtn 会被拉成整行宽的一条，看起来像分隔带而不是按钮。
-            root.append(_node("ptrk-actions",
-                              content=[_button("返回总表", "check", plugin_id,
-                                               color="grey")]))
-            return _page(root)
-        root.append({
-            "component": "VAlert",
-            "props": {"type": "info", "variant": "tonal",
-                      "text": f"没有找到站点「{detail_domain}」。"},
-        })
-
     # ---- 待处理：按「要不要现在动手」分组折叠 ----
     if report is not None:
         if report.risks:
@@ -1327,17 +1374,31 @@ def build_page(
             },
         })
 
-    # ---- 站点规则：按状态分组折叠 ----
-    root.append(_section("站点规则", len(all_views)))
-    site_panels = _site_panels(all_views)
-    if site_panels:
-        root.append(_expansion_panels(site_panels))
-    else:
+    # ---- 站点清单：一行一站，默认全部收起 ----
+    #
+    # 改版前这里是「三个分组 × 一张 6 列表格」。20 个站就是 20 行 × 6 列，
+    # 每列都被压到刚好塞下最长的那个值，扫读时眼睛要在列之间来回跳；手机上一行
+    # 放不下六列，只能横向滑。
+    # 现在一行只放「哪个站 / 三条硬要求 / 数据可不可信」——一屏能扫完 12~14 个站，
+    # 决定要看的那个点开就是完整内容。
+    #
+    # 展开状态是 Vuetify 组件自己的前端状态：后端不需要记「当前选中哪个站」，
+    # 所以这里不写 model-value，面板初始全部收起；``multiple=False`` 让一次只开
+    # 一个，符合「点开一个看一个」。
+    root.append(_section("站点清单", len(all_views)))
+    groups = _site_groups(all_views)
+    if not groups:
         root.append({
             "component": "VAlert",
             "props": {"type": "info", "variant": "tonal", "density": "compact",
                       "text": "规则库为空。先在 MoviePilot 添加站点，或点下方「录入规则」。"},
         })
+    for title, color, hint, items in groups:
+        root.append(_site_group_head(title, len(items), color, hint))
+        root.append(_expansion_panels(
+            [_site_panel(v) for v in items[:MAX_ROWS]], multiple=False))
+        if len(items) > MAX_ROWS:
+            root.append(_muted(f"这一组只列出前 {MAX_ROWS} 个，共 {len(items)} 个。"))
 
     # ---- 数据来源说明已移到页面顶部 ----
     #

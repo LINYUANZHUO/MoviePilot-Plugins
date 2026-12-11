@@ -22,7 +22,9 @@ import pytest
 
 from plugins.v3.ptrulekeeper import page
 from plugins.v3.ptrulekeeper.models import (
+    CheckinMode,
     Confidence,
+    HrMode,
     Report,
     Risk,
     RiskKind,
@@ -257,19 +259,18 @@ def test_risk_cards_are_capped():
 
 
 def test_sites_split_by_state():
-    """站点总表按「已配且有规则 / 已配但无规则 / 未加入 MP」三段分开。"""
+    """站点清单按「已配且有规则 / 已配但无规则 / 未加入 MP」三段分开。"""
     views = [
         _view("ready1.com", in_mp=True, with_rule=True),
         _view("ready2.com", in_mp=True, with_rule=True),
         _view("norule1.com", in_mp=True, with_rule=False),
         _view("notin1.com", in_mp=False, with_rule=True),
     ]
-    panels = page._site_panels(views)
-    titles = {title: count for count, title in _panel_titles(panels)}
+    groups = {title: items for title, _, _, items in page._site_groups(views)}
 
-    assert titles["已配 MP 但无规则档案"] == "1"
-    assert titles["已配 MP 且有规则"] == "2"
-    assert titles["有规则但未加入 MP"] == "1"
+    assert len(groups["已配 MP 但无规则档案"]) == 1
+    assert len(groups["已配 MP 且有规则"]) == 2
+    assert len(groups["有规则但未加入 MP"]) == 1
 
 
 def test_missing_rule_group_comes_first():
@@ -277,22 +278,201 @@ def test_missing_rule_group_comes_first():
     「无规则档案」组排最前面。
 
     因为它是风险未知——比"规则已核对"更需要用户动手。
-    顺序即优先级，页面上第一个折开的就是最该看的。
+    顺序即优先级，页面上第一个看到的就是最该看的。
     """
     views = [
         _view("ready.com", in_mp=True, with_rule=True),
         _view("norule.com", in_mp=True, with_rule=False),
     ]
-    titles = [t for _, t in _panel_titles(page._site_panels(views))]
+    titles = [title for title, _, _, _ in page._site_groups(views)]
     assert titles[0] == "已配 MP 但无规则档案"
 
 
 def test_empty_site_groups_are_skipped():
     """某一类站点为 0 时不渲染那一组。"""
     views = [_view("ready.com", in_mp=True, with_rule=True)]
-    titles = [t for _, t in _panel_titles(page._site_panels(views))]
+    titles = [title for title, _, _, _ in page._site_groups(views)]
 
     assert titles == ["已配 MP 且有规则"]
+
+
+def test_site_list_is_one_row_per_site():
+    """
+    站点区必须「一行一站」，不能退回六列大表。
+
+    改版前的样子：三个分组各一张 6 列表（站点/H&R/不登录封号/签到/数据可信度/
+    MoviePilot）。20 个站就是 20 行 × 6 列，每列都被压到刚够塞下最长的值，
+    眼睛要在列之间来回跳；手机上一行放不下六列，只能横向滑。用户的原话是
+    「分类点开都是一大堆站点、查阅观感不方便」。
+
+    现在一行只放「哪个站 / 三条硬要求 / 数据可不可信」，一屏能扫 12~14 个站。
+    这条断言挡的是**回退**：以后有人觉得"表格更整齐"又改回去时立即失败。
+    """
+    views = [
+        _view("ready.com", in_mp=True, with_rule=True),
+        _view("norule.com", in_mp=True, with_rule=False),
+    ]
+    blocks = page.build_page(None, {"total": 1}, views)
+
+    # 站点区不能再出现表头为「站点」的表格
+    for table in _components(blocks):
+        if table.get("component") != "VTable":
+            continue
+        headers = [th.get("text") for th in _components([table])
+                   if th.get("component") == "th"]
+        assert "站点" not in headers, \
+            f"站点区又退回多列表格了，表头是 {headers}"
+
+    # 每个站一个折叠面板，标题行是 .ptrk-row
+    rows = _by_class(blocks, "ptrk-row")
+    assert len(rows) == len(views), \
+        f"应有 {len(views)} 行站点（一站一个折叠面板），实际 {len(rows)}"
+
+
+def test_site_list_panels_open_one_at_a_time():
+    """
+    站点清单一次只展开一个（``multiple: False``）。
+
+    这是「点开一个看一个」的关键：展开另一个时前一个自动收起，用户不会被
+    十几块同时摊开的内容淹掉。风险分组仍然允许同时展开多个——那里需要并排
+    比对两组，性质不同。
+    """
+    views = [_view(f"a{i}.com") for i in range(3)]
+    blocks = page.build_page(None, {"total": 3}, views)
+
+    panels = [n for n in _components(blocks) if n.get("component") == "VExpansionPanels"]
+    # 三个站点、无风险 → 只有站点那一个面板组
+    site_groups = [p for p in panels if _by_class([p], "ptrk-row")]
+    assert site_groups, "站点清单没有用折叠面板组"
+    assert site_groups[0]["props"]["multiple"] is False, \
+        "站点清单必须 multiple=False，否则一次摊开一大堆"
+
+
+def test_no_label_repeated_inside_its_own_value():
+    """
+    标签里已有的词，值里不能再出现一遍。
+
+    这是**截图核对时才发现**的问题：行内显示成「H&R 全站 H&R 72h」——
+    标签是「H&R」，值取自 ``rule.hr_mode.label``，而那个 label 本身就叫
+    「全站 H&R」。两边各自都正确，拼在一起才重复；纯读代码看不出来。
+
+    同一行的「封号 90 天」就没有这个问题，因为值里不含「封号」二字。
+    这类缺陷的特征是：**只有在最终排版里才成立**，所以判据必须落在拼好的
+    字符串上，而不是各自的数据来源上。
+    """
+    view = _view("dup.com")
+    rule = view.rule
+    rule.hr_mode = HrMode.FULL
+    rule.hr_seed_hours = 72
+    rule.login_ban_days = 90
+
+    keys = _by_class(page._site_row(view), "ptrk-row__key")
+    pairs = [(k["content"][0]["text"], k["content"][1]["text"]) for k in keys]
+
+    for label, value in pairs:
+        assert label not in value, (
+            f"标签「{label}」在它自己的值「{value}」里又出现了一遍；"
+            f"拼起来是「{label} {value}」，同一个词说了两次"
+        )
+
+    # 具体值也要对：全站 H&R 72h，不是「全站 H&R」四个字
+    hr = dict(pairs)["H&R"]
+    assert "全站" in hr and "72" in hr
+
+
+def test_open_panel_does_not_repeat_site_name():
+    """
+    展开后的内容不能重复标题里已有的站名与域名。
+
+    面板展开时标题仍在视野里（它是折叠面板的头，不是被替换掉的）。原来展开区
+    第一行又写了一遍域名，叠在标题下面显得像两条互不相干的信息——同样是截图
+    才看出来的。判据按索引取位：直接看展开区（VExpansionPanelText）里的文本。
+    """
+    view = _view("repeat.com")
+    panel = page._site_panel(view)
+
+    title, body = panel["content"][0], panel["content"][1]
+    assert title["component"] == "VExpansionPanelTitle"
+    assert body["component"] == "VExpansionPanelText"
+
+    texts = _texts(body["content"])
+    assert "repeat.com" not in texts, (
+        "展开区又写了一遍域名；标题行已经显示过，重复会让人以为是另一个字段"
+    )
+    assert "repeat" not in texts, "展开区又写了一遍站名"
+
+
+def test_rule_without_profile_does_not_render_empty_requirement_cells():
+    """
+    无规则档案的站，展开后不画「未查到」空格子。
+
+    原来 ``_reqs(None)`` 会产出三个虚线框，每个都写着「未查到」——而上方
+    那条警示（「这个站还没有规则档案」）已经把同一件事说清了。同一句话说四遍，
+    占掉半屏，真正的重点（那句话本身）反而被稀释。
+
+    **缺资料不是缺格子，是缺那句解释。**
+    """
+    view = _view("norule.com", with_rule=False)
+    panel = page._site_panel(view)
+    body = panel["content"][1]["content"]
+
+    assert not _by_class(body, "ptrk-req"), \
+        "无规则档案时不该画硬要求格子，警示条已经说明了"
+    assert not _by_class(body, "ptrk-reqs"), "连容器都不该出现"
+
+    # 但警示条必须在——否则这一屏就真的是空的
+    alerts = [n for n in _components(body) if n.get("component") == "VAlert"]
+    assert alerts, "无规则档案时必须给出解释，不能只是一片空白"
+    assert any("还没有规则档案" in (a.get("props") or {}).get("text", "")
+               or any("还没有规则档案" in t for t in _texts([a]))
+               for a in alerts)
+
+
+def test_site_row_shows_three_hard_requirements():
+    """
+    行内摘要只放会直接导致封号或限速的三项：H&R、不登录封号、签到。
+
+    盒子只在站点确有规定时才出现——「没查到盒子规则」不是风险，摆进每一行
+    只会让所有站看起来都有问题，真正有规定的那条反而被淹掉。
+    """
+    view = _view("plain.com")
+    view.rule.hr_mode = HrMode.FULL
+    view.rule.hr_seed_hours = 72
+    view.rule.login_ban_days = 30
+    view.rule.checkin = CheckinMode.SCRIPTABLE
+    # 盒子没资料：不应该占一格
+    view.rule.box_allowed = None
+
+    keys = _by_class(page._site_row(view), "ptrk-row__key")
+    labels = [k["content"][0]["text"] for k in keys]
+    assert labels == ["H&R", "封号", "签到"], f"行内摘要项目不对：{labels}"
+
+    # 有盒子规定时多一格
+    view.rule.box_allowed = False
+    keys = _by_class(page._site_row(view), "ptrk-row__key")
+    labels = [k["content"][0]["text"] for k in keys]
+    assert labels == ["H&R", "封号", "签到", "盒子"]
+
+
+def test_site_row_marks_missing_as_missing():
+    """
+    「未查到」必须在行内就标出来，不能显示成空白或「无」。
+
+    空白读起来像「没有要求」，而真实含义是「插件没有这项资料」——两者的后果
+    完全相反。所以缺资料的格必须带 ``--missing`` 修饰类，颜色上就能区分。
+    """
+    view = _view("unknown.com")
+    view.rule.hr_mode = None
+    view.rule.login_ban_days = None
+    view.rule.login_ban_days_sealed = None
+    view.rule.login_policy = None
+    view.rule.checkin = None
+
+    keys = _by_class(page._site_row(view), "ptrk-row__key")
+    missing = [k for k in keys if "ptrk-row__key--missing" in str(k["props"]["class"])]
+    assert len(missing) == 3, "三项都没资料，三格都应标成 missing"
+    for key in missing:
+        assert key["content"][1]["text"] == "未查到"
 
 
 # ---------------------------------------------------------------- 整页结构
@@ -339,17 +519,22 @@ def test_page_without_report_shows_guidance():
     assert any("还没有检查过" in t for t in texts)
 
 
-def test_action_bar_explains_no_rereender():
+def test_action_bar_explains_rerender_and_cooldown():
     """
-    操作栏必须说清「点了之后页面不会自己变」。
+    操作栏要讲清「点了之后会发生什么」。
 
-    这是 JSON 模式的硬限制：组件树是打开弹窗那一刻算好的快照，宿主代发完
-    请求不会重渲染。用户点了「立即检查」看到进度条转一圈、界面纹丝不动，
-    只会认为按钮坏了——实测反馈就是这样（「点击立即检查显示进度条」，
-    然后就没了下文）。所以操作栏里必须写明要关掉窗口再打开。
+    **本条改版过一次，原因是我此前写错了一个事实。** 原来这条断言要求页面写
+    「关掉本窗口再打开才能看到结果」，依据是「JSON 模式没有响应式，宿主代发完
+    请求不会重渲染」。实际读宿主前端源码后确认这是错的：
+    ``PluginDataDialog.handleAction()`` 在 Vuetify 模式下会重调
+    ``loadPluginUIData()``，也就是再发一次 ``GET plugin/page/{id}``，整棵组件树
+    重建、数字随之更新。
 
-    同时守住另两条容易被误读的说明：摘要冷却、导出范围。三者缺一，
-    用户都会去做一轮没必要的排查。
+    错误说明的代价是具体的：用户照着「关窗重开」做了一轮多余操作，看不到变化
+    时还会以为插件没生效。所以现在断言的是**正确**的那句话——跑完会刷新，
+    进度框转一会儿是正常的。
+
+    另两条说明（摘要冷却、导出范围）不变：它们各自挡掉一轮没必要的排查。
     """
     bar = page._action_bar("PTRuleKeeper")
     notes = [
@@ -360,7 +545,9 @@ def test_action_bar_explains_no_rereender():
     assert len(notes) == 3, f"应有 3 条说明，实际 {len(notes)} 条：{notes}"
 
     joined = " ".join(notes)
-    assert "关掉本窗口再打开" in joined, "必须告诉用户检查后要重开窗口才看得到结果"
+    assert "重新拉取本页" in joined, "要说清跑完会自动刷新，用户才不会以为没生效"
+    assert "关掉本窗口再打开" not in joined, \
+        "这句话是错的：宿主在 action 之后会重拉页面，写它会让用户白做一轮"
     assert "90 秒冷却" in joined, "冷却机制要提前讲清，否则会被当成故障"
     assert "内置预置" in joined and "导出" in joined, "要说明导出不含预置"
 
@@ -591,99 +778,93 @@ def _media_blocks() -> list:
 
 
 def test_narrow_screen_media_query_exists():
-    """必须有窄屏分支：宽屏那套六列表格在手机上会把列名裁掉。"""
+    """必须有窄屏分支：宿主弹窗在 <960px 时全屏单列，宽屏那套排布必须让位。"""
     conditions = [cond for cond, _ in _media_blocks()]
     assert any("max-width" in cond for cond in conditions), \
-        "没有窄屏媒体查询，手机宽度下表格列名会被裁断"
+        "没有窄屏媒体查询，手机宽度下站点行会被挤成一字一行"
 
 
-def test_narrow_screen_table_uses_auto_layout():
+def test_narrow_screen_keys_wrap_to_own_line():
     """
-    窄屏下六列表格必须改回 ``table-layout: auto``。
+    窄屏下三条硬要求必须整块换到下一行。
 
-    这是一个真实缺陷：宽屏用「fixed + 百分比列宽」，287px 容器按
-    22/15/15/13/21/14 分配，最窄一列只剩 37px，而「不登录封号」表头
-    ``nowrap`` 需要 66px、「MoviePilot」需要 71px。fixed 布局不会溢出，
-    它**直接把文字裁掉**——用户看到「不登录封」和「MoviePil」，
-    既读不懂也不知道被裁了，比横向滚动糟糕得多。
+    宽屏那套是「硬要求靠右」。在 287px 的容器里放不下：站名 ``nowrap`` 要
+    约 90px，三条硬要求加起来约 210px，留给它们的不到 100px，标签会被压成
+    一字一行（CJK 最小内容宽度就是 1 个汉字）。换行后每段拿到整行宽度，
+    读起来是「站名 / 要求」两行，正是手机上的扫读习惯。
 
-    改回 auto 后各列按内容取宽（实测 373px），超出部分交给 Vuetify 自带
-    的 ``.v-table__wrapper { overflow-x: auto }``。
+    判据必须是 ``flex-basis: 100%``：只写 ``flex-wrap: wrap`` 不够——能不能
+    换行取决于具体剩余宽度，是「碰运气」；``flex-basis: 100%`` 才是确定让它
+    独占一行。
     """
     narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
     assert narrow, "没有窄屏媒体查询"
     joined = "\n".join(narrow)
 
-    tables = re.findall(r"\.ptrk-table--sites[^{]*\{([^}]*)\}", joined)
-    assert tables, "窄屏分支里没有管 .ptrk-table--sites 的规则"
-    assert any("table-layout" in rule and "auto" in rule for rule in tables), \
-        "窄屏下表格仍是 fixed 布局，列名会被裁断而不是滚动"
-
-    # fixed 的百分比列宽必须逐列清掉：auto 布局下它们会退化成「建议宽度」，
-    # 仍会把「站点」列压到 22%、把「不登录封号」压到 15%，长域名断成多行。
-    #
-    # 判据必须**逐列**确认，不能只查「有没有某条 width: auto」——第一版写成
-    # ``"nth-child" in joined and "width: auto" in joined``，只要有一条残留
-    # 规则命中就算过，于是只留 2 列、删掉其余 4 列也照样通过。变异验证当场
-    # 抓到了这条假绿。
-    #
-    # 注意 CSS 里六列是**合写在一个选择器组**里的，不能按「一列一块」找：
-    # 先按逗号拆开选择器组，再逐条看它后面那个声明块里有没有 width: auto。
-    cleared: set = set()
-    for selectors, body_text in re.findall(r"([^{}]+)\{([^}]*)\}", joined):
-        if "width: auto" not in body_text:
-            continue
-        for sel in selectors.split(","):
-            match = re.search(r"td:nth-child\((\d)\)", sel)
-            if match and "ptrk-table--sites" in sel:
-                cleared.add(int(match.group(1)))
-    missing = [i for i in range(1, 7) if i not in cleared]
-    assert not missing, (
-        f"第 {missing} 列的百分比列宽没在窄屏下清掉；auto 布局下它们仍会被"
-        f"当成建议宽度，对应列会被压窄、长域名断成多行"
+    rules = re.findall(r"\.ptrk-row__keys\s*\{([^}]*)\}", joined)
+    assert rules, "窄屏下没给 .ptrk-row__keys 任何规则，硬要求会被挤成一字一行"
+    body = rules[0].replace(" ", "")
+    assert "flex-basis:100%" in body, (
+        f"窄屏下 .ptrk-row__keys 没有 flex-basis: 100%，实际声明是 {rules[0]!r}；"
+        "只靠 flex-wrap 能不能换行要看剩余宽度，不可靠"
     )
+    # 靠右的 margin 必须清掉，否则换行后这一块仍然右对齐，左边空一大截
+    assert "margin-left:0" in body, \
+        "窄屏下没清掉 margin-left: auto，换行后硬要求会贴右边缘"
 
 
-def test_narrow_screen_site_column_has_width_floor():
+def test_narrow_screen_domain_is_not_truncated():
     """
-    窄屏下「站点」列必须有宽度下限，否则域名会被逐字断成竖排。
+    窄屏下域名必须允许换行，不能被省略号截掉。
 
-    这条是上一条的**必要补充**，不是锦上添花。改成 ``table-layout: auto``
-    之后出现了新的破坏：这一列的内容是「站名 + 域名」两行，而域名带
-    ``overflow-wrap: anywhere``，最小内容宽度接近 0。浏览器的分配规则是
-    「按最小内容宽度起步，再把余量按比例分」，于是把最窄的宽度分给了它——
-    实测只剩 40px，``pt1.example.com`` 断成 ``pt1`` / ``.ex`` / ``am`` /
-    ``ple`` / ``co`` / ``m`` 六行。行高翻三倍，且完全读不出来。
-
-    这比被修掉的老问题（列名被裁成「不登录封」）更难读，所以判据必须
-    同时要求 min-width 存在且**足够宽**——只查「有 min-width」不够，
-    写 ``min-width: 20px`` 也能过，而那等于没修。
+    宽屏给域名加了 ``text-overflow: ellipsis``：它和站名挤在同一行，截断是
+    必要的取舍。窄屏下域名独占一行，此时**截断只会丢信息**——
+    ``pt.example.com`` 和 ``pt.example.co`` 看起来一样，而这个站的域名恰恰
+    是用户去 MP 里找它的唯一依据。
     """
     narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
     joined = "\n".join(narrow)
 
-    rules = re.findall(
-        r"\.ptrk-table--sites table td:nth-child\(1\)\s*\{([^}]*)\}", joined)
-    assert rules, "窄屏下没给「站点」列设宽度约束，域名会被逐字断成竖排"
-    body = rules[0]
-
-    floor = re.search(r"min-width:\s*(\d+)px", body)
-    assert floor, "「站点」列没有 min-width，auto 布局会把最窄的宽度分给它"
-    # .75rem 下 pt13.example.com 实测 107px，加左右各 8px padding 需要 123px。
-    # 下限低于 120 就放不下常见域名，仍会断行。
-    assert int(floor.group(1)) >= 120, (
-        f"「站点」列 min-width 只有 {floor.group(1)}px，放不下常见域名"
-        f"（pt13.example.com 需要约 123px），仍会被断行"
+    rules = re.findall(r"\.ptrk-row__domain\s*\{([^}]*)\}", joined)
+    assert rules, "窄屏下没给 .ptrk-row__domain 规则，长域名会被省略号截掉"
+    body = rules[0].replace(" ", "")
+    assert "text-overflow:clip" in body or "text-overflow:initial" in body, (
+        f"窄屏下域名仍然用省略号截断（声明：{rules[0]!r}），"
+        "截断后两个不同的域名看起来一样，而它是用户去 MP 里找站的唯一依据"
     )
+    assert "white-space:normal" in body, \
+        "窄屏下域名仍然 nowrap，长域名会顶出容器"
 
-    # max-width 必须严格大于 min-width：相等时浏览器按 min-width 处理，
-    # 封顶静默失效，这一列会按 min-content 语义跑成半张表宽。
-    cap = re.search(r"max-width:\s*(\d+)px", body)
-    assert cap, "「站点」列没有 max-width，长站点名会独占半张表"
-    assert int(cap.group(1)) > int(floor.group(1)), (
-        f"max-width {cap.group(1)}px 不大于 min-width {floor.group(1)}px，"
-        "封顶会失效"
-    )
+
+def test_site_list_does_not_overflow_narrow():
+    """
+    站点清单在窄屏下不能出现横向溢出源。
+
+    ``.ptrk-row`` 是 ``display: flex`` + ``flex-wrap: wrap``，它的子项
+    ``min-width`` 默认是 ``auto``——**内容的最小宽度**。中文标签的最小宽度是
+    1 个汉字，域名的最小宽度是整个域名（不换行时）。所以只要有一个子项没把
+    ``min-width`` 放开，整行就会被撑到比容器宽，页面上表现为一条横向滚动条。
+
+    这里断言的是「最小宽度已被放开」这一件事，而不是去猜具体数值：数值会随
+    字号与内容变，语义不会。
+    """
+    css = re.sub(r"/\*.*?\*/", "", page._PAGE_CSS, flags=re.S)
+
+    # 行容器本身不能禁止换行
+    row = re.findall(r"\.ptrk-row\s*\{([^}]*)\}", css)
+    assert row, "没有 .ptrk-row 规则"
+    assert "flex-wrap:wrap" in row[0].replace(" ", ""), \
+        ".ptrk-row 必须允许换行，否则窄屏下会被子项顶宽"
+
+    # 可伸缩的文字块必须显式把 min-width 设成 0
+    for cls in ("ptrk-row__domain", "ptrk-row__none"):
+        rules = re.findall(r"\." + cls + r"\s*\{([^}]*)\}", css)
+        assert rules, f"没有 .{cls} 规则"
+        joined = " ".join(r.replace(" ", "") for r in rules)
+        assert "min-width:0" in joined, (
+            f".{cls} 没设 min-width: 0；flex 子项默认 min-width: auto，"
+            "会被内容最小宽度（一个汉字或整个域名）撑开"
+        )
 
 
 def test_narrow_screen_hero_uses_minmax_zero():
@@ -703,19 +884,38 @@ def test_narrow_screen_hero_uses_minmax_zero():
         "窄屏 hero 用了 1fr，会被内容最小宽度撑出横向滚动"
 
 
-def test_detail_mode_also_carries_style():
+def test_build_page_has_single_exit():
     """
-    单站详情模式同样必须带 style 节点。
+    ``build_page()`` 必须只有一个出口，且走 ``_page()``。
 
-    这是一个真实回归：详情分支曾自己拼 ``[_node(ROOT_CLASS, ...)]``，
-    漏掉了 style，于是主表页正常、点进单站后整页无样式（hero 变成裸文字流）。
-    因为不报错、也不影响其它页面，只能靠断言把它钉住。
+    这是一条**真实回归**留下的守卫：曾经有一个「单站详情模式」分支自己拼了
+    ``[_node(ROOT_CLASS, ...)]``，漏掉 style 节点，于是主表页正常、点进单站后
+    整页无样式（hero 退化成裸文字流）。因为不报错、也不影响其它页面，只能靠
+    对比截图发现。
+
+    那个分支后来被查出是**死代码**——``__init__.py`` 调 ``build_page()`` 时
+    从来没传 ``detail_domain``，所以 ``if detail_domain:`` 永远不成立。折叠清单
+    方案里也不再有「跳转到一个独立详情页」这回事（展开就是详情）。所以这次
+    连同参数一起删掉了；这条守卫改成防止**第二个出口**再次出现。
+
+    用 AST 而不是文本匹配：``return _page(root)`` 在源码里出现一次还是两次，
+    正则很容易被注释和字符串骗过。
     """
-    view = _view("a.com")
-    blocks = page.build_page(None, {}, [view], detail_domain="a.com")
-    assert blocks[0]["component"] == "style", "详情页缺少 style，整页会没有样式"
-    assert blocks[1]["component"] == "div"
-    assert blocks[1]["props"]["class"] == page.ROOT_CLASS
+    import inspect
+
+    tree = ast.parse(inspect.getsource(page.build_page))
+    returns = [n for n in ast.walk(tree) if isinstance(n, ast.Return)]
+    assert len(returns) == 1, (
+        f"build_page() 有 {len(returns)} 个 return；多出口时很容易有一个漏掉 "
+        f"style 节点，结果是那个分支的页面完全没有样式"
+    )
+    call = returns[0].value
+    assert isinstance(call, ast.Call) and getattr(call.func, "id", "") == "_page", \
+        "唯一的 return 必须走 _page()（它会带上 style 节点）"
+
+    # 参数也不能留着：留着就会有人以为它能用，而它从来没有被传过
+    assert "detail_domain" not in inspect.signature(page.build_page).parameters, \
+        "detail_domain 是死参数（宿主从不传它），不要把「跳详情页」那套再加回来"
 
 
 # ---------------------------------------------------------------- 数字一致性
@@ -761,8 +961,9 @@ def test_header_missing_rule_matches_site_group():
     assert header["缺档案站点"] == "4"
 
     # 分组标题里的数字也必须一致
-    titles = {t: n for n, t in _panel_titles(page._site_panels(views))}
-    assert titles["已配 MP 但无规则档案"] == "4"
+    groups = page._site_groups(views)
+    counts = {title: len(items) for title, _, _, items in groups}
+    assert counts["已配 MP 但无规则档案"] == 4
 
 
 def test_header_site_count_splits_mp_and_library():

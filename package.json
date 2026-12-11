@@ -42,7 +42,7 @@
     "name": "PT规则助手",
     "description": "整理 PT 站点规则档案：H&R 范围与保种时长、签到方式、多久不登录封号、刷流与盒子限制。结合 MoviePilot 已有站点与账号数据提醒保号风险。不访问任何 PT 站点页面，不签到、不刷流、不下种。",
     "labels": "工具,站点,通知,智能助手",
-    "version": "0.0.17",
+    "version": "0.0.18",
     "icon": "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png",
     "author": "linyz1130",
     "level": 1,
@@ -50,6 +50,7 @@
     "system_version": ">=3.0.0",
     "plugin_readme": "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/plugins.v3/ptrulekeeper/README.md",
     "history": {
+      "v0.0.18": "站点表改成一行一站的折叠清单，点开才看明细。",
       "v0.0.17": "改名后绑定键不会自动迁移，补上换源步骤",
       "v0.0.16": "仓库改名后同步图标与作者链接，功能未变。",
       "v0.0.15": "页面的自定义样式从 page.py 移到 styles.py，CSS 内容与窄屏适配一字未改。",

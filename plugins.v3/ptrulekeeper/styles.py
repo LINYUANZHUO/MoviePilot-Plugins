@@ -150,58 +150,87 @@ PAGE_CSS = """
                             color: rgba(var(--v-theme-on-surface), .55); }
 .ptrk-table tbody tr:hover { background: rgba(var(--v-theme-on-surface), .03); }
 
-/* ---- 站点总表：分配列宽，避免宽屏下各列被拉散到需要横向跳读 ---- */
-/* 注意：class 挂在 ``VTable`` 根节点上，而该根节点是 ``div.v-table``，
-   真正的 ``<table>`` 在它内部。``table-layout`` 必须写到内层 table 上，
-   直接写 ``.ptrk-table { table-layout: fixed }`` 会落在 div 上，静默无效。 */
-/* 六列都是短文本，让浏览器均分会把「站点」压窄、把空列撑宽。
-   这里按内容量给一个稳定比例：站点最宽，H&R/封号次之，签到与两个标签列窄。 */
-.ptrk-table--sites table { table-layout: fixed; width: 100%; }
-.ptrk-table--sites table th:nth-child(1), .ptrk-table--sites table td:nth-child(1) { width: 22%; }
-.ptrk-table--sites table th:nth-child(2), .ptrk-table--sites table td:nth-child(2) { width: 15%; }
-.ptrk-table--sites table th:nth-child(3), .ptrk-table--sites table td:nth-child(3) { width: 15%; }
-.ptrk-table--sites table th:nth-child(4), .ptrk-table--sites table td:nth-child(4) { width: 13%; }
-.ptrk-table--sites table th:nth-child(5), .ptrk-table--sites table td:nth-child(5) { width: 21%; }
-.ptrk-table--sites table th:nth-child(6), .ptrk-table--sites table td:nth-child(6) { width: 14%; }
-/* 固定布局下 td 会按宽度换行，长文本必须允许断行而不是溢出单元格 */
-.ptrk-table--sites table td { overflow-wrap: anywhere; }
+/* ---- 小表：只剩「项目 / 要求」两列（展开后的其余条款） ---- */
+/* 这条注释留在这里是因为它解释了一个反复踩的坑：class 挂在 ``VTable`` 根节点上，
+   而该根节点是 ``div.v-table``，真正的 ``<table>`` 在它内部。
+   ``table-layout`` 这类属于 table 的属性必须写到内层，写在 div 上静默无效。 */
+.ptrk-kv__k--emph { color: rgb(var(--v-theme-primary)) !important; }
 
-/* ---- 窄屏：六列表格改回 auto 布局，交给 wrapper 横向滚动 ---- */
-@media (max-width: 640px) {
-  /* 宽屏那套「固定布局 + 百分比列宽」在窄屏是错的：
-     容器实测只有 287px，按 22/15/15/13/21/14 分下去，最窄一列 37px，
-     而「不登录封号」表头 nowrap 需要 66px、「MoviePilot」需要 71px。
-     fixed 布局不会让 th 溢出，它直接把**文字裁掉**——用户看到的是
-     「不登录封」和「MoviePil」，比横向滚动糟糕得多，而且看不出被裁了。
+/* ---- 站点清单：一行一站，默认全部收起 ---- */
+/* 改版前这里是「三个分组 × 一张 6 列表格」。20 个站 = 20 行 × 6 列，每列都被
+   压到刚够塞下最长的值，眼睛要在列之间来回跳；手机上六列放不进一行，只能横滑。
 
-     这里改回 auto：各列按内容取宽，表格自然宽度约 373px，
-     超出容器的部分由 Vuetify 自带的 .v-table__wrapper（overflow-x: auto）
-     承接。宁可让用户横向滑一下，也不要给他看半截列名。
-     min-width: 100% 保证内容很少时表格仍然撑满，不会缩成窄条。 */
-  .ptrk-table--sites table { table-layout: auto; width: auto; min-width: 100%; }
-  /* 百分比列宽必须显式清掉：auto 布局下它们退化成「建议宽度」，
-     仍会把「站点」压到 22%，长域名被迫断成多行。 */
-  .ptrk-table--sites table th:nth-child(1), .ptrk-table--sites table td:nth-child(1),
-  .ptrk-table--sites table th:nth-child(2), .ptrk-table--sites table td:nth-child(2),
-  .ptrk-table--sites table th:nth-child(3), .ptrk-table--sites table td:nth-child(3),
-  .ptrk-table--sites table th:nth-child(4), .ptrk-table--sites table td:nth-child(4),
-  .ptrk-table--sites table th:nth-child(5), .ptrk-table--sites table td:nth-child(5),
-  .ptrk-table--sites table th:nth-child(6), .ptrk-table--sites table td:nth-child(6) {
-    width: auto;
-  }
-  /* 「站点」列必须同时兜底和封顶。
-     兜底最重要：auto 布局下这一列的最小内容宽度接近 0（域名带
-     overflow-wrap: anywhere，处处可断），浏览器于是把**最窄**的宽度分给它——
-     实测只剩 40px，pt1.example.com 被逐字断成 pt1/.ex/am/ple/co/m 六行，
-     行高翻倍且完全读不出来。这比原来的「裁掉列名」更难读。
-     min-width 取 128px：内容区 112px（128 - 左右各 8px padding），
-     够放下 .75rem 的 pt13.example.com（实测 107px）。
-     封顶：内容是站名 + 域名两行，不封顶会独占半张表。max-width 必须严格
-     大于 min-width——两者相等时浏览器按 min-width 处理，封顶静默失效，
-     浏览器还会按 min-content 语义把它当建议值，实测会跑成 460px。
-     表格总宽随之变成约 462px，超出容器的部分照旧横向滚动。 */
-  .ptrk-table--sites table td:nth-child(1) { min-width: 128px; max-width: 148px; }
-}
+   现在一行只放「哪个站 / 三条硬要求 / 数据可不可信」。**一屏 12~14 个站**，
+   这是这次改版的全部目的：先能扫完，再决定点开哪个。
+
+   中文竖排的根因是 CJK 最小内容宽度 = 1 个汉字：flex 子项的 ``min-width``
+   默认是 ``auto``，容器一挤，短标签就被压成一字一行的窄条。所以站名与标签
+   一律 ``text-no-wrap`` 语义（``white-space: nowrap``），可伸缩的只有域名。 */
+.ptrk-group { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px;
+              margin-top: 10px; }
+.ptrk-group__title { font-size: .84rem; font-weight: 700; letter-spacing: -.01em;
+                     white-space: nowrap; }
+/* 说明允许换行并吃掉剩余宽度：它是一句解释，不是标签 */
+.ptrk-group__hint { flex: 1 1 auto; min-width: 0; font-size: .72rem; line-height: 1.45;
+                    color: rgba(var(--v-theme-on-surface), .5); }
+
+/* 站点清单的每一行就是折叠面板的标题。面板本身已经有一圈边框，行内只做排布。 */
+.ptrk-row { display: flex; align-items: center; flex-wrap: wrap;
+            gap: 4px 8px; width: 100%; min-width: 0; }
+.ptrk-row__name { font-size: .85rem; font-weight: 600; white-space: nowrap;
+                  color: rgb(var(--v-theme-on-surface)); }
+/* 域名是唯一标识，但扫读靠的是站名——所以它小一档、让出剩余宽度。
+   min-width: 0 必须有，否则 CJK/域名的最小内容宽度会把同一行的其它项挤扁。 */
+.ptrk-row__domain { flex: 0 1 auto; min-width: 0; font-size: .72rem;
+                    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+                    color: rgba(var(--v-theme-on-surface), .42); }
+
+/* 三条硬要求：标签 + 值，中间不留大间距。整体靠右前先给一个自动 margin，
+   放不下时整块换行——父容器 flex-wrap 已经开了，换行后拿到整行宽度，
+   不会出现「标签被压成一字一行」。 */
+.ptrk-row__keys { display: flex; align-items: center; flex-wrap: wrap;
+                  gap: 2px 12px; margin-left: auto; }
+.ptrk-row__key { display: inline-flex; align-items: baseline; gap: 4px;
+                 font-size: .74rem; white-space: nowrap;
+                 color: rgba(var(--v-theme-on-surface), .55); }
+.ptrk-row__key b { font-weight: 600; font-variant-numeric: tabular-nums;
+                   color: rgb(var(--v-theme-on-surface)); }
+/* 插件没有这项资料。**不能显示成空白或「无」**——那等于把「不知道」说成
+   「没有要求」，两者后果完全相反。用 warning 色 + 虚线下划线，扫一眼就能
+   看出「这里缺东西」，而不是「这里没事」。 */
+.ptrk-row__key--missing b { color: rgb(var(--v-theme-warning)); font-weight: 500;
+                            text-decoration: underline dotted; text-underline-offset: 3px; }
+/* 无规则档案的站：一句话代替三条硬要求，用 warning 色标出来 */
+.ptrk-row__none { flex: 0 1 auto; min-width: 0; font-size: .74rem;
+                  color: rgb(var(--v-theme-warning)); }
+/* 可信度标签贴到行尾。auto 让它和硬要求争空间时优先收缩自己 */
+.ptrk-row__state { margin-left: auto; }
+
+/* ---- 展开后：四个硬要求的数字格 ---- */
+/* auto-fit + minmax 让格数自己适应：有盒子条款时 4 格、没有时 3 格，
+   窄屏自动降成 2 列，不需要为每种格数单独写媒体查询。 */
+.ptrk-reqs { display: grid; gap: 8px; margin-top: 12px;
+             grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+.ptrk-req { display: flex; flex-direction: column; min-width: 0;
+            padding: 9px 11px; border-radius: 10px;
+            border: 1px solid rgba(var(--v-theme-on-surface), .10);
+            background: rgba(var(--v-theme-on-surface), .025); }
+.ptrk-req__name { font-size: .72rem; font-weight: 600; white-space: nowrap;
+                  color: rgba(var(--v-theme-on-surface), .55); }
+.ptrk-req__value { margin-top: 4px; font-size: 1.02rem; font-weight: 700;
+                   line-height: 1.25; font-variant-numeric: tabular-nums;
+                   overflow-wrap: anywhere; }
+.ptrk-req__note { margin-top: auto; padding-top: 6px; font-size: .7rem;
+                  line-height: 1.4; overflow-wrap: anywhere;
+                  color: rgba(var(--v-theme-on-surface), .5); }
+/* 缺资料的格子换一种底色和值的颜色，让它从「有要求」的格子里跳出来 */
+.ptrk-req--missing { border-style: dashed;
+                     border-color: rgba(var(--v-theme-warning), .45);
+                     background: rgba(var(--v-theme-warning), .06); }
+.ptrk-req--missing .ptrk-req__value { color: rgb(var(--v-theme-warning)); font-weight: 600; }
+
+/* ---- 展开后：来源与归属的一行标签 ---- */
+.ptrk-tagline { display: flex; flex-wrap: wrap; gap: 4px 6px; margin-bottom: 2px; }
 
 /* ---- 规则原文 ---- */
 .ptrk-quote { padding: 9px 12px; border-radius: 0 8px 8px 0;
@@ -209,6 +238,11 @@ PAGE_CSS = """
               background: rgba(var(--v-theme-on-surface), .025);
               font-size: .78rem; line-height: 1.7; white-space: pre-wrap;
               overflow-wrap: anywhere; }
+/* 原文长度不可控（有的站一整页）。给高度上限 + 内部滚动，**不再套一层折叠面板**：
+   面板套面板要点三次才看到原文，内层点击还会冒泡到外层把整块收起来。
+   滚动条本身就是「还有内容」的信号，比一个「展开原文」的按钮更省事。
+   max-height 用 rem 而不是 px：用户调大字号时窗口跟着长，不会把文字切掉。 */
+.ptrk-quote--scroll { max-height: 15rem; overflow-y: auto; }
 
 /* ---- 操作栏 ---- */
 .ptrk-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -220,6 +254,23 @@ PAGE_CSS = """
                 color: rgba(var(--v-theme-on-surface), .62); }
 .ptrk-account b { font-weight: 700; font-variant-numeric: tabular-nums;
                   color: rgb(var(--v-theme-on-surface)); }
+
+/* ---- 窄屏：清单行改两段式，数字格降成两列 ---- */
+@media (max-width: 640px) {
+  /* 站名一行、三条硬要求另起一行。宽屏那套「硬要求靠右」在 287px 的容器里
+     放不下：站名 nowrap 要 90px，三条硬要求加起来约 210px，剩给它们的只有
+     不到 100px，标签会被压成一字一行。换行后每段拿到整行宽度，读起来是
+     「站名 / 要求」两行，符合手机上的扫读习惯。 */
+  .ptrk-row__keys { margin-left: 0; flex-basis: 100%; }
+  /* 可信度标签不参与挤压：它是这一行「要不要点开」的主判据之一 */
+  .ptrk-row__state { margin-left: 0; }
+  /* 域名可以独占一行：它是唯一标识，断行不损失信息，被省略号截掉才损失 */
+  .ptrk-row__domain { flex-basis: 100%; white-space: normal; overflow: visible;
+                      text-overflow: clip; overflow-wrap: anywhere; }
+  /* 数字格里「不登录封号」四个字 nowrap 需要 78px，两列布局下每格约 132px，
+     放得下；再窄就退成一列。 */
+  .ptrk-reqs { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
+}
 
 /* ---- 窄屏：锚点与指标各自独占整行 ---- */
 @media (max-width: 820px) {
