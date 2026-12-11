@@ -185,6 +185,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "warn_hr": True,
     "warn_checkin": False,
     "rich_text": True,
+    # 粘贴导入的暂存字段。导入成功后会被清空（写回配置），
+    # 所以默认值必须是空字符串，否则每次加载都会试着导一遍。
+    "import_rules": "",
 }
 
 
@@ -670,6 +673,36 @@ def build_form() -> List[dict]:
                 _switch("rich_text", "使用富文本通知",
                         "部分渠道（如邮件、企业微信）支持排版更好的格式", md=4),
             ),
+
+            # ---- 规则录入 ----
+            #
+            # 这里为什么是「粘贴 + 保存」而不是一个导入按钮：
+            #
+            # 配置页的 ``onxxx`` 事件只接受一段 JS 函数字符串（见
+            # ``src/components/render/FormRender.vue`` 的 ``parseProps``），
+            # 不认 ``{api, method}`` 那种写法——那是详情页
+            # ``PageRender.vue`` 的 ``commonAction`` 才有的东西。而且
+            # ``PluginConfigDialog.vue`` 只把 ``:api`` 传给 Vue 联邦组件，
+            # 配置页拿不到 API 客户端，发不出请求。
+            #
+            # 配置页唯一的请求路径就是底部「保存」
+            # （``api.put('plugin/{id}')`` → 宿主 ``initialize`` → ``init_plugin``）。
+            # 所以这里做成「保存即导入」，导入成功后把内容清空写回，
+            # 避免每次加载都重导一遍。
+            _section("录入规则", spaced=True),
+            _row(_col([{
+                "component": "VTextarea",
+                "props": {
+                    "model": "import_rules",
+                    "label": "粘贴规则包",
+                    "rows": 6,
+                    "placeholder": '{\n  "example.org": {"name": "示例站", "hr_seed_hours": 72, "hr_deadline_days": 14}\n}',
+                    "hint": "粘贴后点下方「保存」即导入，导入成功会自动清空这里。"
+                            "支持本站「导出规则库」的格式，也支持他人手写的「域名: 规则」片段。",
+                    "persistent-hint": True,
+                    "clearable": True,
+                },
+            }], cols=12)),
 
             # ---- 数据来源说明 ----
             _row(_col([{
@@ -1304,6 +1337,7 @@ def build_page(
     views: Optional[List[SiteView]] = None,
     plugin_id: str = DEFAULT_PLUGIN_ID,
     errors: Optional[List[str]] = None,
+    notice: Optional[str] = None,
 ) -> List[dict]:
     """
     构建详情页。
@@ -1313,6 +1347,8 @@ def build_page(
     :param views: 站点视图
     :param plugin_id: 运行实例 ID
     :param errors: 采集过程中的错误
+    :param notice: 一次性操作结果（如配置页粘贴导入的结果）。
+        只在这一轮显示，不落盘——导入成功的那种是好消息，没必要长期留在首屏。
     :return: 页面组件列表
     """
     all_views = views or (report.views if report else [])
@@ -1339,6 +1375,23 @@ def build_page(
             "props": {
                 "type": "warning", "variant": "tonal", "density": "compact",
                 "text": "部分数据读取失败：" + "；".join(errors[:3]),
+            },
+        })
+
+    # ---- 一次性操作结果（粘贴导入） ----
+    #
+    # 放在错误之后、风险之前：它是「你刚才那个动作的结果」，比风险清单更即时。
+    # 用 success 还是 warning 由结果本身决定——导入成功不该伪装成警告，
+    # 失败也不该混在一堆绿条里被划过去。
+    if notice:
+        failed = "失败" in notice or "没有导入" in notice or "解析失败" in notice
+        root.append({
+            "component": "VAlert",
+            "props": {
+                "type": "warning" if failed else "success",
+                "variant": "tonal",
+                "density": "compact",
+                "text": notice,
             },
         })
 
@@ -1380,7 +1433,8 @@ def build_page(
         root.append({
             "component": "VAlert",
             "props": {"type": "info", "variant": "tonal", "density": "compact",
-                      "text": "规则库为空。先在 MoviePilot 添加站点，或点下方「录入规则」。"},
+                      "text": "规则库为空。先在 MoviePilot 添加站点，"
+                              "再到插件设置页的「录入规则」粘贴规则包并保存。"},
         })
     for title, color, hint, items in groups:
         root.append(_site_group_head(title, len(items), color, hint))

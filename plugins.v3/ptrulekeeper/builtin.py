@@ -265,18 +265,24 @@ BUILTIN_RULES: List[SiteRule] = [
     _rule(
         domain="pt.btschool.club",
         name="学校",
+        # 空着而不是填一个数字：社区流传的版本互相矛盾（见 special_note），
+        # 两条都来自二手转述、都没有一手出处。填任一个都会让用户以为
+        # 「插件已经查清了」——而它其实只是选了一个说法。
+        # 按「不确定就不猜」的原则留在 None，让页面继续提示待补充。
         hr_mode=None,
         login_policy=LoginPolicy.UNKNOWN,
         brush_allowed=None,
         box_allowed=None,
         coalition_risk=False,
         special_note=(
-            "有 H&R（社区工具通常配置为「至少做种 24 小时或分享率达 1.2」），但官方条文未在"
-            "公开页面稳定给出，建议以站点规则页为准。"
+            "有 H&R，但**具体要求存在两种说法，且互相冲突**："
+            "一种说「做种 24 小时或分享率 1.2」，另一种说「做种 20 小时或分享率 1.0」。"
+            "两者都没有一手出处，本插件不替站点选一个。"
+            "请自行核对站点规则页后，用配置页的「录入规则」覆盖这条。"
         ),
         confidence=Confidence.UNVERIFIED,
-        rule_text="BTSCHOOL 开启的 HR 规则是要不上传20小时，要不做种率达到1.0。（社区整理，未核对官方原文）",
-        source_url="https://www.taterli.com/?p=7785/",
+        rule_text="",
+        source_url="",
     ),
     # ---------------------------------------------------------------- TTG
     _rule(

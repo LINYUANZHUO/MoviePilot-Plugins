@@ -180,7 +180,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.19"
+    plugin_version = "0.0.20"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -196,6 +196,14 @@ class PTRuleKeeper(_PluginBase):
         self._views: List[SiteView] = []
         self._errors: List[str] = []
         self._rules_store: Optional[RuleStore] = None
+        # 最近一次粘贴导入的结果，显示在详情页顶部。None 表示这次没有导入动作。
+        #
+        # 成功与失败分开存，因为它们的生命周期不同：
+        # - 成功是「做完了」——一次性回执，渲染一次就该消失。否则用户点个
+        #   刷新、切个标签页回来，那句「已导入 2 条」还在，会被当成当前状态。
+        # - 失败是「还没做完」——用户可能去查格式了，回来还得看到错在哪。
+        self._pasted_notice: Optional[str] = None
+        self._pasted_failure: Optional[str] = None
 
     # ------------------------------------------------------------------ 生命周期
 
@@ -217,6 +225,10 @@ class PTRuleKeeper(_PluginBase):
             getter=lambda key: self.get_data(key),
             setter=lambda key, value: self.save_data(key, value),
         )
+
+        # 配置页粘进来的规则包。必须早于 _refresh：导入的规则要参与本次检查，
+        # 否则用户保存完看到的还是旧数据。
+        self._consume_pasted_rules()
 
         # 注册给智能助手工具
         set_rule_provider(self._agent_snapshot)
@@ -299,6 +311,104 @@ class PTRuleKeeper(_PluginBase):
         """
         return build_form(), self._current_config()
 
+    # ------------------------------------------------------------------ 粘贴导入
+
+    def _consume_pasted_rules(self) -> None:
+        """
+        处理配置页粘贴进来的规则包（「保存即导入」）。
+
+        ## 为什么挂在 init_plugin 上
+
+        配置页的 ``onxxx`` 只接受 JS 函数字符串，也拿不到 API 客户端
+        （见 ``FormRender.vue`` / ``PluginConfigDialog.vue``），
+        所以配置页发不出请求，唯一的触发路径是底部「保存」：
+        ``api.put`` → 宿主 ``PluginConfigCommand.update()`` → ``initialize``
+        → 本方法。
+
+        ## 为什么成功后必须清空
+
+        ``init_plugin`` 每次插件加载都会跑。不清空的话：
+        改个 cron 保存一次 → 重导一次；重启 MoviePilot → 再导一次。
+        导入是整库覆盖写，重复执行会把用户导入后手工改过的条目打回原样。
+
+        ## 为什么失败时不能清空
+
+        清空是为了防重复；导入根本没成功时清空，等于让用户重打一遍。
+        所以只有在**确实写进了规则**之后才清空配置字段。
+        """
+        raw = (self._config or {}).get("import_rules")
+        if not isinstance(raw, str) or not raw.strip():
+            return
+
+        if self._rules_store is None:
+            return
+
+        try:
+            incoming, problems = import_bundle(raw)
+        except Exception as err:  # noqa: BLE001 - 粘贴内容千奇百怪，不能让加载失败
+            logger.error(f"PT 规则助手：解析粘贴的规则包失败：{type(err).__name__}: {err}")
+            self._pasted_failure = f"粘贴的规则包解析失败：{err}"
+            return
+
+        if not incoming:
+            # 没解析出任何规则：保留内容让用户改，并把原因留在页面上
+            reason = problems[0] if problems else "没有可用的规则"
+            self._pasted_failure = f"粘贴的规则包没有导入：{reason}"
+            logger.warning(f"PT 规则助手：粘贴导入失败：{reason}")
+            return
+
+        existing, warnings = self._user_rules()
+        added = updated = 0
+        for domain, rule in incoming.items():
+            if domain in existing:
+                updated += 1
+            else:
+                added += 1
+            existing[domain] = rule
+
+        try:
+            self._rules_store.save_rules(existing)
+        except Exception as err:  # noqa: BLE001
+            logger.error(f"PT 规则助手：保存粘贴导入的规则失败：{err}")
+            self._pasted_failure = f"粘贴导入保存失败：{err}"
+            return
+
+        self._pasted_notice = (
+            f"已导入 {added} 条新规则"
+            + (f"、覆盖 {updated} 条" if updated else "")
+            + "。导入的规则标为「未核对」，请对照站点原文确认。"
+        )
+        logger.info(f"PT 规则助手：粘贴导入成功，新增 {added}，更新 {updated}")
+
+        # 内容已消费，清空并写回，避免下次加载重复导入
+        self._config["import_rules"] = ""
+        try:
+            if self.update_config(dict(self._config)) is False:
+                logger.warning("PT 规则助手：清空粘贴内容写回配置失败，下次加载可能重复导入")
+        except Exception as err:  # noqa: BLE001
+            logger.warning(f"PT 规则助手：清空粘贴内容写回配置异常：{err}")
+
+    def _take_success_notice(self) -> Optional[str]:
+        """
+        取出要显示在页面顶部的一次性提示，并清掉成功回执。
+
+        ## 为什么成功回执只出现一次
+
+        ``get_page()`` 不是「用户打开了页面」这一个事件——宿主每次
+        ``GET /page`` 都调它：用户点刷新、切换标签页、宿主自己的轮询
+        都会触发。若把「已导入 2 条」一直挂在实例上，它会留在首屏直到
+        重启 MoviePilot，一周后看到还以为刚导的。
+
+        它是动作回执，不是状态。**失败提示相反**：那是「这件事还没做完」，
+        用户可能在别的窗口查格式，回来还得看到错在哪，所以不清。
+
+        清空放在读取的同时（take 而不是 get），避免调用方多写一行就忘了清——
+        这类「读一次就该消失」的状态，最容易被后来的人在别处又加一次读取。
+        """
+        notice = self._pasted_notice
+        self._pasted_notice = None
+        return notice or self._pasted_failure
+
     def get_page(self) -> List[dict]:
         """
         返回详情页 JSON。
@@ -311,12 +421,14 @@ class PTRuleKeeper(_PluginBase):
         页面上的所有数字都必须来自本次构建时的快照。
         """
         try:
+            notice = self._take_success_notice()
             return build_page(
                 self._report,
                 self._current_stats(),
                 self._views,
                 plugin_id=self.__class__.__name__,
                 errors=self._errors,
+                notice=notice,
             )
         except Exception as err:  # noqa: BLE001 - 页面渲染异常也要给出可读页面
             logger.error(f"PT 规则助手：渲染页面失败：{type(err).__name__}: {err}")

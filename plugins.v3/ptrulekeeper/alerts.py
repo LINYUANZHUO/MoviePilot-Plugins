@@ -415,7 +415,7 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
                     "这个站在 MoviePilot 里已配置，但本插件没有它的规则资料。"
                     "不代表它没有 H&R——只是不知道。"
                 ),
-                suggestion="点「录入规则」补上 H&R、保种与登录要求，或从规则包导入。",
+                suggestion="到插件设置页的「录入规则」粘贴它的规则包并保存，即可补上 H&R、保种与登录要求。",
                 dedupe_key=f"norule:{view.domain}",
             ))
         return risks
@@ -429,7 +429,8 @@ def check_rule_risk(view: SiteView) -> List[Risk]:
             site_name=view.display_name(),
             title=f"{view.display_name()} 规则缺 {len(missing)} 项",
             detail="缺：" + "、".join(missing),
-            suggestion="对照站点规则页补齐；不确认的项宁可留空，不要猜。",
+            suggestion="对照站点规则页补齐，再在插件设置页的「录入规则」粘贴保存；"
+                       "不确认的项宁可留空，不要猜。",
             dedupe_key=f"incomplete:{view.domain}:{len(missing)}",
         ))
 
@@ -646,7 +647,8 @@ def summarize(views: List[SiteView], risks: List[Risk]) -> str:
     本来就是不完整的，给结论会让人误以为已经查清了。
     """
     if not views:
-        return "规则库里还没有站点。先在 MoviePilot 里添加站点，或手动录入规则。"
+        return ("规则库里还没有站点。先在 MoviePilot 里添加站点，"
+                "再到插件设置页的「录入规则」粘贴规则包并保存。")
 
     critical = sum(1 for r in risks if r.level is RiskLevel.CRITICAL)
     warning = sum(1 for r in risks if r.level is RiskLevel.WARNING)

@@ -222,6 +222,100 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.20 规则从哪来：设置页粘贴，保存即导入
+
+改版原因：0.0.19 之前，规则只有两条路进得来——内置预置，或者「导出/导入规则库」
+按钮。内置预置覆盖不到的站点，用户没有地方把规则**填进去**，页面只会说「缺档案」。
+补的这条路径，是我们唯一能提供的一条。
+
+#### 为什么不是「配置页放一个导入按钮」
+
+第一版方案是「粘贴框旁边配一个走 `/import` 的按钮」。写完才发现**配置页根本发不出
+HTTP 请求**，原因在宿主前端源码里写得很清楚：
+
+- `PageRender.vue`（**详情页**）走 `commonAction(attr['api'], attr['method'],
+  attr['params'])`，认 `{api, method}` 这种声明式调用。
+- `FormRender.vue`（**配置页**）对 `key.startsWith('on')` 只做一件事：
+  `new Function('model', 'event', ...)` —— 它期待的是**一段 JS 函数字符串**，
+  不认 `{api, method}`。
+- 而 `PluginConfigDialog.vue` 只把 `:api` 传给 Vue 联邦组件
+  `:is="dynamicComponent"`，**不传给 `FormRender`**。所以哪怕把事件写成字符串，
+  配置页也拿不到 API 客户端。
+
+结论：配置页到后端的**唯一**通道是 `api.put('plugin/{id}')` → 宿主
+`PluginConfigCommand.update()` → `_initialize()` → `init_plugin(config)`。
+所以「保存即导入」不是偷懒，是这条路只有这一个出口。
+
+#### 重复导入怎么防
+
+`init_plugin` **每次插件加载都会跑**（不只保存时）。若粘贴框内容留着不动，每次
+重启都会重导一遍。做法是「消费即清空」：成功导入后立刻把配置里的 `import_rules`
+置空并 `update_config` 写回。失败分支**保留内容**，让人能改完重试，而不是重新粘贴。
+
+守据是 `test_second_init_does_not_reexport`：连续两次 `init_plugin`，第二次不得再
+写库。变异验证时注释掉清空逻辑，它和 `test_paste_import_clears_field` 会精确失败
+（2 failed, 7 passed）。
+
+`init_plugin` 里这次调用的位置也有讲究：必须早于 `_refresh`，否则页面拿到的还是
+导入前的快照。
+
+#### 成功后那句「已导入 N 条」，只该出现一次
+
+写完之后自查发现的问题：提示挂在实例属性上，而 `get_page()` **不是**「用户打开了
+页面」这一个事件——宿主每次 `GET /page` 都调它（点刷新、切标签页、自己的轮询）。
+于是那句回执会留在首屏，直到重启 MoviePilot。
+
+拆成两个字段，因为两种提示的生命周期本来就不一样：
+
+- **成功是「做完了」**——动作回执，渲染一次就该消失。
+- **失败是「还没做完」**——用户可能去别的窗口查格式，回来还得看到错在哪。
+
+`_take_success_notice()` 做的是 take 不是 get：读取的同时清空，避免以后有人在别处
+又加一次读取就绕过了清空。
+
+守据是 `test_import_notice_shows_once` 与 `test_failure_notice_lasts_until_resolved`
+两条相反方向的用例。变异验证时去掉 `self._pasted_notice = None`，前者精确失败
+（1 failed, 10 passed）。
+
+#### 一个把「一遍」量成「两遍」的测试辅助函数
+
+第一版 `test_import_notice_shows_once` 失败时，报错信息里那句话出现了**两次**，我
+一度以为页面把回执渲染了两遍。实际是收集文案的函数写错了：它既取了
+`props["text"]`，又把 `props` 当作子节点递归了一遍，同一条文本被收两遍。
+
+这类错误不影响「包含关系」断言（所以旧的 `test_page_points_to_config_page_not_missing_button`
+一直没暴露），但会让「出现几次」这种断言彻底失去意义。现在统一只沿 `content` 递归，
+并在 docstring 里写明为什么不扫 `node.values()`。
+
+#### 「学校」站两条 H&R 说法，选择不替它选
+
+内置预置里 `pt.btschool.club` 原有的说明自相矛盾：`special_note` 说「24 小时或
+分享率 1.2」，`rule_text` 说「上传 20 小时或分享率 1.0」。两处都是二手转述、都没有
+一手出处，**其中一处还把「做种」写成了「上传」**——H&R 考核的是做种时长，写成上传
+会让用户对着错误的指标去凑。
+
+处理办法是把 `hr_seed_hours` 留空、`rule_text` 清空，只留一条说明讲清「存在两种
+说法，请自行核对」。填任一个数字都会让用户以为插件已经查清了。
+
+三条守据（`tests/v3/ptrulekeeper/test_builtin_quality.py`）：
+
+1. `test_no_conflicting_hr_numbers_between_note_and_text` —— 两个字段里的时长数字
+   不得互斥。
+2. `test_hr_hours_not_described_as_upload_hours` —— 正则
+   `上传\s*\d+\s*(?:个)?小时` 命中即失败。变异验证时把旧文案塞回去，它精确抓出
+   `'上传20小时'`（1 failed, 2 passed）。
+3. `test_btschool_stays_unresolved_rather_than_guessed` —— 钉住「不猜」这个决定，
+   防止以后有人「好心」补一个数字。
+
+#### 文案跟着行为改了三处
+
+`alerts.py` 里原本指向「详情页的操作按钮」，而那个按钮从来不存在（详情页只导出，
+不导入）。三处提示统一改成「到插件设置页的『录入规则』粘贴保存」。
+
+其中 `test_page_points_to_config_page_not_missing_button` 一开始写得太粗：断言
+「页面里不出现『录入规则』」，可它现在正是配置页里合法的分区名。改成守真正的缺陷
+——若出现该词，则不得含「点下方」，且必须含「设置页」。
+
 ### 0.0.19 首屏再瘦一轮：折叠态才是真实高度
 
 改版原因：0.0.18 之后 20 个站仍然是 1894px 高，弹窗里要滚两屏多。逐段量下来
