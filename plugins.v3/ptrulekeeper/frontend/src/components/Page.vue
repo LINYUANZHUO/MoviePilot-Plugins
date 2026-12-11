@@ -720,6 +720,18 @@ watch(() => props.pluginId, () => void load())
   margin-bottom: 12px;
   /* 宽度跟着内容，不拉满：拉满会变成一条横幅，像标题栏而不像控件 */
   width: fit-content;
+  /* 轨道高度必须比胶囊高出一圈——否则胶囊底边会被裁掉。
+   *
+   * `.v-tabs` 是 border-box，`height: var(--v-tabs-height)`，padding 从里面扣；
+   * 而 `.v-slide-group__container` 带 `overflow-y: hidden`。density=compact
+   * 给的是 36px，扣掉上下各 4px padding 只剩 28px，胶囊设 32px 就超出 4px，
+   * **底边连同圆角一起被裁**——表现是文字看起来贴着下边缘、胶囊下方是平角，
+   * 上方却空出一截。改了不报错，只有截图能看出来（0.0.28 就是这样）。
+   *
+   * 40 = 32（胶囊高度）+ 4×2（轨道 padding）。**改胶囊高度必须同步改这里**，
+   * 守卫在 tests/v3/ptrulekeeper/test_page_layout.py。
+   */
+  --v-tabs-height: 40px;
   padding: 4px;
   border-radius: 10px;
   background: rgba(var(--v-theme-on-surface), .06);
@@ -733,6 +745,11 @@ watch(() => props.pluginId, () => void load())
   font-size: .82rem;
   font-weight: 600;
   letter-spacing: 0;
+  /* `.v-btn` 自带 `text-indent: 0.0893em`（≈1.2px），用来补偿它自己的
+     letter-spacing。上面已经把 letter-spacing 归零，这个缩进就成了纯偏移：
+     实测左右留白 15.2 : 14.0，文字整体偏右一个像素级。要一起归零，
+     否则「差不多居中」会在每个标签上重复一次。 */
+  text-indent: 0;
   text-transform: none;
   color: rgba(var(--v-theme-on-surface), .7);
 }

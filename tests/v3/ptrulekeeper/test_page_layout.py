@@ -147,6 +147,87 @@ def test_tab_slider_is_hidden():
     )
 
 
+def test_tab_container_is_tall_enough_for_the_pill():
+    """
+    轨道高度必须容得下整颗胶囊，否则胶囊**底边会被裁掉**。
+
+    这是 0.0.28 发出去之后用户才发现的问题（「选项样式有重叠」）。成因完全是
+    隐藏的：
+
+    - ``.v-tabs`` 是 border-box，``height: var(--v-tabs-height)``，padding 从
+      里面扣；``density="compact"`` 给的是 36px。
+    - ``.v-slide-group__container`` 带 ``overflow-y: hidden``。
+    - 我们给胶囊设了 32px，扣掉上下各 4px 的轨道 padding，可用高度只剩 28px。
+
+    于是 **32px 的胶囊放进 28px 的盒子，底边连同圆角被裁掉 4px**。表现不是
+    「高度不对」，而是「文字看起来贴着下边缘、胶囊下方是平角，上方却空出一截
+    」——从截图看像两个字压在了紫色块的下沿上。
+
+    实测数据（改之前）：
+
+    ```
+    tab 项        | h=32.0
+    slide content | h=28.0   ← 差 4px，正好是轨道上下 padding
+    slide container | overflow=auto hidden
+    ```
+
+    判据不能写成「tab 高度 = 32」：那个数一直是对的，错的是容器的可用高度。
+    要落在**两者的大小关系**上——胶囊高度 + 上下 padding ≤ 轨道高度。
+    """
+    source = _page_source()
+    tabs = _rule(source, ".ptrk-tabs")
+    tab = _rule(source, ".ptrk-tabs :deep(.v-tab.v-tab)")
+
+    height_var = re.search(r"--v-tabs-height:\s*(\d+)px", tabs)
+    assert height_var, (
+        ".ptrk-tabs 没有设 --v-tabs-height。Vuetify 的 density=compact 给 36px，"
+        "扣掉轨道 padding 后装不下 32px 的胶囊，底边会被 overflow 裁掉"
+    )
+    tracks = int(height_var.group(1))
+
+    pad_match = re.search(r"(?<![-a-z])padding:\s*([^;]+);", tabs)
+    assert pad_match, ".ptrk-tabs 没有 padding"
+    pads = [p for p in pad_match.group(1).split() if p.endswith("px")]
+    # 单值 padding 是四边同值；两段式是「上下 左右」；四段式取上下
+    if len(pads) == 1:
+        pad_y = float(pads[0][:-2])
+    elif len(pads) == 4:
+        pad_y = float(pads[0][:-2])
+    else:
+        pad_y = float(pads[0][:-2])
+
+    tab_match = re.search(r"height:\s*(\d+)px", tab)
+    assert tab_match, "tab 覆盖里没有 height"
+    pill = int(tab_match.group(1))
+
+    needed = pill + pad_y * 2
+    assert tracks >= needed, (
+        f"轨道高 {tracks}px，但胶囊 {pill}px + 上下 padding {pad_y:g}×2 "
+        f"= {needed:g}px，胶囊底边会被 .v-slide-group__container 的 "
+        f"overflow-y: hidden 裁掉 {needed - tracks:g}px——表现是文字贴着下边缘、"
+        "胶囊下方变成平角。改胶囊高度时这个值要一起改"
+    )
+
+
+def test_tab_text_is_actually_centred():
+    """
+    胶囊里的文字要真的居中，不能只归零 letter-spacing。
+
+    ``.v-btn`` 自带 ``letter-spacing: 0.0893em`` **与** ``text-indent`` 同值
+    （后者是用来补偿前者的）。我们把 letter-spacing 归零之后，那个 indent
+    没人补偿了，就变成纯偏移：实测左右留白 ``15.2 : 14.0``——每个标签都整体
+    偏右一个像素级，而且**不报错、不裁切**，只是看着有点歪。
+
+    所以这两条要成对：letter-spacing 归零时 text-indent 也必须归零。
+    """
+    body = _rule(_page_source(), ".ptrk-tabs :deep(.v-tab.v-tab)")
+    assert re.search(r"letter-spacing:\s*0\s*;", body), "letter-spacing 没有归零"
+    assert re.search(r"text-indent:\s*0\s*;", body), (
+        "letter-spacing 归零了但 text-indent 没归零。.v-btn 的 text-indent "
+        "本来是补偿它的 letter-spacing 的，归零后就成了纯偏移，文字整体偏右"
+    )
+
+
 # ---------------------------------------------------------------- 两种形状
 
 
