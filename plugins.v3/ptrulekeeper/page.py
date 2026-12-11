@@ -191,6 +191,50 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
+# 粘进粘贴框就能用的规则模板。
+#
+# 为什么要有模板：粘贴框的 placeholder 只能显示前两行，而 ``SiteRule`` 有二十多个
+# 字段，用户根本不知道能填什么、哪些是枚举、枚举有哪几个值。结果是要么不敢填，
+# 要么填了非法值（``"hr_mode": "yes"``）被 pydantic 挡掉而看不懂报错。
+#
+# 为什么写在配置页说明里而不是页面上的按钮：配置页发不出请求（见下面
+# ``build_form`` 里「录入规则」分区的注释），没法做「插入模板」这种动作。
+# 唯一能让用户拿到模板的通道是**他手边就能复制的一段文本**。
+#
+# 原则：模板里的每一项都带注释说明「填什么、可不填」，且**只用合法枚举值**。
+# 一个照抄就会报错的模板，比没有模板更糟。
+RULE_TEMPLATE = """{
+  "example.org": {
+    "name": "示例站",
+    "hr_mode": "full",
+    "hr_seed_hours": 72,
+    "hr_deadline_days": 14,
+    "hr_ratio_escape": 1.2,
+    "seed_min_ratio": 1.0,
+    "checkin": "scriptable",
+    "login_policy": "any_visit",
+    "login_ban_days": 90,
+    "brush_allowed": false,
+    "box_allowed": null,
+    "rule_text": "从站点规则页原文摘录，供以后核对",
+    "source_url": "https://example.org/rules.php"
+  }
+}"""
+
+# 每个字段能填什么。
+#
+# 这不是文档，是**校验依据**——模板里的值必须与这里一致，否则照抄模板反而报错。
+# 测试 ``test_rule_template_matches_schema`` 会把它与 ``SiteRule`` 的字段和枚举
+# 逐个比对，任何一边改了而另一边没跟上都会失败。
+RULE_TEMPLATE_HINT = (
+    "hr_mode 填 full（全站）/ partial（部分种子）/ none（无）；"
+    "checkin 填 scriptable（可脚本签到）/ manual（仅手动）/ none；"
+    "login_policy 填 any_visit（任意访问即算活跃）/ auto_not_count（只认手动登录）/ "
+    "none / unknown。布尔项填 true / false。不知道的一律不填或填 null，"
+    "留空比猜一个数字安全。"
+)
+
+
 
 # ---------------------------------------------------------------------- 通用组件
 
@@ -695,13 +739,57 @@ def build_form() -> List[dict]:
                 "props": {
                     "model": "import_rules",
                     "label": "粘贴规则包",
-                    "rows": 6,
-                    "placeholder": '{\n  "example.org": {"name": "示例站", "hr_seed_hours": 72, "hr_deadline_days": 14}\n}',
+                    "rows": 8,
+                    "placeholder": RULE_TEMPLATE,
                     "hint": "粘贴后点下方「保存」即导入，导入成功会自动清空这里。"
                             "支持本站「导出规则库」的格式，也支持他人手写的「域名: 规则」片段。",
                     "persistent-hint": True,
                     "clearable": True,
                 },
+            }], cols=12)),
+            _row(_col([{
+                "component": "VExpansionPanels",
+                # 官方 v3 插件（imdbsource、autosubv2）的写法：面板标题用
+                # ``VExpansionPanelTitle`` 子组件，不是 ``props.title``。
+                # 后者在 JSON 模式下不会报错，只是标题渲染成空——正是那种
+                # 「不报错、界面也不坏，只是没显示」的坑。
+                "props": {"variant": "accordion", "flat": True, "class": "mb-4"},
+                "content": [{
+                    "component": "VExpansionPanel",
+                    "content": [
+                        {
+                            "component": "VExpansionPanelTitle",
+                            "text": "字段怎么填？可复制下面的完整模板",
+                        },
+                        {
+                            "component": "VExpansionPanelText",
+                            "content": [
+                                _muted(RULE_TEMPLATE_HINT),
+                                # 模板单独放一个只读 textarea：用户能全选、一键复制，
+                                # 而写在 Alert 或纯文本里的 JSON 在手机上没法整段选中。
+                                #
+                                # **不能写 model**：``FormRender.parseProps`` 只在遇到
+                                # ``model``/``v-model`` 键时才建立双向绑定。这里一旦绑上
+                                # ``import_rules``，它就会和上面那个输入框共用同一份状态
+                                # ——改一个另一个跟着变，保存时还会把模板当成导入内容。
+                                # 用 ``value`` 直接给字面量即可（模板是多行 JSON，
+                                # 不会命中「值正好是 model 键名」那条替换规则）。
+                                _row(_col([{
+                                    "component": "VTextarea",
+                                    "props": {
+                                        "label": "完整模板（可直接全选复制）",
+                                        "value": RULE_TEMPLATE,
+                                        "rows": 14,
+                                        "readonly": True,
+                                        "persistent-hint": True,
+                                        "hint": "这是字段说明书，不是要保存的内容；"
+                                                "复制后改成你自己的站点再粘到上面那一栏。",
+                                    },
+                                }], cols=12)),
+                            ],
+                        },
+                    ],
+                }],
             }], cols=12)),
 
             # ---- 数据来源说明 ----

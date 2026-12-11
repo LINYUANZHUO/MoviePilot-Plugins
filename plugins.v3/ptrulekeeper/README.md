@@ -222,6 +222,97 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.21 按钮不再一闪而过，规则有模板可抄
+
+两个问题都是「用户提的」，不是我自查出来的。记下根因，因为两次都不是
+「界面没写对」，而是**没有意识到宿主那边的机制是什么**。
+
+#### 一、点按钮闪一下就退出
+
+现象：点「立即检查」，进度框出现又立刻消失，用户既没看到「在跑」，
+也没读到结果。
+
+根因在宿主前端，不在插件：
+
+```js
+// PageRender.vue
+async function commonAction(api_path, method, params = {}) {
+  openProgressDialog()
+  try { await api.post(api_path, params); emit('action') }
+  finally { closeProgressDialog() }
+}
+```
+
+**进度框的存活时间就是请求耗时。** 而弹窗里的文字写死是「正在处理...」，
+`VProgressLinear` 也没有可注入的百分比——也就是说「让用户看到确实在跑」
+唯一的手段就是别让请求太快返回。
+
+本插件三个按钮都不访问站点页面（不抓规则、不爬种子），`_refresh()` 只是读一次
+MP 站点表加内存里的规则字典再算一遍，本地实测几十毫秒。没有下限时，弹窗
+一闪而过——比没有弹窗更糟，因为它看起来像「坏了」。
+
+处理：`_run_with_floor()` 给三个端点的响应垫 1.2 秒下限。
+
+两处容易写错的地方，都写成了用例：
+
+1. **不能用 `sleep(floor)`**。动作本身耗时 0.4 秒时，硬睡 0.2 秒会变成等 0.6 秒，
+   而正确行为是「补足到 0.4 秒」（剩 0 就补 0）。`test_check_does_not_double_wait`
+   量实测耗时，变异成硬 sleep 后精确报出 `0.6007 < 0.55`。
+2. **失败分支与冷却分支也要垫**。`success: False` 在界面上是**完全静默**的
+   （`commonAction` 的 catch 只 `console.error`），若一闪而过，用户看到的和
+   「点了没反应」没有区别。冷却分支是最快的一条路（只算个差值）。
+
+还有一条约束必须钉住：**三个端点必须保持同步 `def`**。`time.sleep` 在同步端点里
+是安全的（FastAPI 丢线程池跑），但改成 `async def` 会卡死整个事件循环——
+表现是「点了按钮，整个 MoviePilot 界面都不动了」，日志里一个字都没有。
+`test_endpoints_stay_synchronous` 用 AST 判函数类型。
+
+顺带记一个测试基础设施问题：下限一旦启用，全套测试从 1.2 秒涨到 15.6 秒
+（每条端点用例白等 1.2 秒）。慢到一定程度人就只跑单个文件，「全量绿」就没人验了。
+所以 `conftest.py` 里 autouse 把它置 0，**需要验这个行为本身的用例自己改回来**。
+里面有个坑：下限不能写成默认参数（定义时就绑定，monkeypatch 改不动），
+必须是模块级变量，函数运行时才读。
+
+#### 二、规则代码没有模板
+
+现象：粘贴框只有一句 placeholder，而 `SiteRule` 有二十多个字段。用户不知道
+能填什么、哪些是枚举、枚举有哪几个值，结果要么不敢填，要么填了 `"hr_mode": "yes"`
+被 pydantic 挡掉，而报错是英文技术描述，根本联想不到「模板里那个值不对」。
+
+处理：加一份可直接照抄的 `RULE_TEMPLATE`，放在「字段怎么填？」折叠面板里。
+
+**为什么不做「插入模板」按钮**：配置页发不出请求（`FormRender.vue` 对 `onxxx`
+只认 JS 函数字符串，`PluginConfigDialog.vue` 又不把 `:api` 传给 `FormRender`），
+所以只能是「用户手边能复制的一段文本」。这一点在 0.0.20 已经踩过一次。
+
+模板必须能**照抄就跑**，所以七条用例守着：
+
+- `test_template_imports_without_problems` —— 原样喂给 `import_bundle`，零 problem。
+- `test_template_fields_exist_on_schema` —— 每个字段都是 `SiteRule` 真有的。
+  拼错字段名在 pydantic 默认配置下会被**静默忽略**：不报错、导入成功、值没了。
+- `test_template_enum_values_are_valid` —— 枚举值合法。
+- `test_template_placeholder_is_template` —— placeholder 与模板是**同一个常量**，
+  不是「内容相似」。分开写必定漂移。
+- `test_readonly_template_has_no_model_binding` —— 只读模板框不能绑 `model`。
+  绑了会和输入框共用同一份状态，改一个另一个跟着变，保存时还会把模板当成导入内容。
+- `test_expansion_panel_uses_title_child_component` —— 标题必须是
+  `VExpansionPanelTitle` 子组件，不是 `props.title`。后者不报错，只是标题空白。
+
+变异验证：把 `hr_seed_hours` 拼成 `hr_seed_hour` → 字段用例精确报出
+`{'hr_seed_hour'}`；把 `hr_mode` 改成 `"yes"` → 导入用例与枚举用例同时失败。
+
+#### 三、预览器自身有两处漏读（本地工具，未入库）
+
+`tests/_preview.py` 被 `.gitignore` 的 `tests/**/_*` 排除，是本地工具。这轮为了
+看配置页效果，发现它两处缺陷，都表现为「看起来像插件写错了」：
+
+1. **没有 `VTextarea` 分支**。两个文本框被当成未映射组件，配置页预览里
+   **完全看不到文本框**——无法判断模板有没有显示出来。
+2. **`VExpansionPanelTitle` 只渲染 `inner`，漏读 `text`**。官方 imdbsource 就是
+   用 `text` 写标题的，于是面板标题渲染成空白。
+
+这两处只修在本机。**下次换机器或清理工作区后会重现**，症状是「改了模板却看不见」。
+
 ### 0.0.20 规则从哪来：设置页粘贴，保存即导入
 
 改版原因：0.0.19 之前，规则只有两条路进得来——内置预置，或者「导出/导入规则库」

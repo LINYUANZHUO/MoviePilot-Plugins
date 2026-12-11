@@ -39,8 +39,9 @@ MoviePilot 生态里已有几个功能相邻的插件，本插件刻意避开重
 
 from __future__ import annotations
 
+import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
@@ -61,6 +62,33 @@ from .storage import RuleStore, export_bundle, import_bundle
 # 定时服务 ID
 SERVICE_CHECK = "check"
 SERVICE_DIGEST = "digest"
+
+# 操作按钮的响应至少停留多久（秒）。
+#
+# 宿主的进度弹窗存活时间**等于请求耗时**：``PageRender.vue`` 里
+# ``openProgressDialog()`` → ``await api.post()`` → ``finally closeProgressDialog()``，
+# 而弹窗里的文字写死是「正在处理...」、``VProgressLinear`` 也没有可注入的百分比。
+# 也就是说「让用户看到确实在跑」唯一的手段是**别让请求太快返回**。
+#
+# 本插件的三个按钮都不访问站点页面（不抓规则、不爬种子），``_refresh()`` 只是
+# 读一次 MP 站点表 + 内存里的规则字典再算一遍，本地实测几十毫秒就结束。
+# 于是弹窗一闪而过：用户只看到界面抖了一下，既不像「在跑」也不像「跑完了」，
+# 还会怀疑按钮是不是坏了——这是 0.0.20 及之前最直接的体验问题。
+#
+# 数值取 1.2 秒：比「眨一下眼」长，能确认弹窗真的出现过；又短到不觉得在等。
+# 不用 mediabutler 的 5 秒——那边等的是真的巡检（读订阅、下载、整理历史），
+# 这边只是从内存里读几十条规则，硬等 5 秒反而显得卡。
+#
+# 写成模块级**变量**而不是常量，是为了让测试能 monkeypatch 成 0
+# （见 ``_run_with_floor`` 的注释：绑定成默认参数就连 monkeypatch 都改不动，
+# 全套测试要白等十几秒）。
+_ACTION_FLOOR_SECONDS = 1.2
+
+# 轮询间隔（秒）。与上面的下限配合使用：先跑完动作，再补足到下限。
+_ACTION_TICK_SECONDS = 0.05
+
+# ``_run_with_floor`` 的返回类型变量
+T = TypeVar("T")
 
 
 # ---------------------------------------------------------------------- API 响应格式
@@ -84,6 +112,53 @@ def _ok(message: str = "", data: Any = None) -> Dict[str, Any]:
 def _fail(message: str = "", data: Any = None) -> Dict[str, Any]:
     """构造失败响应信封。"""
     return {"success": False, "message": message, "data": data}
+
+
+def _run_with_floor(action: Callable[[], T], floor: Optional[float] = None) -> T:
+    """
+    执行动作，并保证从开始到返回至少过了 ``floor`` 秒。
+
+    ## 为什么需要这个
+
+    宿主进度弹窗的存活时间就是请求耗时（见 ``_MIN_ACTION_SECONDS`` 的注释）。
+    本插件最慢的动作也就几十毫秒，弹窗一闪而过，用户既看不到「在跑」，
+    也来不及看到结果——所以给每个操作按钮垫一个下限。
+
+    ## 为什么不是 ``time.sleep(floor)``
+
+    那样会在动作本身已经跑够时长时**再**多等一个 floor。正确做法是：
+    先跑动作，再看还剩多少时间要补。动作慢的时候补 0。
+
+    ## 为什么不用 ``join(timeout=floor)`` 那套
+
+    mediabutler 那边要后台线程是因为巡检含 AI 调用（可能几十秒），不能阻塞请求。
+    这里三者都是同步的本地计算，直接阻塞即可；``time.sleep`` 放在同步回调里是安全的
+    （FastAPI 把同步端点丢线程池跑）。**但如果哪天有人把 ``api_check`` 改成
+    ``async def``，这里的 sleep 会卡死整个事件循环**——所以测试要钉住「同步」这件事。
+
+    ## 测试里怎么关
+
+    ``floor=None`` 时读模块级 ``_ACTION_FLOOR_SECONDS``，测试用 monkeypatch 把它
+    置 0。若直接读默认参数（在函数定义时就绑定），monkeypatch 改不动它——
+    于是整个测试套件每条端点用例都白等 1.2 秒，总时长从 1 秒涨到 15 秒。
+    这不是「慢一点无所谓」：慢到一定程度，人就懒得跑全量了。
+
+    :param action: 要执行的动作
+    :param floor: 最短停留秒数；None 表示读模块级配置
+    :return: action 的返回值
+    """
+    limit = _ACTION_FLOOR_SECONDS if floor is None else floor
+    started = time.monotonic()
+    result = action()
+    if limit <= 0:
+        return result
+    remaining = limit - (time.monotonic() - started)
+    if remaining > 0:
+        # 分片 sleep：整段 sleep 期间无法响应取消信号，分片让长下限也保持可中断
+        while remaining > 0:
+            time.sleep(min(_ACTION_TICK_SECONDS, remaining))
+            remaining = limit - (time.monotonic() - started)
+    return result
 
 # 通知去重状态里保留多少天。太短会导致重复提醒，太长会让状态文件膨胀。
 DEDUPE_KEEP_DAYS = 30
@@ -180,7 +255,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.20"
+    plugin_version = "0.0.21"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -558,27 +633,40 @@ class PTRuleKeeper(_PluginBase):
         ]
 
     def api_check(self) -> Dict[str, Any]:
-        """立即检查并返回摘要文本。"""
-        try:
-            report = self._refresh()
-        except Exception as err:  # noqa: BLE001
-            logger.error(f"PT 规则助手：检查失败：{type(err).__name__}: {err}")
-            return _fail(f"检查失败：{err}")
+        """
+        立即检查并返回摘要文本。
 
-        critical = report.critical_count()
-        warning = report.warning_count()
-        if critical:
-            message = f"检查完成：{critical} 项需要立即处理"
-        elif warning:
-            message = f"检查完成：{warning} 项需要留意"
-        else:
-            message = "检查完成：没有需要处理的问题"
-        return _ok(message, {
-            "summary": render_reply_card(report),
-            "critical": critical,
-            "warning": warning,
-            "generated_at": report.generated_at,
-        })
+        **必须是同步 def**：``time.sleep`` 在这里是安全的，因为 FastAPI 把同步端点
+        丢进线程池；改成 ``async def`` 会让等待卡死整个事件循环。
+
+        逻辑写成内部闭包而不是单独的 ``_check_inner`` 方法：现有单测用
+        ``PTRuleKeeper.api_check(替身对象)`` 的非绑定方式调用，替身是
+        ``SimpleNamespace``，只实现 ``_refresh`` 这些它真正需要的属性。多拆一个
+        方法出来，会让「返回值形状」这类测试无谓地依赖替身的完整度。
+        """
+        def _do() -> Dict[str, Any]:
+            try:
+                report = self._refresh()
+            except Exception as err:  # noqa: BLE001
+                logger.error(f"PT 规则助手：检查失败：{type(err).__name__}: {err}")
+                return _fail(f"检查失败：{err}")
+
+            critical = report.critical_count()
+            warning = report.warning_count()
+            if critical:
+                message = f"检查完成：{critical} 项需要立即处理"
+            elif warning:
+                message = f"检查完成：{warning} 项需要留意"
+            else:
+                message = "检查完成：没有需要处理的问题"
+            return _ok(message, {
+                "summary": render_reply_card(report),
+                "critical": critical,
+                "warning": warning,
+                "generated_at": report.generated_at,
+            })
+
+        return _run_with_floor(_do)
 
     def api_digest(self) -> Dict[str, Any]:
         """
@@ -586,19 +674,27 @@ class PTRuleKeeper(_PluginBase):
 
         冷却期内返回的提示必须写清「刚才已经发过、不是配置问题」——否则用户看到
         失败提示会去翻配置，而实际上什么都没坏。
-        """
-        remaining = self._digest_cooldown_remaining()
-        if remaining > 0:
-            return _ok(
-                f"刚刚已发送过摘要，请 {remaining:.0f} 秒后再试。"
-                "这是防止连点重复推送，不是故障。",
-                {"skipped": True, "cooldown_remaining": round(remaining, 1)},
-            )
 
-        sent = self.send_digest()
-        if sent:
-            return _ok("摘要已发送", {"skipped": False})
-        return _fail("摘要未发送：插件未启用或通知未开启")
+        **冷却分支同样受停留下限约束**：它是最快的一条路径（不发送任何东西，
+        只算一个差值），如果没有下限，用户连点两下会看到弹窗一闪、什么提示都没读到。
+        失败分支同理——``success: False`` 在界面上是静默的（``commonAction`` 的
+        catch 只 ``console.error``），不给足停留时间等于什么都没发生。
+        """
+        def _do() -> Dict[str, Any]:
+            remaining = self._digest_cooldown_remaining()
+            if remaining > 0:
+                return _ok(
+                    f"刚刚已发送过摘要，请 {remaining:.0f} 秒后再试。"
+                    "这是防止连点重复推送，不是故障。",
+                    {"skipped": True, "cooldown_remaining": round(remaining, 1)},
+                )
+
+            sent = self.send_digest()
+            if sent:
+                return _ok("摘要已发送", {"skipped": False})
+            return _fail("摘要未发送：插件未启用或通知未开启")
+
+        return _run_with_floor(_do)
 
     def api_export(self) -> Dict[str, Any]:
         """
@@ -612,29 +708,35 @@ class PTRuleKeeper(_PluginBase):
         - 有内置预置但没录入：告诉他预置随插件分发、要导出得先录入自己的
         - 连预置都没有（规则库空）：那是真的没数据，指向添加站点
         """
-        rules, warnings = self._user_rules()
-        if not rules:
-            stats = self._current_stats()
-            total = stats.get("total", 0)
-            builtin = stats.get("by_source", {}).get("builtin", 0) if isinstance(
-                stats.get("by_source"), dict
-            ) else 0
-            if total or builtin:
+        def _do() -> Dict[str, Any]:
+            rules, warnings = self._user_rules()
+            if not rules:
+                stats = self._current_stats()
+                total = stats.get("total", 0)
+                builtin = stats.get("by_source", {}).get("builtin", 0) if isinstance(
+                    stats.get("by_source"), dict
+                ) else 0
+                if total or builtin:
+                    return _fail(
+                        f"没有需要导出的规则：库里这 {total or builtin} 条全是内置预置，"
+                        "它们随插件一起分发，导出等于把同一份数据再发一遍。"
+                        "等你录入或导入了自己的规则，这里才有内容可导。"
+                    )
                 return _fail(
-                    f"没有需要导出的规则：库里这 {total or builtin} 条全是内置预置，"
-                    "它们随插件一起分发，导出等于把同一份数据再发一遍。"
-                    "等你录入或导入了自己的规则，这里才有内容可导。"
+                    "规则库还是空的：先在 MoviePilot 里添加站点，"
+                    "或导入一份规则包，之后才能导出。"
                 )
-            return _fail(
-                "规则库还是空的：先在 MoviePilot 里添加站点，"
-                "或导入一份规则包，之后才能导出。"
+            text = export_bundle(
+                rules,
+                {"data_version": self._current_stats().get("data_version", "")},
             )
-        text = export_bundle(rules, {"data_version": self._current_stats().get("data_version", "")})
-        return _ok(f"已导出 {len(rules)} 条规则", {
-            "count": len(rules),
-            "content": text,
-            "warnings": warnings,
-        })
+            return _ok(f"已导出 {len(rules)} 条规则", {
+                "count": len(rules),
+                "content": text,
+                "warnings": warnings,
+            })
+
+        return _run_with_floor(_do)
 
     def api_import(self, content: str = "", overwrite: bool = True) -> Dict[str, Any]:
         """
