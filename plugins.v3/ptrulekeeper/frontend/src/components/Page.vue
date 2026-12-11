@@ -293,12 +293,12 @@ watch(() => props.pluginId, () => void load())
 
         <!-- 三个 tab。这是整个迁移的目的：内容区真的跟着切换 -->
         <v-tabs v-model="tab" density="compact" class="ptrk-tabs">
-          <v-tab value="overview">概览</v-tab>
-          <v-tab value="risks">
+          <v-tab value="overview" class="ptrk-tab">概览</v-tab>
+          <v-tab value="risks" class="ptrk-tab">
             待处理
             <span v-if="risks.length" class="ptrk-tab-count">{{ risks.length }}</span>
           </v-tab>
-          <v-tab value="sites">
+          <v-tab value="sites" class="ptrk-tab">
             站点
             <span class="ptrk-tab-count">{{ sites.length }}</span>
           </v-tab>
@@ -307,9 +307,16 @@ watch(() => props.pluginId, () => void load())
         <v-tabs-window v-model="tab">
           <!-- ============ 概览 ============ -->
           <v-tabs-window-item value="overview">
-            <!-- 账号存量四格。四格全无数据时整块不出：
+            <!-- 账号存量。四格全无数据时整块不出：
                  四个「—」只是把「没采到数据」排成四个方块，
-                 用户还得自己推出结论 -->
+                 用户还得自己推出结论
+
+                 **刻意不用 .ptrk-cell 那套卡片**（有边框 + 彩色左边条）：
+                 那一套是「待办事项」的形状，而这里是「已采到的存量」——
+                 只读、不可点、没有下一步动作。用同一种外形会让扫视分不清
+                 「哪些是要我处理的」，而且会和上面的三个标签抢注意力
+                 （0.0.27 第一版就是这个毛病：四张带彩条的卡片比标签显眼，
+                 用户压根没注意到上面还有导航）。 -->
             <section v-if="account.available" class="ptrk-section">
               <div class="ptrk-section__head">
                 <h3 class="ptrk-section__title">账号存量</h3>
@@ -317,16 +324,15 @@ watch(() => props.pluginId, () => void load())
                   来自 MoviePilot 已采集的 {{ account.in_mp }} 个站，括号里是这一项有数据的站数
                 </p>
               </div>
-              <div class="ptrk-grid">
+              <div class="ptrk-figures">
                 <div
                   v-for="cell in account.cells"
                   :key="cell.key"
-                  class="ptrk-cell"
-                  :class="`ptrk-cell--${cell.color}`"
+                  class="ptrk-figure"
                 >
-                  <div class="ptrk-cell__value">{{ cell.value }}</div>
-                  <div class="ptrk-cell__title">{{ cell.title }}</div>
-                  <div class="ptrk-cell__note">{{ cell.note }}</div>
+                  <div class="ptrk-figure__value">{{ cell.value }}</div>
+                  <div class="ptrk-figure__title">{{ cell.title }}</div>
+                  <div class="ptrk-figure__note">{{ cell.note }}</div>
                 </div>
               </div>
             </section>
@@ -456,10 +462,13 @@ watch(() => props.pluginId, () => void load())
                     @click="openSite = openSite === site.domain ? null : site.domain"
                   >
                     <span class="ptrk-site__name">{{ site.name }}</span>
-                    <span
-                      v-if="site.domain !== site.name"
-                      class="ptrk-site__domain"
-                    >{{ site.domain }}</span>
+                    <!-- 域名槽位**始终占位**（没有域名时留空）：
+                         这一行是固定四列的网格，少一个子元素会让后面三列的
+                         起点整体左移，于是每行的「H&R」都从不同的 x 开始，
+                         整片清单看起来像没对齐的表格 -->
+                    <span class="ptrk-site__domain">{{
+                      site.domain !== site.name ? site.domain : ''
+                    }}</span>
 
                     <!-- 三条硬要求。missing 的淡化成「未查到」——
                          缺资料不是缺格子，而是缺那句解释 -->
@@ -550,7 +559,10 @@ watch(() => props.pluginId, () => void load())
   /* 根节点是宿主的 flex item，不给 width 会塌陷（0.0.7 空态塌成 471px）。
      这不是防御性写法，是必须的。 */
   width: 100%;
-  padding: 4px 2px 16px;
+  /* 左右 18px 是给内容与弹窗边框之间的呼吸位。宿主弹窗自己**没有**内边距，
+     原来的 2px 让数字条的边框几乎贴着弹窗边缘，看起来像被裁掉了。
+     上下留得比左右小：上方已经紧接标题栏，下方要接下一个区块。 */
+  padding: 10px 18px 22px;
   /* 只读宿主主题变量，不自建色值：自写的 tokens 不跟随明暗，
      0.0.7 的说明文字对比度只有 3.06:1。 */
   color: rgb(var(--v-theme-on-surface));
@@ -687,16 +699,65 @@ watch(() => props.pluginId, () => void load())
 }
 
 /* ---- tab ---- */
+/**
+ * 三个分区入口必须**一眼看出是「换页的控件」**，不能被下面的内容压过去。
+ *
+ * 0.0.27 第一版只留了 Vuetify 默认样式（一行文字 + 2px 下划线），之后的实测：
+ * 上面是数字条，下面是四张「白底 + 边框 + 彩色左边条」的格子，三个标签夹在
+ * 中间既没有底色也没有形状，扫视时最先跳出来的是那些卡片，**标签本身被跳过**
+ * ——用户的原话是「第一眼看到的是下面的卡片样式」。
+ *
+ * 只给选中项加一层淡底也**不够**（试过）：剩下两个仍是纯文字，整组看起来
+ * 还是「一段说明文字里的几个词」。判据不是「选中项有没有颜色」，而是
+ * **整组是不是一个独立的控件**——所以做成分段控件：一条浅底轨道 + 胶囊，
+ * 选中的那颗填实色。
+ *
+ * `.v-tab.v-tab` 是刻意重复的：Vuetify 自己的 `.v-tab.v-tab.v-btn` 是三段
+ * 类名（含 `border-radius: 0`），单写 `.v-tab` 压不过它，改了不生效也不报错。
+ */
 .ptrk-tabs {
-  margin-top: 12px;
+  margin-top: 18px;
+  margin-bottom: 12px;
+  /* 宽度跟着内容，不拉满：拉满会变成一条横幅，像标题栏而不像控件 */
+  width: fit-content;
+  padding: 4px;
+  border-radius: 10px;
+  background: rgba(var(--v-theme-on-surface), .06);
+}
+.ptrk-tabs :deep(.v-tab.v-tab) {
+  min-width: auto;
+  height: 32px;
+  margin: 0;
+  padding: 0 14px;
+  border-radius: 7px;
+  font-size: .82rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+  color: rgba(var(--v-theme-on-surface), .7);
+}
+/* 选中态靠**填实色 + 反白字**：淡底在浅色主题下几乎看不出，
+   而这里需要与下面卡片的「白底 + 彩条」形成完全不同的形状 */
+.ptrk-tabs :deep(.v-tab--selected.v-tab) {
+  color: rgb(var(--v-theme-on-primary));
+  background: rgb(var(--v-theme-primary));
+}
+/* 默认的 2px 下划线在胶囊里会横穿圆角，且与填色重复 */
+.ptrk-tabs :deep(.v-tab__slider) {
+  opacity: 0;
 }
 .ptrk-tab-count {
-  margin-left: 5px;
-  padding: 0 5px;
-  border-radius: 7px;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
   font-size: .66rem;
   font-variant-numeric: tabular-nums;
-  background: rgba(var(--v-theme-on-surface), .1);
+  /* 未选中时是「标签的一部分」，选中后要能在实色底上读出来 */
+  background: rgba(var(--v-theme-on-surface), .12);
+}
+.ptrk-tabs :deep(.v-tab--selected .ptrk-tab-count) {
+  color: rgb(var(--v-theme-primary));
+  background: rgb(var(--v-theme-on-primary));
 }
 
 /* ---- 区块 ---- */
@@ -725,7 +786,54 @@ watch(() => props.pluginId, () => void load())
   color: rgba(var(--v-theme-on-surface), .56);
 }
 
-/* ---- 格子 ---- */
+/* ---- 存量数字（只读，不是卡片）----
+ *
+ * 与 .ptrk-cell 的区别在这里，**不要把两者合并**：
+ *
+ * | | 存量（本节） | 待办（.ptrk-cell） |
+ * |---|---|---|
+ * | 语义 | 已经采到的数据 | 等我处理的事项 |
+ * | 可点 | 否 | 概念上是一条待办 |
+ * | 外形 | 无边框、无彩条、数字为主 | 有边框 + 左侧 3px 彩条 |
+ *
+ * 两者都是「一行几个数字」，很容易被写成同一套样式，但外观一样之后
+ * 用户扫视时**分不出哪块需要动手**。而且带彩条的方块比一行文字更像
+ * 可点的东西，会把上面的标签压过去。 */
+.ptrk-figures {
+  display: flex;
+  flex-wrap: wrap;
+  /* 列之间用竖线分隔，不用边框：竖线是「同一组的几项」，
+     边框是「一张卡片」，后者会与待办格子混淆 */
+  gap: 0;
+}
+.ptrk-figure {
+  flex: 1 1 0;
+  min-width: 116px;
+  padding: 2px 14px;
+}
+.ptrk-figure:first-child {
+  padding-left: 0;
+}
+.ptrk-figure + .ptrk-figure {
+  border-left: 1px solid rgba(var(--v-theme-on-surface), .12);
+}
+.ptrk-figure__value {
+  font-size: 1.28rem;
+  font-weight: 700;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+.ptrk-figure__title {
+  font-size: .76rem;
+  font-weight: 600;
+  color: rgba(var(--v-theme-on-surface), .78);
+}
+.ptrk-figure__note {
+  font-size: .7rem;
+  color: rgba(var(--v-theme-on-surface), .52);
+}
+
+/* ---- 待办格子（原来的 .ptrk-cell）---- */
 .ptrk-grid {
   display: flex;
   flex-wrap: wrap;
@@ -734,6 +842,10 @@ watch(() => props.pluginId, () => void load())
 .ptrk-cell {
   flex: 1 1 0;
   min-width: 116px;
+  /* 上限是为了「只有一个格子」的情形：flex:1 会让它撑满整行，
+     变成一条 1244px 宽、右边全空的横条——既不像摘要也不像按钮，
+     而且比上面的标签更抢眼。四格时每格约 305px，碰不到这个上限。 */
+  max-width: 360px;
   padding: 8px 10px;
   border-radius: 8px;
   border: 1px solid rgba(var(--v-theme-on-surface), .1);
@@ -908,8 +1020,10 @@ watch(() => props.pluginId, () => void load())
 .ptrk-site__row {
   display: flex;
   align-items: baseline;
-  flex-wrap: wrap;
-  gap: 4px 8px;
+  /* 不换行 + 固定列宽：20 行以上时，参差不齐比拥挤更影响扫视。
+     窄屏退化见下面的 media 查询。 */
+  flex-wrap: nowrap;
+  gap: 4px 10px;
   width: 100%;
   padding: 7px 10px;
   /* 按钮重置：用 <button> 而不是 div，键盘能 tab 到（宿主的 Vuetify
@@ -925,13 +1039,23 @@ watch(() => props.pluginId, () => void load())
   background: rgba(var(--v-theme-on-surface), .04);
 }
 .ptrk-site__name {
+  /* 站名列固定宽：中文 3~8 字符、英文名长短差很多，不固定的话
+     下面三列的起点会一行一个位置。88px 能放下 6 个汉字 */
+  flex: 0 0 auto;
+  width: 88px;
   font-size: .82rem;
   font-weight: 600;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ptrk-site__domain {
+  flex: 0 0 auto;
+  /* 112px ≈ 14 个等宽字符，够放 site123.com / hdhome.org 这类；
+     再宽就在站名与关键项之间留出一条空洞（第一版给到 150px，
+     实测 20 行连成一片空白带）。长域名走省略号。 */
+  width: 112px;
   font-size: .72rem;
-  /* 域名可以截断，站名不行：站名 3~8 字符，域名可能很长 */
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -940,10 +1064,44 @@ watch(() => props.pluginId, () => void load())
 }
 .ptrk-site__keys {
   display: inline-flex;
-  flex-wrap: wrap;
-  gap: 3px 10px;
+  /* 三条关键项**各自固定宽**：内容长短差很多（「全站 72h」/「未查到」/
+     「封存 30 天」），不固定的话每行的下一项起点都不一样。
+     min-width 而不是 width：极端长值（「部分种子 168h」）要能撑开，
+     撑开时只有它自己那一行不齐，不会挤掉后面的项。 */
+  flex-wrap: nowrap;
+  gap: 3px 0;
   font-size: .72rem;
   color: rgba(var(--v-theme-on-surface), .6);
+}
+.ptrk-key {
+  flex: 0 0 auto;
+  min-width: 106px;
+  white-space: nowrap;
+}
+.ptrk-key--wide {
+  min-width: 128px;
+}
+/* 窄屏：固定列宽会挤掉关键项，退回可换行。**判据是「各列固定宽度之和
+ * 是否超过容器」**：88+112+106×3+徽标 ≈ 520px，加内边距与滚动条取 680px
+ * 为界。低于此值时「长得像表格」的收益小于「内容被截断」的代价。 */
+@media (max-width: 680px) {
+  .ptrk-site__row {
+    flex-wrap: wrap;
+  }
+  .ptrk-site__name,
+  .ptrk-site__domain,
+  .ptrk-key,
+  .ptrk-key--wide {
+    width: auto;
+    min-width: 0;
+  }
+  .ptrk-site__domain {
+    max-width: 55%;
+  }
+  .ptrk-site__keys {
+    flex-wrap: wrap;
+    gap: 3px 10px;
+  }
 }
 .ptrk-key {
   white-space: nowrap;
