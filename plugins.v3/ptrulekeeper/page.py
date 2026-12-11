@@ -87,8 +87,21 @@ from .models import (
     Risk,
     RiskLevel,
     RuleSource,
+    SIZE_UNITS,
+    RISK_GROUPS,
+    RISK_GROUP_OF,
+    SITE_GROUPS,
+    GROUP_ACTION,
+    GROUP_DATA,
+    GROUP_OPTIONAL,
     SiteRule,
     SiteView,
+    account_totals,
+    bonus_compact,
+    count_note,
+    size_compact,
+    hr_summary,
+    login_summary,
 )
 from .ruleset import infer_confidence
 # CSS 本体在 styles.py；这里转出为 _PAGE_CSS，``page._PAGE_CSS``
@@ -132,39 +145,13 @@ _SOURCE_COLORS = {
 # 混在一张表里，用户会以为要处理 50 件事，实际只有 3 件真的紧急。
 # 元组里不再带"默认展开"标记：宿主渲染器只透传静态 props，没有配套的
 # v-model 绑定，写 model-value 不会生效。优先级只由**数组顺序**表达。
-GROUP_ACTION = "action"      # 账号风险：可能直接导致封号
-GROUP_DATA = "data"          # 资料待补：不影响当前账号
-GROUP_OPTIONAL = "optional"  # 可选优化：锦上添花
-
-_RISK_GROUPS = [
-    (GROUP_ACTION, "账号风险", "现在就该处理，可能直接导致封号或限速", "error"),
-    (GROUP_DATA, "规则待补充", "补上档案才能判断风险；不补不影响当前账号", "warning"),
-    (GROUP_OPTIONAL, "可选优化", "不做也不会有事", "info"),
-]
-
-# 每种风险归到哪一组。刻意把「规则缺信息」「规则过时」「无档案」都放进资料组，
-# 因为它们是同一件事的三个程度，分开摆只会让用户重复看到同类提示。
-_RISK_GROUP_OF = {
-    "login_due": GROUP_ACTION,
-    "share_ratio_low": GROUP_ACTION,
-    "credential_invalid": GROUP_ACTION,
-    "hr_active_no_seed": GROUP_ACTION,
-    "login_manual_remind": GROUP_DATA,
-    "rule_incomplete": GROUP_DATA,
-    "rule_stale": GROUP_DATA,
-    "checkin_missing": GROUP_OPTIONAL,
-}
-
-# ---- 站点清单分组：按「这个站在 MP 里有没有、规则库里有没有」分 ----
-#
-# 顺序即优先级，不是按字母或数量排。「配了 MP 但没规则」排第一：它正在用，
-# 但插件不知道它的规矩——风险未知比规则不完整更麻烦。
-_SITE_GROUPS = [
-    ("已配 MP 但无规则档案", "warning",
-     "这些站正在用，但插件不知道它们的规矩——风险未知比规则不完整更麻烦"),
-    ("已配 MP 且有规则", "success", "资料齐全，按规则校核即可"),
-    ("有规则但未加入 MP", "grey", "资料在库里，MoviePilot 里没配这个站"),
-]
+# 分组口径的唯一定义在 ``models.py``（RISK_GROUPS / RISK_GROUP_OF / SITE_GROUPS）。
+# 这里保留带下划线的旧名做别名：page.py 内部十几个调用点、测试也按
+# ``page._SITE_GROUPS`` / ``page._RISK_GROUP_OF`` 引用。别名指向同一个对象，
+# 不是副本——改 models 里那张表，页面与接口一起变。
+_RISK_GROUPS = RISK_GROUPS
+_RISK_GROUP_OF = RISK_GROUP_OF
+_SITE_GROUPS = SITE_GROUPS
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "enabled": False,
@@ -417,62 +404,27 @@ def _muted(text: str, cls: str = "text-caption text-medium-emphasis") -> dict:
 
 # ---------------------------------------------------------------------- 容量显示
 #
-# 为什么不复用 ``alerts._fmt_size``
+# 实现在 ``models.size_compact`` / ``models.bonus_compact``，这里只保留
+# 旧名字的别名。**为什么不下沉后直接删掉这些名字**：``page.py`` 里十几个
+# 调用点、测试里也按 ``_size_compact`` 直接引用，改名会把「数据层重构」
+# 变成一大片无谓的 diff。这里只做转发，两个名字指向同一份实现——
+# 不会出现「两处各算一套、量级不一致」。
 #
-# 两者服务不同场景，硬统一会有一边不合适：
-#
-# - ``alerts._fmt_size`` 写的是通知正文（``当前上传 49.8 TB``），**带空格、带 B**，
-#   因为它在句子里，`49.8TB` 挤在中文里会黏连。
-# - 页面上的数字是**表格列**，几十行竖排对齐。这时 `TB` 比 `TB` 多余，
-#   而固定两位小数能让小数点对齐、数量级一眼可比（截图里的 `49.82T` / `163.41G`）。
-#
-# 两处格式不同不是不一致，是各为其用。但**量级必须相同**——都用 1024 进制，
-# 否则「49T」在页面、通知里指的不是同一个数。
+# 为什么格式与 ``alerts._fmt_size`` 不同（一个 ``49.82T``、一个 ``49.8 TB``）
+# 见 ``models.SIZE_UNITS`` 的注释：各为其用，但量级必须相同。
 
 
-_SIZE_UNITS = (
-    ("T", 1024 ** 4),
-    ("G", 1024 ** 3),
-    ("M", 1024 ** 2),
-    ("K", 1024),
-)
+_SIZE_UNITS = SIZE_UNITS
 
 
 def _size_compact(size: Optional[float], digits: int = 2) -> str:
-    """
-    把字节数压成表格里能对齐的短格式：``49.82T`` / ``163.41G`` / ``0``。
-
-    :param size: 字节数；None 或非法值返回 ``"—"``（缺数据不能显示成 0）
-    :param digits: 小数位
-    """
-    if size is None:
-        return "—"
-    try:
-        value = float(size)
-    except (TypeError, ValueError):
-        return "—"
-    if value <= 0:
-        return "0"
-    for unit, base in _SIZE_UNITS:
-        if value >= base:
-            return f"{value / base:.{digits}f}{unit}"
-    return f"{value:.0f}B"
+    """表格列的短格式。实现在 ``models.size_compact``。"""
+    return size_compact(size, digits)
 
 
 def _bonus_compact(bonus: Optional[float]) -> str:
-    """
-    魔力值格式化成带千分位的整数。
-
-    魔力值没有单位换算（各站定义不同，有的叫魔力有的叫积分），
-    所以只加千分位让人能读位数，不做任何折算——折算会造出一个
-    站点之间不可比的数字。
-    """
-    if bonus is None:
-        return "—"
-    try:
-        return f"{float(bonus):,.0f}"
-    except (TypeError, ValueError):
-        return "—"
+    """魔力值千分位。实现在 ``models.bonus_compact``。"""
+    return bonus_compact(bonus)
 
 
 def _metric(name: str, value: Any, meta: str = "", tone: str = "") -> dict:
@@ -580,55 +532,6 @@ def _hero_note() -> dict:
 # ---------------------------------------------------------------------- 账号存量汇总
 
 
-def account_totals(views: List[SiteView]) -> Dict[str, Any]:
-    """
-    汇总所有站点的账号数据。**只统计真正有数据的站点。**
-
-    ## 为什么「没有数据的站」不能按 0 计入
-
-    一个刚加进 MoviePilot、还没跑过采集的站，``upload`` 是 ``None``。如果把它
-    当 0 累加，页面会显示「总上传量 148T」而实际覆盖了 12 个站而不是 19 个——
-    用户会拿这个数字和站点上看到的比对，然后发现对不上，进而怀疑整个插件。
-
-    所以这里返回的每个总量都附带 ``count``：**参与统计的站点数**。
-    页面上要把它写出来（「12 个站有数据」），否则数字看着精确、口径却是谜。
-
-    ## 为什么缺失值跳过而不是中断
-
-    只统计这一项有值的站点，各项的 ``count`` 可以不同——某站可能采集到了上传量
-    但宿主没给做种数。逐项独立计数，比「取交集」更贴近事实：上传量确实能加，
-    做种数确实缺一个。页面上各自标出站点数，比强行统一口径诚实。
-
-    :param views: 站点视图列表
-    :return: ``{"upload": {"value": 字节, "count": n}, "download": {...},
-              "seeding": {"value": 个, "count": n}, "seeding_size": {...},
-              "bonus": {...}, "in_mp": 已配 MP 站数}``
-    """
-    totals: Dict[str, Any] = {
-        key: {"value": 0.0, "count": 0}
-        for key in ("upload", "download", "seeding", "seeding_size", "bonus")
-    }
-    in_mp = 0
-    for view in views:
-        if view.in_mp:
-            in_mp += 1
-        for key in totals:
-            raw = getattr(view, key, None)
-            if raw is None:
-                continue
-            try:
-                value = float(raw)
-            except (TypeError, ValueError):
-                continue
-            # 负值不可能出现，真出现说明采集有问题，不要把它加进总量
-            if value < 0:
-                continue
-            totals[key]["value"] += value
-            totals[key]["count"] += 1
-    totals["in_mp"] = in_mp
-    return totals
-
-
 def _account_overview(views: List[SiteView]) -> Optional[dict]:
     """
     账号存量四格：总上传 / 总下载 / 总做种数 / 总做种体积。
@@ -705,15 +608,8 @@ def _account_overview(views: List[SiteView]) -> Optional[dict]:
 
 
 def _count_note(count: int) -> str:
-    """
-    每格下面的口径说明。
-
-    ``0`` 时说「还没有数据」而不是「0 个站有数据」——后者读起来像
-    「统计过了，结果为零」，而事实是压根没采到。
-    """
-    if not count:
-        return "还没有数据"
-    return f"{count} 个站有数据"
+    """汇总格的口径说明。实现在 ``models.count_note``。"""
+    return count_note(count)
 
 
 def _dot_class(tone: str) -> str:
@@ -1138,34 +1034,13 @@ def _table(headers: List[str], rows: List[dict]) -> dict:
 
 
 def _hr_summary(rule: SiteRule) -> str:
-    """
-    H&R 一栏的摘要文本。
-
-    **不能直接用 ``rule.hr_mode.label``**：它的值是「全站 H&R」「部分种子 H&R」，
-    而这一项的标签本身已经写了「H&R」，拼起来是「H&R 全站 H&R 72h」——同一行
-    里说了两遍 H&R。这是截图核对时才发现的，纯读代码看不出来（各自都正确）。
-    """
-    if rule.hr_mode is None:
-        return "未查到"
-    if rule.hr_mode is HrMode.NONE:
-        return "无"
-    text = "全站" if rule.hr_mode is HrMode.FULL else "部分种子"
-    if rule.hr_seed_hours is not None:
-        text += f" {rule.hr_seed_hours:g}h"
-    return text
+    """H&R 一栏的摘要。实现在 ``models.hr_summary``。"""
+    return hr_summary(rule)
 
 
 def _login_summary(rule: SiteRule) -> str:
-    """登录一栏的摘要文本。"""
-    if rule.login_ban_days is not None:
-        text = f"{rule.login_ban_days} 天"
-    elif rule.login_ban_days_sealed is not None:
-        text = f"封存 {rule.login_ban_days_sealed} 天"
-    else:
-        return "未查到"
-    if rule.force_manual_login:
-        text += "（仅手动）"
-    return text
+    """登录一栏的摘要。实现在 ``models.login_summary``。"""
+    return login_summary(rule)
 
 
 def _site_groups(views: List[SiteView]) -> List[Tuple[str, str, str, List[SiteView]]]:

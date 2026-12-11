@@ -174,9 +174,9 @@ class TestHostContract:
         missing = set(DEFAULT_CONFIG) - set(cfg)
         assert not missing, f"get_form 漏了这些配置项，设置页里会消失：{sorted(missing)}"
 
-    def test_render_mode_is_vuetify(self, plugin):
+    def test_render_mode_is_vue(self, plugin):
         """
-        声明宿主默认的 JSON 渲染模式，且不依赖任何前端产物。
+        声明 Vue 联邦渲染，并声明产物目录。
 
         **两种调用方式都必须能走通**：宿主是用实例调的
         （``plugin_instance.get_render_mode()``，见
@@ -185,12 +185,23 @@ class TestHostContract:
         也得能用。只测其中一种，另一种坏了不会被发现——0.0.7 就是这么漏的：
         实现漏了 ``@staticmethod``，测试全用 ``type(plugin).get_render_mode()``，
         于是实例调用静默 TypeError，前端只看到「插件数据加载失败」。
+
+        ## 第二个返回值必须与真实产物对上
+
+        这里只断言字符串。**路径是否真能拼出文件**由
+        ``test_frontend_artifact.py`` 守（它按宿主两处拼装逻辑各算一遍，
+        并要求文件存在）——职责分开：本文件测「插件声明的契约」，
+        那边测「构建产物与声明一致」。
         """
         from pathlib import Path
 
         # 1) 宿主的方式：实例调用
         mode, dist = plugin.get_render_mode()
-        assert mode == "vuetify", "本插件用宿主默认的 JSON 渲染模式"
+        assert mode == "vue", "详情页与配置页由 Vue 联邦组件渲染（真 tabs 只能上 Vue）"
+        assert dist == "dist/assets", (
+            "产物目录必须是 dist/assets——@module-federation/vite 的 filename "
+            "基准是 dist 根，产物落在 dist/assets/remoteEntry.js"
+        )
 
         # 2) 类调用（契约测试与基类签名约定的方式）
         assert type(plugin).get_render_mode() == (mode, dist)
@@ -204,16 +215,37 @@ class TestHostContract:
             "端点的 try 块之外，前端只会报「数据加载失败」，日志里没有 ERROR。"
         )
 
-        # 非 vue 模式下宿主完全不读第二个返回值。给 None 比给 "dist/assets"
-        # 更好——后者会让人以为还有个前端产物要维护，而 dist/ 已经删了。
-        assert dist is None, "JSON 模式下不应声明前端产物路径"
-
-        # 防止有人把 dist 删了却忘了改回 vue，或反过来
+        # 4) vue 模式下必须有产物：声明了却不构建，宿主 404 白屏
         plugin_dir = Path(__file__).resolve().parents[3] / "plugins.v3" / "ptrulekeeper"
-        dist_dir = plugin_dir / "dist"
-        assert not dist_dir.is_dir(), (
-            "JSON 模式下不应保留 dist/ 前端产物；"
-            "如果确实要回 Vue 模式，记得把 render_mode 一起改回去"
+        assert (plugin_dir / dist / "remoteEntry.js").is_file(), (
+            "声明了 vue 模式却没有 dist/assets/remoteEntry.js。"
+            "宿主只会打一行 console.error，界面一片空白——"
+            "先在前端目录跑 npm run build"
+        )
+
+    def test_get_page_still_builds_json_in_vue_mode(self, plugin):
+        """
+        Vue 模式下 ``get_page()`` 仍要产出完整组件树。
+
+        ## 为什么「反正没人看」也要测
+
+        宿主在 vue 模式下拿到 ``render_mode`` 后确实丢弃 ``page``。但这个方法
+        是 JSON 模式的完整实现，**回退渲染模式时它必须还在且是对的**。
+        写成 vue 下直接 ``return []`` 会让回退那天直接白屏，而那时没人会
+        记得「原来是为了省一次计算」。
+
+        另一个理由更实际：``page.build_page()`` 里那些断言与格式化
+        （缺失值显示「—」、账号四格口径、风险分组顺序）只在它被调用时才
+        执行。vue 下不调它，这些逻辑就彻底没有测试覆盖了——直到有人回退。
+        """
+        page = plugin.get_page()
+        assert isinstance(page, list)
+        assert page, "get_page 不能返回空列表，回退到 JSON 模式时会是白屏"
+
+        # _page() 的唯一出口约定：style 必须和根节点一起返回
+        components = [node.get("component") for node in page if isinstance(node, dict)]
+        assert "style" in components, (
+            "详情页缺少 style 节点，整页会没有样式（hero 退化成裸文字流）"
         )
 
     def test_get_page_builds_json(self, plugin):

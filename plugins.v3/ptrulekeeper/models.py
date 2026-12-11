@@ -80,6 +80,231 @@ def join_name(name: str, rest: str) -> str:
     return name + " " + rest
 
 
+# ---------------------------------------------------------------------- 数值格式化
+#
+# ## 为什么这两个函数放在 models 而不是 page
+#
+# 它们原先在 ``page.py``。迁到 Vue 后，数据出口变成 ``payload.py``，而
+# ``payload`` 不能 import ``page``：``page`` 依赖 ``styles``（一大段 CSS）
+# 与 pydantic 模型的构造逻辑，是**渲染层**；``payload`` 是**数据层**，被
+# ``__init__`` 在 API 端点里直接调用。数据层反向依赖渲染层，接口一调就
+# 把整块 CSS 拉进 import 链。
+#
+# 两个模块都已经依赖 ``models``，所以下沉到这里是唯一的无环位置。
+# **不要为了「就近」在 page 里留一份副本**：两处各算一套，量级稍有出入
+# 就会出现「同一个站在页面显示 49.82T、通知里显示 49.8 TB 但数值差 10%」
+# ——这正是 0.0.25 修过的坑，也是这两个函数必须只有一个实现的理由。
+
+#: 容量单位表。**必须与 ``alerts._fmt_size`` 用同一套 1024 进制**：
+#: 一个带 B 一个不带（各为其用），但量级必须相同，否则「49T」在两处
+#: 指的不是同一个数。
+SIZE_UNITS = (
+    ("T", 1024 ** 4),
+    ("G", 1024 ** 3),
+    ("M", 1024 ** 2),
+    ("K", 1024),
+)
+
+
+# ---------------------------------------------------------------------- 分组口径
+#
+# ## 为什么分组表放在 models 而不是 page
+#
+# 与 ``size_compact`` 同理：``payload.py``（数据层）也要按同一套口径分组，
+# 而它不能 import ``page``。**同一个结论不能有两份 rearrangement**——
+# 页面分组的顺序、颜色、文案，和 API 里的 ``groups`` 字段必须同源，
+# 否则会出现「顶部 0 个、下面 5 个」「这一组页面叫 X、接口叫 Y」这类
+# 数字没错但读起来矛盾的状态（0.0.25 修过一次同源问题）。
+#
+# 这几张表就是分组的**唯一定义**。改这里，页面与接口一起变。
+
+GROUP_ACTION = "action"      # 账号风险：可能直接导致封号
+GROUP_DATA = "data"          # 资料待补：不影响当前账号
+GROUP_OPTIONAL = "optional"  # 可选优化：锦上添花
+
+RISK_GROUPS = [
+    (GROUP_ACTION, "账号风险", "现在就该处理，可能直接导致封号或限速", "error"),
+    (GROUP_DATA, "规则待补充", "补上档案才能判断风险；不补不影响当前账号", "warning"),
+    (GROUP_OPTIONAL, "可选优化", "不做也不会有事", "info"),
+]
+
+# 每种风险归到哪一组。刻意把「规则缺信息」「规则过时」「无档案」都放进资料组，
+# 因为它们是同一件事的三个程度，分开摆只会让用户重复看到同类提示。
+RISK_GROUP_OF = {
+    "login_due": GROUP_ACTION,
+    "share_ratio_low": GROUP_ACTION,
+    "credential_invalid": GROUP_ACTION,
+    "hr_active_no_seed": GROUP_ACTION,
+    "login_manual_remind": GROUP_DATA,
+    "rule_incomplete": GROUP_DATA,
+    "rule_stale": GROUP_DATA,
+    "checkin_missing": GROUP_OPTIONAL,
+}
+
+# ---- 站点清单分组：按「这个站在 MP 里有没有、规则库里有没有」分 ----
+#
+# 顺序即优先级，不是按字母或数量排。「配了 MP 但没规则」排第一：它正在用，
+# 但插件不知道它的规矩——风险未知比规则不完整更麻烦。
+SITE_GROUPS = [
+    ("已配 MP 但无规则档案", "warning",
+     "这些站正在用，但插件不知道它们的规矩——风险未知比规则不完整更麻烦"),
+    ("已配 MP 且有规则", "success", "资料齐全，按规则校核即可"),
+    ("有规则但未加入 MP", "grey", "资料在库里，MoviePilot 里没配这个站"),
+]
+
+
+def size_compact(size: Optional[float], digits: int = 2) -> str:
+    """
+    把字节数压成表格里能对齐的短格式：``49.82T`` / ``163.41G`` / ``0``。
+
+    :param size: 字节数；None 或非法值返回 ``"—"``（缺数据不能显示成 0）
+    :param digits: 小数位
+    """
+    if size is None:
+        return "—"
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "0"
+    for unit, base in SIZE_UNITS:
+        if value >= base:
+            return f"{value / base:.{digits}f}{unit}"
+    return f"{value:.0f}B"
+
+
+def bonus_compact(bonus: Optional[float]) -> str:
+    """
+    魔力值格式化成带千分位的整数。
+
+    魔力值没有单位换算（各站定义不同，有的叫魔力有的叫积分），
+    所以只加千分位让人能读位数，不做任何折算——折算会造出一个
+    站点之间不可比的数字。
+    """
+    if bonus is None:
+        return "—"
+    try:
+        return f"{float(bonus):,.0f}"
+    except (TypeError, ValueError):
+        return "—"
+
+
+def count_note(count: int) -> str:
+    """
+    汇总格下面的口径说明。
+
+    ``0`` 时说「还没有数据」而不是「0 个站有数据」——后者读起来像
+    「统计过了，结果为零」，而事实是压根没采到。两句话指向的下一步动作
+    相反：一个去查为什么是零，一个去查为什么没采到。
+    """
+    if not count:
+        return "还没有数据"
+    return f"{count} 个站有数据"
+
+
+# ---------------------------------------------------------------------- 单项摘要
+#
+# ## 为什么这两个判断放在 models 而不是前端
+#
+# 它们不是排版，是**业务判断**：``hr_summary`` 里的「全站 / 部分种子」
+# 是把枚举翻成人话，``login_summary`` 里的「封存 N 天」是按字段优先级选
+# 展示哪一个。前端自己算一遍，两处口径会漂——而且漂了不报错，
+# 只是同一条规则在详情页与站点清单一栏里显示不一样。
+#
+# 下沉到 models 的另一个理由：``payload``（数据层）与 ``page``（渲染层）
+# 都要用，而前者不能 import 后者。
+#
+# ## 「H&R 全站 H&R 72h」这个坑
+#
+# ``hr_summary`` 刻意不返回 ``rule.hr_mode.label``：它的值是「全站 H&R」，
+# 而调用处的标签本身就写「H&R」，拼起来就成了「H&R 全站 H&R 72h」——
+# 同一行说了两遍。这是截图核对时才发现的，读代码逐项检查全对。
+# 守据要落在**拼好的字符串**上，不是分别检查两个字段。
+
+def hr_summary(rule: Optional["SiteRule"]) -> str:
+    """
+    H&R 一栏的摘要文本。
+
+    **不能直接用 ``rule.hr_mode.label``**：它的值是「全站 H&R」「部分种子 H&R」，
+    而这一项的标签本身已经写了「H&R」，拼起来是「H&R 全站 H&R 72h」——同一行
+    里说了两遍 H&R。这是截图核对时才发现的，纯读代码看不出来（各自都正确）。
+    """
+    if rule is None or rule.hr_mode is None:
+        return "未查到"
+    if rule.hr_mode is HrMode.NONE:
+        return "无"
+    text = "全站" if rule.hr_mode is HrMode.FULL else "部分种子"
+    if rule.hr_seed_hours is not None:
+        text += f" {rule.hr_seed_hours:g}h"
+    return text
+
+
+def login_summary(rule: Optional["SiteRule"]) -> str:
+    """登录一栏的摘要文本。"""
+    if rule is None:
+        return "未查到"
+    if rule.login_ban_days is not None:
+        text = f"{rule.login_ban_days} 天"
+    elif rule.login_ban_days_sealed is not None:
+        text = f"封存 {rule.login_ban_days_sealed} 天"
+    else:
+        return "未查到"
+    if rule.force_manual_login:
+        text += "（仅手动）"
+    return text
+
+
+
+def account_totals(views: List["SiteView"]) -> Dict[str, Any]:
+    """
+    汇总所有站点的账号数据。**只统计真正有数据的站点。**
+
+    ## 为什么「没有数据的站」不能按 0 计入
+
+    一个刚加进 MoviePilot、还没跑过采集的站，``upload`` 是 ``None``。如果把它
+    当 0 累加，页面会显示「总上传量 148T」而实际覆盖了 12 个站而不是 19 个——
+    用户会拿这个数字和站点上看到的比对，然后发现对不上，进而怀疑整个插件。
+
+    所以这里返回的每个总量都附带 ``count``：**参与统计的站点数**。
+    页面上要把它写出来（「12 个站有数据」），否则数字看着精确、口径却是谜。
+
+    ## 为什么缺失值跳过而不是中断
+
+    只统计这一项有值的站点，各项的 ``count`` 可以不同——某站可能采集到了上传量
+    但宿主没给做种数。逐项独立计数，比「取交集」更贴近事实：上传量确实能加，
+    做种数确实缺一个。页面上各自标出站点数，比强行统一口径诚实。
+
+    :param views: 站点视图列表
+    :return: ``{"upload": {"value": 字节, "count": n}, "download": {...},
+              "seeding": {"value": 个, "count": n}, "seeding_size": {...},
+              "bonus": {...}, "in_mp": 已配 MP 站数}``
+    """
+    totals: Dict[str, Any] = {
+        key: {"value": 0.0, "count": 0}
+        for key in ("upload", "download", "seeding", "seeding_size", "bonus")
+    }
+    in_mp = 0
+    for view in views:
+        if view.in_mp:
+            in_mp += 1
+        for key in totals:
+            raw = getattr(view, key, None)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            # 负值不可能出现，真出现说明采集有问题，不要把它加进总量
+            if value < 0:
+                continue
+            totals[key]["value"] += value
+            totals[key]["count"] += 1
+    totals["in_mp"] = in_mp
+    return totals
+
+
 class RuleSource(str, Enum):
     """规则数据的来源。展示时必须明确标出，用户才知道该不该信。"""
 

@@ -202,7 +202,7 @@ def test_metadata(plugin: Any, plugin_cls: type) -> None:
 
 def test_render_mode(plugin_cls: type) -> None:
     """
-    宿主默认的 Vuetify JSON 渲染模式。
+    Vue 联邦渲染，产物目录 dist/assets。
 
     ``get_render_mode`` 定义成 ``@staticmethod``（基类即如此），所以类调用
     与实例调用都要能用。宿主的实际调用点是**实例**：见
@@ -215,18 +215,19 @@ def test_render_mode(plugin_cls: type) -> None:
     表现是 /page 返回 500、前端提示「插件数据加载失败」、日志里一条 ERROR
     都没有。所以两种调用方式都要断言。
 
-    第二个返回值为 None：非 vue 模式下宿主完全不读它。官方 lunatvsource
-    同样是 ``return "vuetify", None``。别写成 "dist/assets"——
-    会让人以为还有个前端产物要维护。
+    第二个返回值 ``dist/assets`` 是**产物目录**，宿主拿它拼 ``remoteEntry.js``。
+    前端 ``vite.config.js`` 的 ``filename`` 是 ``assets/remoteEntry.js``
+    （@module-federation/vite 的基准是 dist 根），三处必须吻合，
+    有一处不一致就是 404 白屏且不报错。
     """
     # 类调用（契约签名约定）
     mode, dist = plugin_cls.get_render_mode()
-    assert mode == "vuetify"
-    assert dist is None
+    assert mode == "vue"
+    assert dist == "dist/assets"
 
     # 实例调用（宿主真实用法）
     instance = plugin_cls()
-    assert instance.get_render_mode() == ("vuetify", None), (
+    assert instance.get_render_mode() == ("vue", "dist/assets"), (
         "宿主是按实例调用 get_render_mode 的；这里抛 TypeError 就等于"
         "详情页 500、前端报「数据加载失败」"
     )
@@ -237,18 +238,25 @@ def test_render_mode(plugin_cls: type) -> None:
     )
 
 
-def test_render_mode_has_no_frontend_artifact(plugin_cls: type) -> None:
+def test_render_mode_has_frontend_artifact(plugin_cls: type) -> None:
     """
-    JSON 模式下不应存在前端产物。
+    Vue 模式下必须有前端产物，且入口在声明的位置。
 
-    这条守的是「改了模式却忘了删产物」和「删了产物却忘了改模式」两种不一致。
-    前者会让人以为还要维护 vue 工程；后者更糟——宿主会去加载
-    dist/assets/remoteEntry.js，找不到只打一行 console.error，界面空白不报错。
+    这条守的是「改了模式却忘了构建」和「构建到了别处」两种不一致。
+    两种表现完全一样：宿主按 ``dist/assets`` 拼路径，找不到只打一行
+    console.error，界面空白不报错——和后端 500 长得完全不同，
+    很容易被当成「组件写错了」。
     """
     dist_dir = _plugin_dir() / "dist"
-    assert not dist_dir.is_dir(), (
-        f"JSON 模式下不该有 {dist_dir}；"
-        "如果要回 Vue 模式，请把 get_render_mode 一起改回 ('vue', 'dist/assets')"
+    entry = dist_dir / "assets" / "remoteEntry.js"
+    assert entry.is_file(), (
+        f"声明了 ('vue', 'dist/assets')，但 {entry} 不存在。"
+        "宿主会去要这个文件，找不到就白屏且只打一行 console.error——"
+        "先在前端目录跑 npm run build"
+    )
+    assert not (dist_dir / "remoteEntry.js").exists(), (
+        "dist 根下不该有 remoteEntry.js。它存在说明 vite 的 filename 少了 "
+        "assets/ 前缀，产物会落在宿主不会去要的位置"
     )
 
 

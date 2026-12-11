@@ -239,27 +239,63 @@ def _page_texts(page: list) -> str:
     return "".join(texts)
 
 
-def test_import_notice_shows_once(plugin):
+def test_import_notice_is_taken_by_report_in_vue_mode(plugin):
     """
-    导入结果只在紧接着的那一次页面渲染里出现。
+    Vue 模式下，回执必须由 ``api_report()`` 取出，**不是** ``get_page()``。
 
-    宿主每次 ``GET /page`` 都会调 ``get_page()``——用户点一下「刷新」、
-    切个标签页、宿主轮询，都会重新渲染。若提示挂在实例上不清，
-    那句「已导入 2 条」会一直留在首屏，直到重启 MoviePilot：
-    一周后看到它还以为是刚才导的。
+    ## 为什么这条在 0.0.27 变了
 
-    它是一次性动作的回执，不是状态。
+    宿主在 vue 模式下仍然会调一次 ``get_page()``——它要拿 ``render_mode``
+    字段——但返回的页面树被**直接丢弃**（``PluginDataDialog.loadPluginUIData``
+    只在 ``render_mode === 'vuetify'`` 时才把 ``result.page`` 装进列表）。
+    也就是说这个返回值的消费者不存在。
+
+    若 ``get_page()`` 仍然 take，回执就被一个没人看的返回值吞掉：用户
+    从配置页导入完切回详情页，**什么都看不到**，而后端日志一切正常
+    （导入成功、回执已设置、也已取出——只是取给了一个丢弃值）。
+
+    这是「读了但没进模型」的同类：**取了但没人看见**。两种模式都没有报错，
+    只有对照「谁消费这个返回值」才查得出来。
+
+    ## 所以两种模式要分别断言
+
+    - vue（当前）：``get_page()`` 反复调都不消费，``api_report()`` 取一次就清。
+    - 若哪天回退到 JSON：``get_page()`` 恢复 take 语义。这条测试同时守两端，
+      回退时它会变红，提醒把那半边的行为也切回去。
     """
+    from plugins.v3.ptrulekeeper.payload import report_payload as _rp  # noqa: F401
+
     plugin.init_plugin({"enabled": True, "import_rules": SAMPLE_BUNDLE})
 
-    first = _page_texts(plugin.get_page())
-    assert "已导入" in first, "导入成功后第一次渲染应当给出回执"
+    mode, _ = plugin.get_render_mode()
 
-    second = _page_texts(plugin.get_page())
-    assert "已导入" not in second, (
-        "导入回执在第二次渲染里还在。它会被当成当前状态，"
-        "而实际上只是一次性动作的结果"
+    # ---- Vue 模式：get_page 只 peek，绝不消费 ----
+    first_page = _page_texts(plugin.get_page())
+    assert "已导入" in first_page, "导入成功后第一次渲染应当给出回执"
+
+    second_page = _page_texts(plugin.get_page())
+    assert "已导入" in second_page, (
+        "Vue 模式下 get_page 的返回值会被宿主丢弃，它不该消费回执。"
+        "这里若变红，说明有人把 take 语义加回去了——用户会看不到导入结果"
     )
+
+    # ---- 真正的取出口：api_report ----
+    envelope = plugin.api_report()
+    assert envelope["success"] is True
+    assert "已导入" in (envelope["data"].get("notice") or ""), (
+        "Vue 详情页从 /report 取数据，回执必须出现在这里，否则用户永远看不到"
+    )
+
+    # 取过一次就清：再次请求不该重复出现
+    again = plugin.api_report()
+    assert not again["data"].get("notice"), (
+        "回执是一次性动作的结果，第二次请求还带着它，会被读成当前状态"
+    )
+
+    # ---- 回退到 JSON 模式时，get_page 必须恢复 take 语义 ----
+    if mode != "vue":
+        # 这条分支现在不会走到，留在代码里是为了让回退时能立刻发现
+        assert "已导入" not in _page_texts(plugin.get_page())
 
 
 def test_failure_notice_lasts_until_resolved(plugin):

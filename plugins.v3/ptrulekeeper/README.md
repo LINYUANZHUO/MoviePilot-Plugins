@@ -222,6 +222,92 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.27 详情页改成三个标签页（界面换成 Vue 联邦组件）
+
+详情页按用途分成 **概览 / 待处理 / 站点** 三页，站点清单点开一个自动收起上一个。
+配置页也跟着换了实现，但**字段、默认值、保存方式都没变**。
+
+#### 为什么这次又回到 Vue（0.0.7 明明回退过）
+
+0.0.7 做过完整 Vue 版，0.0.8 就回退成 JSON 渲染，理由是「两者承载的信息量差不多，
+而 Vue 额外要求自己维护三套机制」（[`13fc50b`](../..)）。当时修掉的三个 bug——文字
+对比度 3.06:1、空态宽度塌成 471px、弹窗里暗色主题失效——全是那三套机制的产物。
+
+这次的理由不一样：**tabs 在 JSON 渲染模式下物理做不到**。`PageRender.vue` 每次把
+JSON 树静态渲染一遍，点标签换的只是 `modelValue`，内容区不跟着变。官方 v3 仓库里
+所有用 `VTabs` 的插件都有 `dist/` 产物，没有一个 JSON 模式插件用 tabs。
+
+代价是明的：`get_render_mode()` 是**插件级单一开关**，一旦返回 `"vue"`，配置页与
+详情页必须同时走联邦，不存在「只迁一个页面」。所以配置页也一起换了——用最小可用
+的做法：18 个字段原样搬过来，每个下面配一行说明，底部自己放保存按钮。
+
+#### 三个必须知道的宿主行为
+
+1. **Vue 模式下配置页没有原生保存按钮**。`PluginConfigDialog.vue` 的「保存」在
+   `v-if` 的非 vue 分支里。联邦组件必须自己放一个，走
+   `emit('save', config)` → `handleVueComponentSave()` → `api.put('plugin/{id}')`。
+   这是配置页到后端的唯一通道（保存后宿主 `update()` → `initialize()` → `init_plugin`）。
+2. **Vue 模式下 `get_page()` 仍被调用一次，但返回值被丢弃**。`PluginDataDialog`
+   只在 `render_mode === 'vuetify'` 时把 `result.page` 装进列表；`handleAction()` 里
+   还有一句 `if (renderMode === 'vue' && componentLoaded) return`——不再重拉。
+   于是**「读一次就清」的导入回执会被静默吞掉**：用户从设置页导入完切回详情页，
+   界面一片干净，后端日志也一片干净。
+3. **`layout` 事件是真的**。两个对话框都绑了 `@layout`，处理 `{maxWidth}`
+   （详情页默认 `80rem`，配置页 `60rem`）。组件挂载时发一次，能按内容要到宽度。
+
+#### 由第 2 条改出来的东西
+
+`_take_success_notice()`（读完即清）保留给 JSON 模式；新增 `_peek_notice()`（只读不清）
+给 Vue 模式用，真正的「取出」挪到 `api_report()` 的 `notice` 字段。两个名字而不是
+一个带默认值的函数，因为「读一次就清」与「只是看一眼」语义相反，用 `take=False`
+会让两个调用点读起来像同一件事。
+
+这也是「读了但没进模型」的同一类：**取了，但没人看见**。
+
+#### 构建工具链的四个静默失败
+
+换到 `@module-federation/vite`（官方示例）时踩到的，全部**写错不报错**：
+
+| 写法 | 后果 |
+|---|---|
+| `filename` 不带 `assets/` 前缀 | 新包落在 dist 根，宿主按 `dist/assets/remoteEntry.js` 找 → 404 |
+| `shared` 用 `generate: false` | 被静默忽略 → 自己打了一份 Vue → 双实例，响应式失效 |
+| 正确的写法是 `import: false` + `singleton: true` | 从宿主要，不自己带 |
+| `build.target` 不是 `esnext` | 顶层 await 报错 |
+
+官方示例的 postcss 过滤也有个 bug：`rule.selector.includes('.v-')` 粗筛，会把
+`.v-theme--dark .ptrk-root` 这种**我们自己写的**规则一起删掉——0.0.7 暗色失效的根因。
+判据改成「这条规则的**全部**选择器都属于 Vuetify」才删。
+
+#### 数据层为什么动了一刀
+
+新的数据出口 `payload.py` 要给 Vue 组件喂「已经格式好的文本」，但
+**`payload.py`（被 API 端点直接调用）不能 import `page.py`**（后者依赖 `styles.py`
+一整段 CSS）。所以格式化、分组、摘要这四类「唯一定义」下沉到 `models.py`，
+`page.py` 保留带下划线的旧名做**别名**（指向同一对象，不是副本），调用点与旧测试零改动。
+
+顺带修掉两个同源问题：
+
+- `hr_summary` 不能返回 `hr_mode.label`——标签已写「H&R」，值再写「全站 H&R」，
+  拼起来是「H&R 全站 H&R 72h」。
+- `_login_missing` 不能只看 `login_ban_days`——`login_ban_days_sealed`（封存 N 天）
+  也是一种答案，判成「未查到」会让用户去补一条已有的资料。
+
+#### 测试
+
+- `tests/v3/ptrulekeeper/test_frontend_artifact.py`：产物与联邦配置。
+  包括「产物里搜不到 `createApp`」+「必须有 `Shared module 'vue' must be provided
+  by host`」两条正反对照。`createElementBlock` 出现**不算**自带 Vue——它在
+  `_plugin-vue_export-helper` 里从宿主传入的 `e` 解构。
+- `tests/v3/ptrulekeeper/test_payload_ui.py`：缺失不渲染成 0、分组不重不漏、
+  顺序即优先级、映射表与枚举同步。
+
+变异验证覆盖了联邦配置、数据出口与产物三块，全部命中。其中「假守卫」抓到三处，
+最隐蔽的一处是 `test_login_missing_accepts_sealed_days` **断言的是 `models.login_summary`**
+（它天然认识封存天数），而真正决定「标不标缺资料」的是 `payload._login_missing`——
+名字里有 "missing"，测的却不是 missing。已改成经 `site_payload(...)["key_items"]`
+走真实路径。
+
 ### 0.0.26 中文站名后不再多一个空格
 
 风险标题的模板一直是 `f"{站名} 补充说明"`，实测出来是这样：

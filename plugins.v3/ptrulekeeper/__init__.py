@@ -255,7 +255,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.26"
+    plugin_version = "0.0.27"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -333,36 +333,53 @@ class PTRuleKeeper(_PluginBase):
     @staticmethod
     def get_render_mode() -> Tuple[str, Optional[str]]:
         """
-        声明使用宿主默认的 Vuetify JSON 渲染模式。
+        声明使用 Vue 联邦组件渲染。返回 ``("vue", "dist/assets")``。
 
-        这次改版中途试过 ``("vue", "dist/assets")``，靠 Module Federation
-        加载 ``./Page`` / ``./Config``；最终定在默认的 JSON 模式，理由和
-        影库体检 0.0.12 相同：这类界面本质是「读一份快照、画几个数字与表格」，
-        Vue 换来的是构建工具链、CSS 隔离、明暗主题判据三套需要自己维护的机制。
-        Vue 版本里修的那三个问题（说明文字对比度、空态宽度塌陷、
-        弹窗暗色不生效）全都是「自己造了一层主题」派生出来的，JSON 模式下
-        根本不存在——宿主把整棵 JSON 树渲染在自己的 Vuetify 上下文里，
-        写 ``text-medium-emphasis`` / ``color="error"`` 就自动跟随明暗。
+        ## 第二个返回值为什么是 ``dist/assets``
 
-        **``@staticmethod`` 不能省。** 宿主是拿**实例**调的
-        （``plugin_instance.get_render_mode()``，见
-        ``app/api/endpoints/plugin.py`` 的 ``plugin_form`` / ``plugin_page``
-        以及 ``runtime/extensions/plugin/paths.py``）。不写 staticmethod 时
-        签名里又没有 self，实例调用会被塞进一个隐式的 self，直接
+        它是**产物目录**，宿主拿它拼 ``remoteEntry.js`` 的完整路径。两处实现
+        都指向同一位置（0.0.27 核对过）：
+
+        - ``runtime/extensions/plugin/paths.py``：``dist_dir / "remoteEntry.js"``
+        - ``runtime/extensions/plugin/manager.py``：
+          ``posixpath.join("plugin", "file", id, dist_path, "remoteEntry.js")``
+
+        而前端 ``vite.config.js`` 里写的是 ``filename: 'assets/remoteEntry.js'``
+        ——``@module-federation/vite`` 的 filename 基准是 **dist 根**，所以
+        产物落在 ``dist/assets/remoteEntry.js``。三处必须同时吻合；有一处
+        不一致就是 404 白屏，而宿主只打一行 ``console.error``。
+
+        ## ``@staticmethod`` 不能省
+
+        宿主是拿**实例**调的（``plugin_instance.get_render_mode()``，上面那两个
+        文件与 ``app/api/endpoints/plugin.py`` 的 ``plugin_form`` / ``plugin_page``
+        都是）。不写 staticmethod 时签名里又没有 self，实例调用会被塞进一个
+        隐式的 self，直接
 
             TypeError: get_render_mode() takes 0 positional arguments
                        but 1 was given
 
         而这个调用在宿主两个端点的 ``try`` 块**外面**，于是表现为：/page
         返回 500、前端提示「插件数据加载失败」、日志里**一条 ERROR 都没有**。
-        官方 plugins.v3 全部这么写（如 lunatvsource 第 1259 行有 @staticmethod）。
+        0.0.7 正是这么漏的。
 
-        第二个返回值为 None：非 vue 模式下宿主完全不读它（见 ``paths.py``
-        里 ``render_mode != "vue"`` 就直接返回）。官方 lunatvsource 同样是
-        ``return "vuetify", None``。别写成 ``"dist/assets"``——那会让人以为
-        还有个前端产物要维护。
+        ## 为什么是插件级开关，而不是页面级
+
+        一旦返回 vue，**配置页与详情页都改走联邦**（``PluginConfigDialog.vue``
+        与 ``PluginDataDialog.vue`` 各自 ``loadRemoteComponent(id, 'Config'|'Page')``），
+        没有「只迁一个页面」这个选项。所以 ``exposes`` 里两个都必须有，
+        少哪个哪个空白。
+
+        ## 为什么值得付这份代价
+
+        JSON 模式**没有响应式**：``PageRender.vue`` 每次把整棵 JSON 树静态
+        渲染一遍，点 tab 只改 ``modelValue``，内容区不跟着变。真 tabs 因此
+        只能上 Vue。0.0.7 做过一版又回退（提交 13fc50b），理由是「信息量差不多，
+        却要多维护三套机制」；这次要 tabs，理由成立，但那三个坑仍然要避：
+        自造主题导致的低对比度、空态宽度塌陷、弹窗暗色失效——新组件用
+        宿主主题变量、根节点 ``width:100%``、postcss 只删 Vuetify 自己的规则。
         """
-        return "vuetify", None
+        return "vue", "dist/assets"
 
     def _current_config(self) -> Dict[str, Any]:
         """
@@ -475,38 +492,89 @@ class PTRuleKeeper(_PluginBase):
 
     def _take_success_notice(self) -> Optional[str]:
         """
-        取出要显示在页面顶部的一次性提示，并清掉成功回执。
+        取出要显示的一次性提示，并清掉成功回执。
 
         ## 为什么成功回执只出现一次
 
-        ``get_page()`` 不是「用户打开了页面」这一个事件——宿主每次
-        ``GET /page`` 都调它：用户点刷新、切换标签页、宿主自己的轮询
-        都会触发。若把「已导入 2 条」一直挂在实例上，它会留在首屏直到
-        重启 MoviePilot，一周后看到还以为刚导的。
+        ``get_page()`` / ``api_report()`` 都不是「用户打开了页面」这一个事件——
+        宿主每次 ``GET /page`` 都调前者，而后者被 Vue 详情页的每次 mount 调用。
+        用户点刷新、切换标签页、宿主自己的轮询都会触发。若把「已导入 2 条」一直
+        挂在实例上，它会留在首屏直到重启 MoviePilot，一周后看到还以为刚导的。
 
         它是动作回执，不是状态。**失败提示相反**：那是「这件事还没做完」，
         用户可能在别的窗口查格式，回来还得看到错在哪，所以不清。
 
         清空放在读取的同时（take 而不是 get），避免调用方多写一行就忘了清——
         这类「读一次就该消失」的状态，最容易被后来的人在别处又加一次读取。
+
+        ## Vue 模式下必须由 ``api_report`` 来 take
+
+        宿主在 Vue 模式下**仍然会调一次** ``get_page()``（拿 ``render_mode``），
+        但返回的页面树被**直接丢弃**（``PluginDataDialog.loadPluginUIData``
+        只在 ``render_mode === 'vuetify'`` 时把 ``result.page`` 装进列表）。
+        所以 Vue 模式下 ``get_page()`` 若也 take，回执就被一个没人看的
+        返回值吞掉了——用户导入完回到详情页，什么都看不到，而后端日志
+        一切正常。**这就是「读了但没进模型」的同类：取了但没人看见。**
+
+        因此 ``get_page()`` 在 Vue 模式下走 ``_peek_notice()``（不消费），
+        真正 take 的地方是 ``api_report()``——那才是 Vue 详情页的数据来源。
         """
         notice = self._pasted_notice
         self._pasted_notice = None
         return notice or self._pasted_failure
 
+    def _peek_notice(self) -> Optional[str]:
+        """
+        不消费地读一次回执。供 Vue 模式下的 ``get_page()`` 使用。
+
+        与 :meth:`_take_success_notice` 是两个名字而不是一个带参数的函数：
+        「读一次就清」与「只是看一眼」语义相反，用参数的默认值来区分
+        （``take=False``）会让调用点读起来像同一件事，而这正是本项目
+        反复踩过的形态——**一个判据被两种语义共用时方向往往相反**。
+        """
+        return self._pasted_notice or self._pasted_failure
+
+    def _is_vue_mode(self) -> bool:
+        """
+        当前是否 Vue 联邦渲染。
+
+        单独成方法而不是在调用处直接比字符串：这个判断出现在
+        ``get_page()`` 与 ``api_report()`` 两处，写两次字符串比较，
+        将来改模式时必漏一处——而漏掉的那处正是「回执被吞」的位置。
+        """
+        mode, _ = self.get_render_mode()
+        return mode == "vue"
+
     def get_page(self) -> List[dict]:
         """
         返回详情页 JSON。
 
-        内容在这里一次性算好——JSON 模式没有响应式，宿主渲染完就是静态的。
-        所以「立即检查」按钮用声明式 API 事件（``events.click.api``），
-        点击由宿主代发 POST，不用自己写内联 JS。
+        ## Vue 模式下这个返回值会被丢弃
 
-        没有响应式也意味着「刷新本页」做不了：宿主代发 GET 回来不会重渲染。
-        页面上的所有数字都必须来自本次构建时的快照。
+        宿主 ``PluginDataDialog.loadPluginUIData()`` 只有在
+        ``render_mode === 'vuetify'`` 时才把 ``result.page`` 装进列表；
+        vue 模式下它只取 ``render_mode`` 字段，页面树**不渲染**。
+        所以本插件走 Vue 后，这个方法只作为「宿主有个标准接口」的兼容存在。
+
+        ## 因此这里不能 take 回执
+
+        ``_take_success_notice()`` 是读一次就清的语义。vue 模式下如果在这里
+        take，回执就被一个没人看的返回值吞掉了——用户导入完回详情页什么
+        都看不到，后端日志一切正常。所以按模式分流：vue 下只 peek，
+        由 ``api_report()``（Vue 详情页真正的数据来源）来 take。
+
+        ## 内容必须仍然完整构建
+
+        即使会被丢弃也要真算，不能 vue 模式下直接返回空列表：
+        ①宿主可能在未来版本里拿它做降级渲染；②这个方法是 JSON 模式的
+        完整实现，回退渲染模式时它必须还在。返回空列表会让回退时
+        直接白屏，而那时没人会记得「原来是为了省一次计算」。
         """
         try:
-            notice = self._take_success_notice()
+            notice = (
+                self._peek_notice() if self._is_vue_mode()
+                else self._take_success_notice()
+            )
             return build_page(
                 self._report,
                 self._current_stats(),
@@ -809,17 +877,26 @@ class PTRuleKeeper(_PluginBase):
         """
         返回最近一次检查的完整结构化结果。
 
-        这是个**只读数据接口**，供外部脚本或智能助手取结构化结果，
-        页面本身不走它——JSON 模式下 ``get_page()`` 直接构建组件树。
+        ## 谁是它的调用方
 
-        （改版中途的 Vue 详情页曾靠它取数，是为了让站点列表、规则明细、
-        分组、统计一次给全，避免分两次请求导致「顶部 6 个站点、表格 5 行」
-        这种不同步。改回 JSON 模式后这个理由消失了，接口本身仍有独立价值，
-        所以保留。）
+        三个：外部脚本、智能助手的工具、以及 **Vue 详情页**。
+        最后一个是本接口在 Vue 模式下变成主通道的原因——详情页每次 mount
+        都 ``GET plugin/PTRuleKeeper/report`` 一次，站点列表、规则明细、
+        分组、统计一次给全，不会出现「顶部 6 个站点、表格 5 行」。
 
-        检查前（``_report is None``）返回失败信封，让调用方区分
-        「还没检查过」和「检查过但一切正常」——后者是全 0 的页面，
-        混起来会让人误以为没问题。
+        ## 为什么回执必须由这里 take
+
+        宿主在 vue 模式下仍会调一次 ``get_page()`` 去拿 ``render_mode``，
+        但丢弃返回的页面树（见 ``get_page`` 的说明）。若由那边 take，
+        用户导入成功的提示就永远看不到了。这里才是 Vue 详情页真正读数据
+        的地方，所以 take 放在这里。
+
+        （失败提示不 take：那是「还没做完」的状态，用户回来还得看到。）
+
+        ## 「还没检查过」返回失败信封
+
+        让调用方区分「还没检查过」和「检查过但一切正常」——后者是全 0 的
+        页面，混起来会让人误以为没问题。
         """
         if self._report is None:
             return _fail("还没有检查过。")
@@ -829,6 +906,12 @@ class PTRuleKeeper(_PluginBase):
                 self._views,
                 self._current_rules(),
             )
+            # 一次性回执与采集错误都是「本页要显示的状态」，挂在 data 里
+            # 而不是信封的 message 上：message 是给弹出的 toast 用的，
+            # 这里要的是页面顶部的一条提示，两者生命周期不同。
+            data["notice"] = self._take_success_notice() if self._is_vue_mode() else None
+            data["errors"] = list(self._errors)
+            data["enabled"] = self._enabled
         except Exception as err:  # noqa: BLE001 - 组装数据失败也要给调用方可读信息
             logger.error(f"PT 规则助手：组装数据失败：{type(err).__name__}: {err}")
             return _fail(f"数据生成失败：{err}")
