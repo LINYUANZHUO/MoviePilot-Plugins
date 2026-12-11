@@ -132,6 +132,33 @@ def _panel_titles(blocks: list) -> list:
     return result
 
 
+def _risk_group_titles(blocks: list) -> list:
+    """
+    取出风险分组的（数量, 标题）。
+
+    待处理改成直排后不再有 VExpansionPanelTitle，组头是 div.ptrk-risk-group，
+    内含 [标题文本, 数量 chip, hint]。按这个形状提取，与视觉结构一一对应。
+    """
+    result = []
+    for node in _components(blocks):
+        cls = str((node.get("props") or {}).get("class") or "").split()
+        if "ptrk-risk-group" not in cls:
+            continue
+        chips, texts = [], []
+        for child in node.get("content") or []:
+            inner: list = []
+            _walk(child, inner)
+            for item in inner:
+                if item.get("component") == "VChip":
+                    chips.append(item.get("text"))
+                c = str((item.get("props") or {}).get("class") or "").split()
+                if "ptrk-risk-group__title" in c and item.get("text"):
+                    texts.append(item.get("text"))
+        if chips and texts:
+            result.append((chips[0], texts[0]))
+    return result
+
+
 def _texts(blocks: list) -> list:
     """
     取出组件树里所有可读文本。
@@ -187,45 +214,57 @@ def test_unknown_risk_kind_goes_to_data_group():
 def test_empty_optional_group_is_not_rendered():
     """空的次要分组不渲染，否则页面会被一堆「0」撑长。"""
     risks = [_risk(RiskKind.SHARE_RATIO_LOW, RiskLevel.CRITICAL)]
-    titles = [t for _, t in _panel_titles(page._risk_panels(risks))]
+    titles = [t for _, t in _risk_group_titles(page._risk_section(risks))]
 
     assert "账号风险" in titles
     assert "可选优化" not in titles
 
 
-def test_empty_action_group_still_rendered_with_success():
+def test_empty_action_group_is_not_rendered_but_says_so():
     """
-    即使没有账号风险，也要显示这一组并明确说"没有账号风险"。
+    没有账号风险时，这一组不再渲染（直排后不存在「空面板说明」）。
 
-    如果直接隐藏，用户不知道是"真的没事"还是"插件没检查"。
+    **但「没事」必须由别处说出来**：原来靠一个写着「没有账号风险」的空面板，
+    那个面板的 46px 标题就是为了放这句话。直排之后这句话没有了落点，
+    所以改由顶部锚点的 hint 承担——`_stats_row` 在 action_count 为 0 时
+    输出「没有需要马上处理的事」。这条断言守的就是那个替代关系，
+    否则「真的没事」会变成「页面上什么都没有」，用户分不清两者。
     """
     risks = [_risk(RiskKind.RULE_INCOMPLETE, RiskLevel.INFO)]
-    panels = page._risk_panels(risks)
-    titles = {t: n for n, t in _panel_titles(panels)}
+    blocks = page._risk_section(risks)
+    titles = [t for _, t in _risk_group_titles(blocks)]
+    assert "账号风险" not in titles
 
-    # 空组的徽标显示对勾而不是数字 0：0 是个需要解读的数字，
-    # 而对勾一眼就知道"这里没事"。组本身仍然渲染，不能被隐藏。
-    assert titles.get("账号风险") == "✓"
-    texts = _texts(panels)
-    assert any("没有账号风险" in t for t in texts)
+    # 替代落点：锚点 hint 必须在无账号风险时明确说没事
+    report = Report(generated_at="2026-12-11 10:00:00",
+                    views=[_view("a.com")], risks=risks)
+    hero = page._stats_row({"total": 1}, report)
+    hints = [n.get("text", "") for n in _by_class(hero, "ptrk-anchor__hint")]
+    assert hints and "没有需要马上处理的事" in hints[0]
 
 
-def test_panel_count_matches_actual_risks():
-    """标题上的数字必须等于组内实际条数，不能是估算。"""
+def test_risk_group_count_matches_actual_cards():
+    """
+    组头的数字必须等于组内实际卡片数，不能是估算。
+
+    直排后判据比原来强：卡片是页面的直接子节点，可以精确数清，
+    不再需要「行数 <= n」这种容忍写法。
+    """
     risks = (
-        [_risk(RiskKind.CHECKIN_MISSING, RiskLevel.INFO, f"c{i}.com") for i in range(3)]
+        [_risk(RiskKind.SHARE_RATIO_LOW, RiskLevel.CRITICAL, f"c{i}.com") for i in range(3)]
         + [_risk(RiskKind.RULE_INCOMPLETE, RiskLevel.INFO, f"r{i}.com") for i in range(5)]
     )
-    panels = page._risk_panels(risks)
-    for count_text, title in _panel_titles(panels):
-        # 空组用对勾代替数字，跳过；非空组必须是真实条数
-        if count_text == "✓":
-            continue
-        n = int(count_text)
-        # 组内 table 的 tbody 行数应等于 n
-        bodies = _components([p for p in panels if title in str(p)])
-        rows = [b for b in bodies if b.get("component") == "tr"]
-        assert len(rows) - 1 <= n or n == 0
+    blocks = page._risk_section(risks)
+    # 按组头位置切段，数每段里的卡片
+    idx = [i for i, n in enumerate(blocks)
+           if "ptrk-risk-group" in str((n.get("props") or {}).get("class"))]
+    assert len(idx) == 2
+    for k, start in enumerate(idx):
+        end = idx[k + 1] if k + 1 < len(idx) else len(blocks)
+        cards = [n for n in blocks[start:end]
+                 if "ptrk-risk" in str((n.get("props") or {}).get("class")).split()]
+        count = int(_risk_group_titles([blocks[start]])[0][0])
+        assert count == len(cards), f"组头写 {count}，实际 {len(cards)} 张卡"
 
 
 def test_risk_rendered_as_cards_not_one_big_table():
@@ -237,7 +276,7 @@ def test_risk_rendered_as_cards_not_one_big_table():
     扫读顺序才是稳定的。
     """
     risks = [_risk(RiskKind.SHARE_RATIO_LOW, RiskLevel.CRITICAL, "x.com")]
-    panels = page._risk_panels(risks)
+    panels = page._risk_section(risks)
     cards = _by_class(panels, "ptrk-risk")
     assert len(cards) == 1
     # 严重级别必须有对应修饰类，颜色才挂得上
@@ -247,12 +286,37 @@ def test_risk_rendered_as_cards_not_one_big_table():
 
 
 def test_risk_cards_are_capped():
-    """风险卡超过上限时截断并说明，不能把整页撑成无限长。"""
+    """
+    风险卡超过上限时截断并说明。
+
+    直排之后截断比折叠时更要紧：折叠态至少有外壳挡着，直排就是一路铺到底。
+    说明文字也必须改口径——原来是「只显示前 N 条」，现在是
+    「这一组另有 N 条未列出，共 M 条」，用户才知道自己漏了多少。
+    """
+    n = page.MAX_RISK_CARDS + 5
     risks = [_risk(RiskKind.RULE_INCOMPLETE, RiskLevel.INFO, f"r{i}.com")
-             for i in range(page.MAX_RISK_CARDS + 5)]
-    panels = page._risk_panels(risks)
-    assert len(_by_class(panels, "ptrk-risk")) == page.MAX_RISK_CARDS
-    assert any("只显示前" in t for t in _texts(panels))
+             for i in range(n)]
+    blocks = page._risk_section(risks)
+    cards = [x for x in _by_class(blocks, "ptrk-risk")]
+    assert len(cards) == page.MAX_RISK_CARDS
+    texts = _texts(blocks)
+    assert any("另有" in t and str(n - page.MAX_RISK_CARDS) in t for t in texts), (
+        f"缺少「另有 N 条」说明，实际文本：{[t[:40] for t in texts]}")
+
+
+def test_risk_section_has_no_expansion_shell():
+    """
+    待处理不再套折叠外壳。
+
+    折叠在这里只做了一件事——把最该被读到的内容默认藏起来。守据是
+    「待处理区不能出现 VExpansionPanels」：一旦有人为了整齐把风险又包回
+    折叠面板，页面高度会立刻涨回 46px/组，而且风险重新变成「要点一下才看得见」。
+    """
+    risks = [_risk(RiskKind.SHARE_RATIO_LOW, RiskLevel.CRITICAL, "x.com")]
+    blocks = page._risk_section(risks)
+    kinds = {n.get("component") for n in _components(blocks)}
+    assert "VExpansionPanels" not in kinds
+    assert "VExpansionPanel" not in kinds
 
 
 # ---------------------------------------------------------------- 站点分组
@@ -497,7 +561,27 @@ def test_page_puts_numbers_before_details():
     assert iv, "整页必须有一个 .ptrk 根容器"
     root_children = iv[0]["content"]
     assert _by_class(root_children, "ptrk-hero"), "第一块应是数字条"
-    assert _by_class(root_children, "ptrk-meter"), "第二块应是可信度条"
+    hero = _by_class(root_children, "ptrk-hero")[0]
+    assert _by_class([hero], "ptrk-metrics"), "数字条里应有四格指标"
+
+    # 判据必须落到**右列内部**，不能是「整页里有 ptrk-trust」，也不能只到
+    # 「hero 里有」。_by_class 会递归走整棵树，只要节点还在这页里就找得到；
+    # 而 hero 本身是两列网格，把可信度从右列挪成 hero 的第三个子项，它仍然
+    # 「在 hero 里」，却会占满一整行、把右侧那一栏顶下去——正是这次想避免的
+    # 「可信度自成一整块」。所以要断言的是它挂在 ptrk-hero__right 下面。
+    right = _by_class([hero], "ptrk-hero__right")
+    assert right, "数字条没有右列容器 ptrk-hero__right"
+    assert _by_class(right, "ptrk-trust"), (
+        "可信度不在数字条的右列里，又变回了独立的一块"
+    )
+    direct = {
+        cls for b in root_children
+        for cls in str((b.get("props") or {}).get("class") or "").split()
+    }
+    assert "ptrk-trust" not in direct, (
+        "可信度跑到了顶层，成了数字条之后的独立一块（原来 131px 那块又回来了）"
+    )
+
     # 明细区在数字之后
     kinds = [b.get("component") for b in root_children]
     assert "VExpansionPanels" in kinds
@@ -553,6 +637,29 @@ def test_action_bar_explains_rerender_and_cooldown():
 
     # 纯文本不解析 Markdown，写了 ** 只会露出星号
     assert "**" not in joined, "纯文本里不要用 Markdown 粗体标记"
+
+
+def test_action_bar_notes_stack_vertically():
+    """
+    操作栏的三条说明必须**各占整行**，不能并成三列。
+
+    它们讲的是三件不同的事（检查要跑几十秒、摘要 90 秒冷却、导出范围），
+    读者是依次读的。并成三列时每列只有 329px、各折 2~3 行（1280px 实测），
+    看起来像三张互不相干的卡片，横着扫还容易读串行。
+
+    判据是 ``flex-basis: 100%`` 而不是 ``flex-wrap: wrap``：后者能不能换行
+    取决于剩余宽度，是碰运气——宽度足够时三条又并回一行，而且没有任何提示。
+    """
+    wide = _css_without_media()
+    rules = re.findall(r"\.ptrk-actions__note\s*\{([^}]*)\}", wide)
+    assert rules, "没有 .ptrk-actions__note 规则"
+    body = rules[0]
+    assert re.search(r"flex:\s*1\s+1\s+100%", body), (
+        f"说明项没有 flex: 1 1 100%，会被挤成多列：{rules[0]!r}"
+    )
+    assert "min-width:0" in body.replace(" ", ""), (
+        "可伸缩块缺 min-width: 0；flex 子项默认 auto，会被内容最小宽度撑开"
+    )
 
 
 def test_stats_row_counts_action_risks_separately():
@@ -784,6 +891,83 @@ def test_narrow_screen_media_query_exists():
         "没有窄屏媒体查询，手机宽度下站点行会被挤成一字一行"
 
 
+def _css_without_media() -> str:
+    """取出 ``_PAGE_CSS`` 里所有 ``@media`` 块**之外**的部分。
+
+    「宽屏写了什么」不能用全局 ``re.findall`` 判断：媒体查询里的同名规则
+    会一起被抓出来，于是「宽屏压到 34、窄屏还给 44」两条互相冒名，
+    改坏任意一边都可能被另一边掩盖。
+    """
+    css = re.sub(r"/\*.*?\*/", "", page._PAGE_CSS, flags=re.S)
+    parts: list = []
+    pos = 0
+    for match in re.finditer(r"@media[^{]+\{", css):
+        parts.append(css[pos:match.start()])
+        depth, i = 1, match.end()
+        while i < len(css) and depth:
+            if css[i] == "{":
+                depth += 1
+            elif css[i] == "}":
+                depth -= 1
+            i += 1
+        pos = i
+    parts.append(css[pos:])
+    return "\n".join(parts)
+
+
+def _panel_title_min_height(body: str):
+    """从一段 CSS 里取 ``.ptrk .v-expansion-panel-title`` 的 min-height 数值。
+
+    取不到返回 ``None``——让断言自己决定「没写」算不算失败，而不是在这里
+    抛异常把失败伪装成错误。
+    """
+    rules = re.findall(r"\.ptrk\s+\.v-expansion-panel-title\s*\{([^}]*)\}", body)
+    for rule in rules:
+        hit = re.search(r"min-height:\s*(\d+)px", rule)
+        if hit:
+            return int(hit.group(1))
+    return None
+
+
+def test_narrow_screen_panel_keeps_touch_target():
+    """
+    宽屏面板标题压到 34px，窄屏必须还给触摸下限。
+
+    这是本轮改动里**最容易顺手改坏**的一处。宽屏把 46px 压到 34px，是为了把
+    20 个站从 1080px 压到 800px —— 鼠标点击不吃 44px 的触摸标准，压得有理。
+    但同一份 CSS 也服务手机：34px 高的行，手指很容易点开相邻的站。
+
+    判据只能落在 CSS 上。组件树里宽窄两档**完全一样**（都是同一个
+    ``VExpansionPanelTitle``），树上看不出区别，唯一的区别是媒体查询——所以
+    这类回归在树断言里永远绿，只有截图或这条断言能抓到。
+
+    「一样」也要防：两边都写 34px 时窄屏等于没恢复，所以除了要求窄屏是 44，
+    还要求它**不等于**宽屏那个值。
+    """
+    wide = _css_without_media()
+    narrow = "\n".join(body for cond, body in _media_blocks() if "max-width" in cond)
+    assert narrow, "没有窄屏媒体查询"
+
+    wide_h = _panel_title_min_height(wide)
+    narrow_h = _panel_title_min_height(narrow)
+
+    assert wide_h == 34, (
+        f"宽屏面板标题 min-height 是 {wide_h}，应为 34；"
+        "46px 是 Vuetify 默认值，占页面高度 57%，不压下来就没法把清单缩到一屏"
+    )
+    assert narrow_h is not None, (
+        "窄屏没给 .ptrk .v-expansion-panel-title 写 min-height，"
+        "34px 会一路继承到手机上——手指点击与鼠标点击不是一个标准"
+    )
+    assert narrow_h >= 44, (
+        f"窄屏面板标题 min-height 是 {narrow_h}px，低于 44px 的触摸下限，"
+        "手机上容易点开相邻的站"
+    )
+    assert narrow_h != wide_h, (
+        f"宽窄两档都是 {narrow_h}px，窄屏等于没恢复触摸下限"
+    )
+
+
 def test_narrow_screen_keys_wrap_to_own_line():
     """
     窄屏下三条硬要求必须整块换到下一行。
@@ -818,9 +1002,14 @@ def test_narrow_screen_domain_is_not_truncated():
     窄屏下域名必须允许换行，不能被省略号截掉。
 
     宽屏给域名加了 ``text-overflow: ellipsis``：它和站名挤在同一行，截断是
-    必要的取舍。窄屏下域名独占一行，此时**截断只会丢信息**——
+    必要的取舍。窄屏下域名与站名同一行但仍可折行，此时**截断只会丢信息**——
     ``pt.example.com`` 和 ``pt.example.co`` 看起来一样，而这个站的域名恰恰
     是用户去 MP 里找它的唯一依据。
+
+    注意本条**只要求「可以换行」，不要求「强行换行」**。早先窄屏写的是
+    ``flex-basis: 100%``，于是域名独占一整行——而站名通常只有 3~8 个字符
+    （pt / hdsky / lemonhd），373px 的容器里「站名 + 域名」完全放得下。
+    那一行是白占的：20 个站 20 行、约 500px，实测窄屏总高从 2906 涨到 3343。
     """
     narrow = [body for cond, body in _media_blocks() if "max-width" in cond]
     joined = "\n".join(narrow)
@@ -834,6 +1023,18 @@ def test_narrow_screen_domain_is_not_truncated():
     )
     assert "white-space:normal" in body, \
         "窄屏下域名仍然 nowrap，长域名会顶出容器"
+
+    # 但不能反过来强行让它独占一行：flex-basis:100% 会让每站多一行
+    assert "flex-basis:100%" not in body, (
+        "窄屏下域名被强行推到独立一行；站名只有 3~8 个字符，"
+        "这一行是白占的（20 个站 = 约 500px）"
+    )
+    # 断言用正则而不是 replace(" ","") 后的字面量：多值简写（flex: 0 1 auto）
+    # 里的三个值之间是空格，去掉所有空格后会粘成 01auto，读的人很难看出
+    # 这条断言到底在找什么。
+    assert re.search(r"flex:\s*0\s+1\s+auto", rules[0]), (
+        f"窄屏下域名应可伸缩（flex: 0 1 auto），实际声明是 {rules[0]!r}"
+    )
 
 
 def test_site_list_does_not_overflow_narrow():
@@ -1016,10 +1217,16 @@ def test_hero_turns_clear_when_no_action_risk():
     assert any("没有需要马上处理的" in t for t in _texts(anchor_box))
 
 
-def test_empty_group_badge_is_check_not_zero():
-    """空组的徽标是对勾，不是 0。0 需要解读，对勾不需要。"""
-    titles = {t: n for n, t in _panel_titles(page._risk_panels([]))}
-    assert titles.get("账号风险") == "✓"
+def test_empty_risk_section_is_empty_list():
+    """
+    完全没有风险时不产出任何组头（直排后不存在「空组徽标」这回事）。
+
+    改版前空组用一个 ✓ 徽标的空面板表示「没事」，那是对的——否则用户
+    分不清「真的没事」和「插件没检查」。直排后那个面板连同 46px 标题一起
+    消失了，所以「没事」改由 build_page 的整块提示与锚点 hint 承担，
+    这里只守「不产出伪造的组头」。
+    """
+    assert page._risk_section([]) == []
 
 
 # ---------------------------------------------------------------- 可信度条
@@ -1031,21 +1238,20 @@ def test_trust_meter_reports_ratio_not_just_counts():
 
     「已核对 5 / 共 10」需要心算；「50% 原文已核对」一眼就知道。
     """
-    report = Report(generated_at="2026-12-09 11:00:00", views=[_view("a.com")], risks=[])
     stats = {"total": 10, "by_confidence": {"verified": 5, "unverified": 5}}
-    meter = page._trust_meter(stats, report)
+    strip = page._trust_strip(stats)
 
-    texts = _texts([meter]) + [meter["props"].get("aria-label", "")]
-    assert any("50% 原文已核对" in t for t in texts), texts
+    texts = _walk_texts(strip) + [strip["props"].get("aria-label", "")]
+    assert any("50%" in t for t in texts), texts
 
 
-def test_trust_meter_segments_match_counts():
+def test_trust_segments_match_counts():
     """分段条的宽度之和必须等于 100%，否则比例是错的。"""
     stats = {"total": 10, "by_confidence": {"verified": 6, "unverified": 3, "stale": 1}}
-    meter = page._trust_meter(stats, None)
+    strip = page._trust_strip(stats)
 
-    segs = [n for n in _components([meter])
-            if "ptrk-meter__seg" in str((n.get("props") or {}).get("class"))]
+    segs = [n for n in _components([strip])
+            if "ptrk-trust__seg" in str((n.get("props") or {}).get("class"))]
     widths = [float(re.search(r"width:([\d.]+)%", s["props"]["style"]).group(1)) for s in segs]
     assert len(widths) == 3
     assert abs(sum(widths) - 100.0) < 0.01
@@ -1059,17 +1265,124 @@ def test_trust_meter_never_green_when_mostly_unverified():
     这比不显示更危险。
     """
     stats = {"total": 10, "by_confidence": {"verified": 1, "unverified": 9}}
-    meter = page._trust_meter(stats, None)
-    verdicts = [n for n in _walk_texts(meter) if "可信度良好" in n]
+    strip = page._trust_strip(stats)
+    verdicts = [n for n in _walk_texts(strip) if "可信度良好" in n]
     assert not verdicts
-    assert any("可靠性偏低" in t for t in _walk_texts(meter))
+    assert any("多数未核对" in t for t in _walk_texts(strip))
 
 
-def test_trust_meter_empty_library_is_idle_not_success():
+def test_trust_strip_empty_library_is_idle_not_success():
     """规则库为空时不能显示绿色：没有数据不等于数据很好。"""
-    meter = page._trust_meter({"total": 0}, None)
-    assert any("规则库为空" in t for t in _walk_texts(meter))
-    assert not any("良好" in t for t in _walk_texts(meter))
+    strip = page._trust_strip({"total": 0})
+    assert any("还没有任何规则" in t for t in _walk_texts(strip))
+    assert not any("良好" in t for t in _walk_texts(strip))
+
+
+def test_trust_strip_incomplete_is_not_a_third_slice():
+    """
+    「缺关键信息」不能混进比例条那几个数字里。
+
+    ``incomplete_count`` 数的是「规则文本缺字段」，它与「已核对 / 未核对」
+    **正交**：一条未核对的规则同样可能是完整的。但原来它和那两个数字并排、
+    字号字重一模一样，读起来就是「已核对 17 + 未核对 7 + 缺信息 6」——
+    17+7+6=30 而总数是 24，用户会开始怀疑哪一组数字是错的。
+
+    判据落在**类名**上：它必须是 aside 而不是 item。类名决定了它是
+    「图例的一项」还是「一句补充」，也就是用户会不会拿它去参与加法。
+    """
+    strip = page._trust_strip({
+        "total": 24,
+        "by_confidence": {"verified": 17, "unverified": 7},
+        "incomplete_count": 6,
+    })
+    asides = _by_class([strip], "ptrk-trust__aside")
+    assert asides, "「缺关键信息」没有独立的类名，会被当成比例条的一项"
+    text = _text_of(asides[0])
+    assert "6" in text
+    # 「另有」是让它读起来像补充而不是一项的关键词
+    assert "另有" in text, f"读起来仍像并列的一项：{text!r}"
+
+    # 而且它不能同时出现在 item 里
+    items = _by_class([strip], "ptrk-trust__item")
+    assert not any("缺" in _text_of(i) or "缺" in str(_walk_texts(i))
+                   for i in items), "同一个数字既在 aside 又在 item 里"
+
+
+def test_site_row_state_chip_has_single_auto_margin():
+    """
+    站点行里**只能有一个** ``margin-left: auto``。
+
+    这是截图才发现的一处：``.ptrk-row__keys`` 和 ``.ptrk-row__state``
+    曾经各带一个 auto，两个 auto 会平分剩余空间 —— 硬要求被推到行中间、
+    状态码贴到行尾，中间空出半行宽（1280px 下实测 470px）。页面看起来像
+    「右边掉了一块」。
+
+    更麻烦的是**两种行落点不一致**：无规则的行只有一句话 + 状态码，
+    状态码停在 x≈354；有规则的行停在 x≈1259。同一张清单里两个落点，
+    扫读时视线每行都要重找一次。
+
+    判据用 CSS 原文：``auto`` 出现在几个类上就数几个。组件树上看不出
+    任何区别——两边都是「一句话 + 一个 chip」。
+    """
+    css = re.sub(r"/\*.*?\*/", "", page._PAGE_CSS, flags=re.S)
+    wide = _css_without_media()
+
+    def has_auto(cls: str) -> bool:
+        for rule in re.findall(r"\." + cls + r"\s*\{([^}]*)\}", wide):
+            if re.search(r"margin-left:\s*auto", rule):
+                return True
+        return False
+
+    # keys 与 none 是**互斥的两个分支**：有规则的行放 keys，没规则的行放
+    # none。同一行只会出现其中一个，所以各带一个 auto 是对的——它俩是同一个
+    # 位置的两个候选。真正不能同时出现的是「候选位置」与「状态码」。
+    filler = [c for c in ("ptrk-row__keys", "ptrk-row__none") if has_auto(c)]
+    assert filler, "内容块没吃剩余空间，状态码不会贴到行尾"
+    assert not has_auto("ptrk-row__state"), (
+        "状态码自己也写了 margin-left: auto；它和内容块的 auto 会平分剩余空间，"
+        "状态码落点随内容长度漂移，同一张清单里两种行尾"
+    )
+
+    # 两种行必须共用同一套机制：只有一个 auto 来源，而且都能顶到行尾。
+    # 少一个（比如只有 keys 有 auto、none 没有），无规则的行状态码就停在
+    # 中间——实测两条行尾相差 835px。
+    for cls in ("ptrk-row__keys", "ptrk-row__none"):
+        assert has_auto(cls), (
+            f".{cls} 没写 margin-left: auto；这一支的行尾会和另一支对不齐"
+        )
+
+
+def test_page_vertical_gap_is_not_uniform():
+    """
+    ``.ptrk`` 的 ``gap`` 不能是旧那个 14px。
+
+    这一页有 16~20 个子项，统一 14px 就是 15~19 段、合计 210~266px 纯空白，
+    比整个顶部数字条（129px）还高。而真正需要「隔开」的只有区块之间那两三处；
+    组头与它自己的卡片之间、面板与面板之间本来就该贴紧。
+
+    改法是把大间距交给区块标题自己（``.ptrk-sec`` 的 margin-top），
+    根容器只留一点呼吸感。判据只能落在数值上：组件树里间距是 CSS 的事。
+    """
+    wide = _css_without_media()
+    root = re.findall(r"\.ptrk\s*\{([^}]*)\}", wide)
+    assert root, "没有 .ptrk 根容器规则"
+    body = root[0].replace(" ", "")
+    hit = re.search(r"gap:(\d+)px", body)
+    assert hit, f"根容器没写 px 间距：{body!r}"
+    gap = int(hit.group(1))
+    assert gap <= 8, (
+        f"根容器 gap 是 {gap}px；16 个子项会累积出 {gap * 15}px 纯空白，"
+        "大间距应该交给 .ptrk-sec 自己"
+    )
+
+    sec = re.findall(r"\.ptrk-sec\s*\{([^}]*)\}", wide)
+    assert sec, "没有 .ptrk-sec 规则"
+    top = re.search(r"margin-top:(\d+)px", sec[0].replace(" ", ""))
+    assert top, "区块标题没写 margin-top，换话题的信号就没了"
+    assert int(top.group(1)) > gap, (
+        f"区块间距（{top.group(1)}px）没有大于组内间距（{gap}px），"
+        "区块之间反而不如组内元素之间松"
+    )
 
 
 def _walk_texts(node) -> list:
@@ -1087,21 +1400,23 @@ def _walk_texts(node) -> list:
 # ---------------------------------------------------------------- 提示文案
 
 
-def test_source_explanation_is_split_into_short_lines():
+def test_source_explanation_is_one_short_line():
     """
-    数据来源说明必须拆成多行短文本。
+    数据来源说明压成一行，且长度受控。
 
-    原来是一整段长文本塞进 VAlert，对话框底部会把最后一行切掉
-    （用户截图里「站点规...」就是被切掉的尾巴）。拆行后每行都短，
-    怎么折行都不会丢字。
+    改版前它是一个 VAlert，两行共 59px，占据首屏近十分之一的高度，
+    只为解释两个词。现在并进数字条作为脚注，仍是独立节点（.ptrk-hero-note），
+    所以「会不会被对话框底部切掉」的旧风险变成「单行是否过长」：
+    超过约 60 字在窄屏会折成三行，反而不如原来的两行。
     """
+    note = page._source_note()
+    assert isinstance(note, str), "说明应当是纯字符串，不再拼组件树"
+    assert "原文已核对" in note
+    assert len(note) <= 70, f"单行过长会折成多行：{len(note)} 字"
+
     blocks = page.build_page(None, {}, [])
-    alerts = [n for n in _components(blocks) if n.get("component") == "VAlert"]
-    tail = next(a for a in alerts if "原文已核对" in str(a))
-    lines = [_text_of(c) for c in tail.get("content") or []]
-    lines = [x for x in lines if x]
-    assert len(lines) >= 2, "长说明必须拆行"
-    assert all(len(x) < 80 for x in lines), [len(x) for x in lines]
+    notes = _by_class(blocks, "ptrk-hero-note")
+    assert notes, "说明必须以 .ptrk-hero-note 存在，否则被静默丢掉"
 
 
 def test_source_explanation_is_at_the_top():
@@ -1125,33 +1440,46 @@ def test_source_explanation_is_at_the_top():
     assert blocks[0]["component"] == "style", "style 必须最先"
 
     # 页面外面还套着一层 .ptrk 根节点（_page() 的固定结构），所以「最上方」
-    # 指的是**根节点的第一个子节点**，不是 blocks[1]。这里连根节点结构一起
+    # 指的是**根节点的前几个子节点**，不是 blocks[1]。这里连根节点结构一起
     # 断言，避免判据自己写错层级还以为在验插件。
     body = blocks[1]
     assert body.get("component") == "div" and (
         (body.get("props") or {}).get("class") == page.ROOT_CLASS), (
         f"第二个节点应当是 .ptrk 根容器，实际是 {body.get('component')!r}"
     )
-    first = (body.get("content") or [])[0]
-    assert first.get("component") == "VAlert", (
-        f"页面第一个内容节点应当是来源说明（VAlert），实际是 "
-        f"{first.get('component')!r}"
-    )
-    text = str(first)
-    assert "原文已核对" in text, "最上方那条提示不是来源说明"
-    assert "不访问 PT 站点页面" in text, "来源说明缺少「不访问站点」这句"
+    children = body.get("content") or []
+
+    # 顺序：hero（数字+可信度） → hero-note（释义） → 其余。
+    # **释义必须排在「待处理」与「站点清单」之前**，这是因果顺序：
+    # 它解释的那两个词出现在后面每一块里。
+    idx_hero = next(i for i, n in enumerate(children)
+                    if "ptrk-hero" in str((n.get("props") or {}).get("class")).split())
+    idx_note = next(i for i, n in enumerate(children)
+                    if "ptrk-hero-note" in str((n.get("props") or {}).get("class")).split())
+    assert idx_note == idx_hero + 1, (
+        f"释义应紧跟数字条，实际 hero 在 {idx_hero}、释义在 {idx_note}")
+
+    text = _text_of(children[idx_note])
+    assert "原文已核对" in text, "紧跟数字条的那行不是来源说明"
 
     # 还要确认它排在可信度条之前。只断言「第一个是它」不够：将来在它前面
     # 插一个别的东西（比如采集错误提示）时，那条断言会失败但问题未必是
     # 位置错误；而可信度条是个稳定的锚点，两者相对顺序才是真正在意的。
+    #
+    # 改版后这条相对顺序**在组件树里已经不存在了**：释义不再是独立一段，
+    # 它就是数字条下面那一行，而可信度条现在长在数字条右侧——两者是
+    # 「上下相邻」而不是「先后出现」。所以判据换成「释义紧跟在数字条之后」，
+    # 那才是现在唯一还成立的因果顺序说法（见上一条断言）。
+    # 保留这个函数名，是因为它守的东西没变：释义必须让用户在看到
+    # 「已核对 71%」的**同一眼**里读到，而不是滚到别处才补上。
     order: list = []
     _walk(blocks, order)
-    note_index = next(
+    note_text_idx = next(
         i for i, n in enumerate(order)
-        if n.get("component") == "VAlert" and "原文已核对" in str(n))
-    meter_index = next(
-        i for i, n in enumerate(order) if n.get("props", {}).get("class") == "ptrk-meter")
-    assert note_index < meter_index, (
-        "来源说明排在了可信度条之后，用户会先看到「原文已核对」的百分比"
-        "和一个没解释的术语"
+        if n.get("props", {}).get("class") == "ptrk-hero-note")
+    trust_idx = next(
+        i for i, n in enumerate(order) if n.get("props", {}).get("class") == "ptrk-trust")
+    assert note_text_idx > trust_idx, (
+        "释义应当排在可信度图例之后（同一个视觉块里，紧贴在图例下方），"
+        "而不是插在数字与图例之间把它们割开"
     )

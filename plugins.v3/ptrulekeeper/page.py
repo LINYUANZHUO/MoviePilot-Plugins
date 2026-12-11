@@ -421,7 +421,7 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
         _metric("缺档案站点", no_rule_count,
                 "已配 MP 但没规则" if no_rule_count else "全部有档案",
                 "warn" if no_rule_count else "ok"),
-        _metric("规则库", total_rules, "见下方可信度" if total_rules else "还没有任何规则"),
+        _metric("规则库", total_rules, "含未核对与过期" if total_rules else "还没有任何规则"),
     ]
 
     return _node(
@@ -429,9 +429,17 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
         content=[
             _node("ptrk-anchor" + ("" if risky else " ptrk-anchor--clear"),
                   content=anchor_content),
-            _node("ptrk-metrics", content=metrics),
+            _node("ptrk-hero__right", content=[
+                _node("ptrk-metrics", content=metrics),
+                _trust_strip(stats),
+            ]),
         ],
     )
+
+
+def _hero_note() -> dict:
+    """顶部那句释义。单独成函数是为了让 build_page 里能一眼看出它的位置。"""
+    return _node("ptrk-hero-note", _source_note())
 
 
 def _dot_class(tone: str) -> str:
@@ -440,16 +448,18 @@ def _dot_class(tone: str) -> str:
             "bad": "ptrk-dot ptrk-dot--bad"}.get(tone, "ptrk-dot ptrk-dot--idle")
 
 
-def _trust_meter(stats: Dict[str, Any], report: Optional[Report]) -> dict:
+def _trust_strip(stats: Dict[str, Any]) -> dict:
     """
-    规则库可信度条。
+    可信度：一条分段比例 + 一行图例，嵌在数字条右侧的下沿。
 
-    这个模块的唯一目的是让用户看到"数据质量"，而不是"系统运行正常"。
-    一个规则库有 80% 未核对时，页面绝不能给绿色对勾——所以判断结论和
-    颜色都由「已核对占比」算出来，不能写死。
+    它原本是独立一段 131px 高的模块，讲的和数字条是同一件事（规则库有多可信），
+    却占掉一整个横条。并进数字条后，「规则 14 条」这个数字旁边紧跟着就是
+    「已核对 8 / 未核对 4 / 过期 2」，读的人不用在屏幕上下找一个解释。
 
-    比例用一条分段条表达，不用 VProgressLinear：宿主没有实现那个组件，
-    写了不会报错，只会静默少一块。
+    **比例条不能换成 VProgressLinear**：宿主没有实现那个组件，写了不报错，
+    只会静默少一块。分段条用 ``width`` 百分比自己画。
+
+    「规则库为空」时不给 0%：0/0 没有意义，说「还没有任何规则」更准确。
     """
     total = stats.get("total", 0)
     by_conf = stats.get("by_confidence") or {}
@@ -459,21 +469,13 @@ def _trust_meter(stats: Dict[str, Any], report: Optional[Report]) -> dict:
     incomplete = stats.get("incomplete_count", 0)
 
     if total == 0:
-        verdict, tone = "规则库为空", "idle"
+        verdict, tone = "还没有任何规则", "idle"
     elif verified / total >= 0.6:
         verdict, tone = "可信度良好", "ok"
     elif verified / total >= 0.3:
-        verdict, tone = "部分规则未核对", "warn"
+        verdict, tone = "部分未核对", "warn"
     else:
-        verdict, tone = "可靠性偏低，多数规则未核对", "bad"
-
-    ratio = int(round(verified / total * 100)) if total else 0
-
-    head: List[dict] = [
-        _node("ptrk-meter__title", "规则库可信度"),
-        _node(f"ptrk-meter__verdict ptrk-meter__verdict--{tone}", verdict),
-        _node("ptrk-meter__ratio", f"{ratio}% 原文已核对" if total else "—"),
-    ]
+        verdict, tone = "多数未核对", "bad"
 
     bar: List[dict] = []
     if total:
@@ -482,48 +484,44 @@ def _trust_meter(stats: Dict[str, Any], report: Optional[Report]) -> dict:
                 continue
             bar.append({
                 "component": "div",
-                "props": {"class": f"ptrk-meter__seg ptrk-meter__seg--{seg}",
+                "props": {"class": f"ptrk-trust__seg ptrk-trust__seg--{seg}",
                           "style": f"width:{count / total * 100:.4f}%"},
             })
 
     legend: List[dict] = [
-        _node("ptrk-meter__legend-item", content=[
-            _node("ptrk-dot ptrk-dot--ok"),
-            _span("已核对 "), _b(str(verified)),
-        ]),
-        _node("ptrk-meter__legend-item", content=[
-            _node("ptrk-dot ptrk-dot--warn"),
-            _span("未核对 "), _b(str(unverified)),
-        ]),
+        _node(f"ptrk-trust__verdict ptrk-trust__verdict--{tone}", verdict),
     ]
-    if stale:
-        legend.append(_node("ptrk-meter__legend-item", content=[
-            _node("ptrk-dot ptrk-dot--bad"),
-            _span("可能过时 "), _b(str(stale)),
+    if total:
+        ratio = int(round(verified / total * 100))
+        legend.append(_node("ptrk-trust__item", content=[
+            _node("ptrk-dot ptrk-dot--ok"), _span(f"已核对 {verified} · {ratio}%"),
         ]))
-    if incomplete:
-        legend.append(_node("ptrk-meter__legend-item", content=[
-            _span("缺关键信息 "), _b(str(incomplete)),
+        legend.append(_node("ptrk-trust__item", content=[
+            _node("ptrk-dot ptrk-dot--warn"), _span(f"未核对 {unverified}"),
         ]))
-    legend.append(_node("ptrk-meter__legend-item",
-                        content=[_span("共 "), _b(str(total)), _span(" 条")]))
+        if stale:
+            legend.append(_node("ptrk-trust__item", content=[
+                _node("ptrk-dot ptrk-dot--bad"), _span(f"可能过时 {stale}"),
+            ]))
+        if incomplete:
+            # 「缺关键信息」必须明确标成**不在上面这个比例里**。
+            # 它数的是「规则文本缺字段」，和「已核对/未核对」是两个正交的维度：
+            # 一条未核对的规则同样可能是完整的，反之亦然。原来它和图例里那几项
+            # 并排、字号字重一模一样，读起来就是「已核对 17 + 未核对 7 + 缺信息 6」，
+            # 而 17+7+6=30 与总数 24 差 6 —— 用户会开始怀疑哪一组数字是错的。
+            # 加「另有」并降一档颜色，把它从「分段的一格」改成「一句补充」。
+            legend.append(_node(
+                "ptrk-trust__aside",
+                f"另有 {incomplete} 条规则缺字段",
+            ))
 
     content: List[dict] = [
-        _node("ptrk-meter__head", content=head),
-        _node("ptrk-meter__bar", content=bar,
-              role="img",
-              **{"aria-label": f"规则库共 {total} 条，已核对 {verified} 条，未核对 {unverified} 条"}),
-        _node("ptrk-meter__legend", content=legend),
+        _node("ptrk-trust__bar", content=bar, role="img",
+              **{"aria-label": (f"规则库共 {total} 条，已核对 {verified} 条，"
+                                f"未核对 {unverified} 条") if total else "规则库为空"}),
+        _node("ptrk-trust__legend", content=legend),
     ]
-    if total and verified / total < 0.6:
-        content.append(_muted(
-            "未核对的规则可能与你账号的适用条款不同。建议逐条对照站点规则页后标为「原文已核对」。",
-            "text-caption text-medium-emphasis mt-2",
-        ))
-    if report is not None:
-        content.append(_muted(f"上次检查：{report.generated_at}",
-                              "text-caption text-disabled mt-1"))
-    return _node("ptrk-meter", content=content)
+    return _node("ptrk-trust", content=content)
 
 
 def _expansion_panels(panels: List[dict], multiple: bool = True) -> dict:
@@ -847,7 +845,7 @@ def _site_group_head(title: str, count: int, color: str, hint: str) -> dict:
     """
     return _node("ptrk-group", content=[
         _node("ptrk-group__title", title),
-        _chip(str(count), color),
+        _chip(str(count), color, size="x-small"),
         _node("ptrk-group__hint", hint),
     ])
 
@@ -902,10 +900,12 @@ def _site_row(view: SiteView) -> List[dict]:
 
     rule = view.rule
     if rule is None:
+        # 这一句讲**事实**（没有档案、因此不知道要求），右侧状态码讲**动作**
+        # （去补上）。两者互补，不是同一句话说两遍——所以句子里不要再塞
+        # 「待补充」之类的字样。
         row.append(_node("ptrk-row__none", "没有规则档案——不知道它的要求"))
         row.append(_chip("待补充", "warning", **{"class": "ptrk-row__state"}))
         return row
-
     row.append(_node("ptrk-row__keys", content=_key_items(rule)))
     conf = rule.effective_confidence()
     row.append(_chip(conf.label, _CONFIDENCE_COLORS.get(conf, "grey"),
@@ -961,32 +961,40 @@ def _group_risks(risks: List[Risk]) -> Dict[str, List[Risk]]:
     return groups
 
 
-def _risk_panels(risks: List[Risk]) -> List[dict]:
+def _risk_section(risks: List[Risk]) -> List[dict]:
     """
-    风险分组的折叠区。
+    待处理：按「要不要现在动手」分组，**不再套折叠外壳**。
 
-    每组的标题带数量，展开后才是明细。只有「账号风险」在为空时也保留：
-    如果直接隐藏，用户不知道是"真的没事"还是"插件没检查"。
+    折叠外壳在这里只做了一件事：把三条风险藏起来。代价是一个 46px 的标题行
+    加一圈边框——而展开后要看的本来就只有三五行。风险是页面上**最该被读到**
+    的内容，默认藏起来需要用户先点一次，等于让它排在站点清单之后。
+
+    直排时每组的说明文字仍然保留：分组名（「账号风险」）本身不解释什么叫
+    「账号风险」，少了那一句，用户得自己猜哪条该现在动手。
+
+    超过 ``MAX_RISK_CARDS`` 条时给一行「另有 N 条」而不是全部铺开：
+    十几条风险直排会让页面长得看不到头，而真正需要处理的一般就在前面几条。
     """
     grouped = _group_risks(risks)
-    panels: List[dict] = []
+    out: List[dict] = []
     for key, title, hint, color in _RISK_GROUPS:
         items = grouped.get(key) or []
-        if not items and key != GROUP_ACTION:
+        if not items:
             # 空的次要分组直接不显示，避免页面被一堆「0」占满
             continue
-        if items:
-            body: List[dict] = [_muted(hint)] + _risk_cards(items)
-        else:
-            body = [{
-                "component": "VAlert",
-                "props": {"type": "success", "variant": "tonal",
-                          "density": "compact", "class": "mb-2",
-                          "text": "没有账号风险。"},
-            }]
-        panels.append(_panel(title, len(items),
-                             color if items else "success", body))
-    return panels
+        out.append(_node("ptrk-risk-group", content=[
+            _node("ptrk-risk-group__title", title),
+            _chip(str(len(items)), color),
+            _node("ptrk-risk-group__hint", hint),
+        ]))
+        for risk in items[:MAX_RISK_CARDS]:
+            out.append(_risk_card(risk))
+        if len(items) > MAX_RISK_CARDS:
+            out.append(_muted(
+                f"这一组另有 {len(items) - MAX_RISK_CARDS} 条未列出，"
+                f"共 {len(items)} 条。完整的结构化数据可通过插件 /report 接口获取。"
+            ))
+    return out
 
 
 # ---------------------------------------------------------------------- 单站详情
@@ -1274,35 +1282,20 @@ def _page(root: List[dict]) -> List[dict]:
             _node(ROOT_CLASS, content=root)]
 
 
-def _source_note() -> dict:
+def _source_note() -> str:
     """
-    数据来源与「原文已核对」的释义，放在页面**最上方**。
+    数据来源与「原文已核对」的释义，**压成一行**放进顶部数字条。
 
-    这段说明解释的是下面反复出现的那两个词。曾经放在页面最底部，结果是：
-    用户先看到可信度条上的「0% 原文已核对」和表格里的「未核对」标签，自己
-    形成了一个理解（多半是「插件觉得这规则不可信」），滚到底部才读到正确的
-    释义（是「你还没亲自对照过站点原文」，与规则本身对不对无关）——第一印象
-    已经形成，说明改变不了判断。
+    这段说明解释的是页面里反复出现的那两个词。它单独占一条 59px 的 VAlert 时，
+    读起来像「免责声明」——用户会跳过；而跳过之后，「已核对 / 未核对」
+    全靠自己猜。并进数字条后，它紧贴着「已核对 8 · 71%」这一行，
+    成为那个标签的注解，而不是一段可以无视的声明。
 
-    **位置服从因果顺序：前提性说明必须排在它要解释的内容之前。** 排在后面
-    等于先给结论再附免责声明。
-
-    拆成两行而不是一整段长文本：单行超长时宿主对话框底部会把最后一行切掉
-    （用户截图里「站点规...」就是被切掉的尾巴），拆行后每行都短，怎么折行
-    都不会丢字。
+    只保留「是什么」，删掉「不会自动更新」那半句：它属于使用说明，
+    已经写在操作栏与 README 里，在首屏重复第三遍只是占用高度。
     """
-    return {
-        "component": "VAlert",
-        "props": {
-            "type": "info", "variant": "tonal", "density": "compact",
-        },
-        "content": [
-            _node("", "「原文已核对」表示你确认过这条规则与站点原文一致；"
-                      "「未核对」是内置预置或他人分享的起点数据。"),
-            _node("", "本插件不访问 PT 站点页面，规则数据不会自动更新——"
-                      "站点规则变更需要你自己重新核对。"),
-        ],
-    }
+    return ("「原文已核对」= 你确认过这条规则与站点原文一致；"
+            "「未核对」= 内置预置或他人分享的起点数据，请对照站点原文后自行核对。")
 
 
 def build_page(
@@ -1327,19 +1320,17 @@ def build_page(
 
     root: List[dict] = []
 
-    # ---- 顶部：释义先行 ----
+    # ---- 顶部：数字条（含释义与可信度） ----
     #
-    # 这段说明解释的是下面反复出现的「原文已核对 / 未核对」。它在最底部时，
-    # 用户已经在可信度条和表格里见过这两个词并形成了自己的理解，读到释义
-    # 也改不回来。前提排在结论之前，才可能起作用。
-    root.append(_source_note())
-
-    # ---- 顶部：数字条 + 可信度条 ----
+    # 原来这里是四块：说明条 59 + 锚点 122 + 可信度条 131 + 操作栏 33，中间还
+    # 夹着 50px 间距，合计 395px —— 700px 高的弹窗里，用户要滚过半屏才看到
+    # 第一个站点。四块讲的其实是同一件事（现在什么状态、这些数字可不可信），
+    # 拆成四段只是让每一段都长着一张「另一个话题」的脸。
     #
-    # 原来这里是整张黄色告警卡，把所有说明摊开写，一屏看不到重点。
-    # 现在先给数字与比例，说明收进折叠区：用户想深究才展开。
+    # 现在是一块：数字 + 比例条 + 一句释义。释义仍在**数字之前**读不到，
+    # 但它紧跟在本页所有标签的第一次出现处，因果顺序没有颠倒。
     root.append(_stats_row(stats, report))
-    root.append(_trust_meter(stats, report))
+    root.append(_hero_note())
 
     # ---- 采集错误 ----
     if errors:
@@ -1351,13 +1342,11 @@ def build_page(
             },
         })
 
-    root.append(_action_bar(plugin_id))
-
-    # ---- 待处理：按「要不要现在动手」分组折叠 ----
+    # ---- 待处理：按「要不要现在动手」分组直排 ----
     if report is not None:
         if report.risks:
             root.append(_section("待处理", len(report.risks)))
-            root.append(_expansion_panels(_risk_panels(report.risks)))
+            root.extend(_risk_section(report.risks))
         else:
             # 无风险时不建空的分组：一组「0」既没有信息量，又让人以为页面没加载完
             root.append({
@@ -1399,6 +1388,14 @@ def build_page(
             [_site_panel(v) for v in items[:MAX_ROWS]], multiple=False))
         if len(items) > MAX_ROWS:
             root.append(_muted(f"这一组只列出前 {MAX_ROWS} 个，共 {len(items)} 个。"))
+
+    # ---- 操作栏放最后 ----
+    #
+    # 三个按钮是「看完之后再决定做什么」的动作，不是入口。原来放在顶部时，
+    # 首屏 700px 里有近 50px 被按钮与三行说明占掉，而这 50px 换来的只是
+    # 「我现在就能点」——用户连页面里有什么都还没看到，点了也不知道结果意味着什么。
+    # 放到清单之后，滚到底部的人正好是已经看完的人。
+    root.append(_action_bar(plugin_id))
 
     # ---- 数据来源说明已移到页面顶部 ----
     #

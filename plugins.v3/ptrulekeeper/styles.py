@@ -22,10 +22,53 @@ PTRuleKeeper 页面样式。
 PAGE_CSS = """
 /* 全部规则限定在 .ptrk 下：这段 CSS 会被插进宿主主文档的 <head>，
    裸选择器（.v-card / html / body）会改到整个主程序。 */
-.ptrk { display: flex; flex-direction: column; gap: 14px; }
+/* 子项之间**不能统一 14px**：这一页有 16 个子项，统一 14px 就是 15 段、
+   合计 224px 纯空白——比整个顶部数字条还高。而真正需要「隔开」的只有区块
+   之间那两三处，组头与它自己的卡片之间、面板与面板之间本来就该贴紧。
+   所以默认 5px（同组内元素的呼吸感），区块标题自己带上方间距（见 .ptrk-sec）。 */
+.ptrk { display: flex; flex-direction: column; gap: 5px; }
 
 /* ---- 顶部：单一锚点 + 参考指标 ---- */
-.ptrk-hero { display: grid; grid-template-columns: minmax(200px, 0.9fr) 2.4fr; gap: 10px; }
+.ptrk-hero { display: grid; grid-template-columns: minmax(200px, 0.9fr) 2.4fr; gap: 10px;
+              align-items: stretch; }
+/* 右侧上下两段：四格指标 + 一条可信度。min-width:0 让网格列能被压缩，
+   否则「规则库可信度」这类 nowrap 文本会把整列撑开。 */
+.ptrk-hero__right { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+
+/* ---- 顶部释义：一行小字，紧跟数字 ----
+   它解释的是「已核对 / 未核对」两个标签，所以必须贴着可信度图例，
+   不能落成页面底部的一段免责声明。overflow-wrap 保证长句在窄屏折行
+   而不是横向溢出。 */
+.ptrk-hero-note { font-size: .72rem; line-height: 1.5;
+                  color: rgba(var(--v-theme-on-surface), .5);
+                  overflow-wrap: anywhere; }
+
+/* ---- 可信度：分段条 + 图例 ----
+   原来它是一整段独立模块（131px），讲的和数字条同一件事。并进 hero 后
+   只保留条与图例，标题「规则库可信度」由结论文字承担。 */
+.ptrk-trust { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ptrk-trust__bar { display: flex; height: 6px; border-radius: 3px; overflow: hidden;
+                   background: rgba(var(--v-theme-on-surface), .08); }
+.ptrk-trust__seg { height: 100%; }
+.ptrk-trust__seg--ok { background: rgb(var(--v-theme-success)); }
+.ptrk-trust__seg--warn { background: rgb(var(--v-theme-warning)); }
+.ptrk-trust__seg--bad { background: rgb(var(--v-theme-error)); }
+.ptrk-trust__legend { display: flex; align-items: center; flex-wrap: wrap;
+                      gap: 2px 12px; font-size: .71rem; line-height: 1.4;
+                      color: rgba(var(--v-theme-on-surface), .55); }
+.ptrk-trust__item { display: inline-flex; align-items: center; gap: 4px;
+                    white-space: nowrap; }
+.ptrk-trust__verdict { font-size: .71rem; font-weight: 600; white-space: nowrap; }
+/* 「另有 N 条规则缺字段」：它**不是**比例条的一段，而是正交维度的一句补充。
+   用斜线分隔 + 更淡的颜色，让它看起来像注解而不是第三个数字。 */
+.ptrk-trust__aside { font-size: .7rem;
+                     color: rgba(var(--v-theme-on-surface), .42);
+                     padding-left: 10px;
+                     border-left: 1px solid rgba(var(--v-theme-on-surface), .14); }
+.ptrk-trust__verdict--ok { color: rgb(var(--v-theme-success)); }
+.ptrk-trust__verdict--warn { color: rgb(var(--v-theme-warning)); }
+.ptrk-trust__verdict--bad { color: rgb(var(--v-theme-error)); }
+.ptrk-trust__verdict--idle { color: rgba(var(--v-theme-on-surface), .5); }
 
 .ptrk-anchor { position: relative; display: flex; flex-direction: column;
                padding: 14px 16px; border-radius: 12px; overflow: hidden;
@@ -100,7 +143,9 @@ PAGE_CSS = """
 .ptrk-dot--idle { background: rgba(var(--v-theme-on-surface), .3); }
 
 /* ---- 区块标题：竖线 + 标题 + 数量 + 一条延伸到右边的细线 ---- */
-.ptrk-sec { display: flex; align-items: center; gap: 8px; margin-top: 2px; }
+/* 区块标题承担「换一个话题」的信号，间距给在这里而不是根容器的 gap 上：
+   只有三处需要这么大的间隔，根容器统一给就会变成 16 处都空 14px。 */
+.ptrk-sec { display: flex; align-items: center; gap: 8px; margin-top: 12px; }
 /* 配置表单里 VRow 之间没有 gap，分区标题必须自己撑开上方空白，
    否则会紧贴上一个输入框的说明文字，被读成那段说明的一部分。 */
 .ptrk-sec--spaced { margin-top: 26px; margin-bottom: 4px; }
@@ -113,18 +158,35 @@ PAGE_CSS = """
                   background: rgba(var(--v-theme-on-surface), .12); }
 
 /* ---- 折叠面板：标题行高度与字重，让分组读起来像"分组" ---- */
+/* 面板高度是整个页面最大的成本：20 个站 × 每站 54px = 1080px，占全页 57%。
+   46px 是 Vuetify 的默认触摸下限，站点行内容只有 23px —— 也就是说一半高度
+   是外壳。宽屏把标题压到 34，靠上下内边距而不是 min-height 撑开；
+   **窄屏媒体查询里恢复 44**：手指点击与鼠标点击不是一个标准。 */
 .ptrk .v-expansion-panel { border-radius: 10px !important;
-                           border: 1px solid rgba(var(--v-theme-on-surface), .08); }
-.ptrk .v-expansion-panel + .v-expansion-panel { margin-top: 6px; }
-.ptrk .v-expansion-panel-title { min-height: 46px !important; padding-inline: 12px !important; }
+                           border: 1px solid rgba(var(--v-theme-on-surface), .07); }
+.ptrk .v-expansion-panel + .v-expansion-panel { margin-top: 1px; }
+.ptrk .v-expansion-panel-title { min-height: 34px !important;
+                                 padding-inline: 12px !important;
+                                 padding-block: 4px !important; }
 .ptrk .v-expansion-panel-title__overlay { border-radius: 10px; }
 .ptrk .v-expansion-panel-text__wrapper { padding: 0 12px 12px !important; }
 .ptrk-panel-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }
 .ptrk-panel-title__text { font-size: .84rem; font-weight: 600;
                           color: rgb(var(--v-theme-on-surface)); }
 
+/* ---- 待处理：组头 + 直排卡片 ----
+   不再套折叠外壳。折叠只做了一件事——把最该被读到的内容藏起来，
+   代价是每个面板 46px 标题行 + 一圈边框。 */
+.ptrk-risk-group { display: flex; align-items: baseline; flex-wrap: wrap;
+                   gap: 2px 8px; margin-top: 2px; }
+.ptrk-risk-group__title { font-size: .84rem; font-weight: 700; letter-spacing: -.01em;
+                          white-space: nowrap; }
+/* 说明吃掉剩余宽度并允许换行：它是一句解释，不是标签 */
+.ptrk-risk-group__hint { flex: 1 1 auto; min-width: 0; font-size: .72rem; line-height: 1.45;
+                         color: rgba(var(--v-theme-on-surface), .5); }
+
 /* ---- 风险卡片：一条风险一张卡，逐行读，不做两列表格 ---- */
-.ptrk-risk { padding: 10px 12px; border-radius: 8px; margin-bottom: 6px;
+.ptrk-risk { padding: 8px 12px; border-radius: 8px;
              border: 1px solid rgba(var(--v-theme-on-surface), .08);
              border-left-width: 3px;
              background: rgba(var(--v-theme-on-surface), .02); }
@@ -188,6 +250,10 @@ PAGE_CSS = """
 /* 三条硬要求：标签 + 值，中间不留大间距。整体靠右前先给一个自动 margin，
    放不下时整块换行——父容器 flex-wrap 已经开了，换行后拿到整行宽度，
    不会出现「标签被压成一字一行」。 */
+/* 硬要求紧邻状态码向左排；把剩余空间交给它前面的 auto，**只留一个 auto**。
+   这样「待补充」和「原文已核对」两种行里，状态码都停在行尾同一列——
+   扫读时眼睛有固定落点。原来 keys 与 state 各有一个 auto，两个 auto 平分
+   剩余空间：两条行尾分别在 397 与 1259，相差 835px。 */
 .ptrk-row__keys { display: flex; align-items: center; flex-wrap: wrap;
                   gap: 2px 12px; margin-left: auto; }
 .ptrk-row__key { display: inline-flex; align-items: baseline; gap: 4px;
@@ -200,11 +266,17 @@ PAGE_CSS = """
    看出「这里缺东西」，而不是「这里没事」。 */
 .ptrk-row__key--missing b { color: rgb(var(--v-theme-warning)); font-weight: 500;
                             text-decoration: underline dotted; text-underline-offset: 3px; }
-/* 无规则档案的站：一句话代替三条硬要求，用 warning 色标出来 */
+/* 无规则档案的站：一句话代替三条硬要求，用 warning 色标出来。
+   margin-left: auto 让它吃掉剩余空间，把状态码顶到行尾——和上面有规则的
+   行保持一致。少了这一句，这一行的状态码会停在 x≈354，而上一行的在 1259，
+   同一张清单里两种落点，扫读时视线要来回跑。 */
 .ptrk-row__none { flex: 0 1 auto; min-width: 0; font-size: .74rem;
-                  color: rgb(var(--v-theme-warning)); }
-/* 可信度标签贴到行尾。auto 让它和硬要求争空间时优先收缩自己 */
-.ptrk-row__state { margin-left: auto; }
+                  color: rgb(var(--v-theme-warning)); margin-left: auto; }
+/* 可信度标签紧跟在硬要求后面，**不能再写 margin-left: auto**。
+   两个 auto 会平分剩余空间：硬要求被推到行中间、状态码贴到行尾，
+   两者之间空出半行宽（1280px 下实测 470px）。截图里看起来像「右边掉了一块」。
+   只让硬要求吃剩余空间（它那个 auto），状态码自然紧跟其后。 */
+.ptrk-row__state { margin-left: 10px; flex: none; }
 
 /* ---- 展开后：四个硬要求的数字格 ---- */
 /* auto-fit + minmax 让格数自己适应：有盒子条款时 4 格、没有时 3 格，
@@ -246,7 +318,14 @@ PAGE_CSS = """
 
 /* ---- 操作栏 ---- */
 .ptrk-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
-.ptrk-actions__note { flex: 1 1 240px; font-size: .72rem; line-height: 1.45;
+/* 三条说明**纵向排列、各占整行**，不要并成三列。
+   flex: 1 1 240px 让它们在 1280px 下挤成三列、每列 329px、各折 2~3 行
+   （实测三条并排的样子像三张互不相干的卡片）。它们其实是「依次阅读」的
+   三条注意事项，并排时读者要横着扫，容易读串行。
+   flex-basis: 100% 才是确定让它们各占一行——只靠 flex-wrap 能不能换行
+   取决于剩余宽度，是碰运气。 */
+.ptrk-actions__note { flex: 1 1 100%; min-width: 0;
+                      font-size: .72rem; line-height: 1.45;
                       color: rgba(var(--v-theme-on-surface), .5); }
 
 /* ---- 站点详情：账号现状的一行指标 ---- */
@@ -257,16 +336,27 @@ PAGE_CSS = """
 
 /* ---- 窄屏：清单行改两段式，数字格降成两列 ---- */
 @media (max-width: 640px) {
+  /* 宽屏把面板标题压到 34px（鼠标点击不吃 44px 的触摸标准），窄屏必须还回来：
+     手指比鼠标粗得多，34px 高的行在手机上很容易点错相邻的站。 */
+  .ptrk .v-expansion-panel-title { min-height: 44px !important; }
   /* 站名一行、三条硬要求另起一行。宽屏那套「硬要求靠右」在 287px 的容器里
      放不下：站名 nowrap 要 90px，三条硬要求加起来约 210px，剩给它们的只有
      不到 100px，标签会被压成一字一行。换行后每段拿到整行宽度，读起来是
      「站名 / 要求」两行，符合手机上的扫读习惯。 */
   .ptrk-row__keys { margin-left: 0; flex-basis: 100%; }
-  /* 可信度标签不参与挤压：它是这一行「要不要点开」的主判据之一 */
+  /* 可信度标签在同组里独占一行，左边的 10px 在这里会把整行推得不对齐 */
   .ptrk-row__state { margin-left: 0; }
-  /* 域名可以独占一行：它是唯一标识，断行不损失信息，被省略号截掉才损失 */
-  .ptrk-row__domain { flex-basis: 100%; white-space: normal; overflow: visible;
-                      text-overflow: clip; overflow-wrap: anywhere; }
+  /* 「另有 N 条规则缺字段」在 373px 里和前面三项挤一行会被挤到贴右边缘。
+     整块换行 + 去掉左边框与缩进：换行后它独占一行，那条竖线反而成了
+     一个没有左邻的孤立竖条。 */
+  .ptrk-trust__aside { flex-basis: 100%; padding-left: 0; border-left: 0; }
+  /* 域名**不**独占一行：站名通常只有 3~8 个字符（pt / ourbits / lemonhd），
+     373px 的容器里放下「站名 + 域名」绰绰有余。让它 flex-basis:100% 会白占
+     一整行——20 个站就是 20 行、约 500px。窄屏下真正该做的是允许它换行
+     （不截断），而不是强行让它换行。 */
+  .ptrk-row__domain { flex: 0 1 auto; min-width: 0; white-space: normal;
+                      overflow: visible; text-overflow: clip;
+                      overflow-wrap: anywhere; }
   /* 数字格里「不登录封号」四个字 nowrap 需要 78px，两列布局下每格约 132px，
      放得下；再窄就退成一列。 */
   .ptrk-reqs { grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); }
