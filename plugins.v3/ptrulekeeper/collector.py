@@ -265,6 +265,9 @@ def _attach_user_data(
     # 只看 ratio 会把「分享率 ∞」误判成「分享率 0，即将封号」。
     view.upload = data.get("upload")
     view.download = data.get("download")
+    # 魔力值。collect_user_data 一直读着宿主的 ``bonus``，但模型此前没有这个字段，
+    # 于是那一列数据在模型构造时被 pydantic 直接忽略——不报错、日志干净。
+    view.bonus = data.get("bonus")
     view.credential_error = data.get("err_msg") or ""
 
     day = data.get("updated_day") or ""

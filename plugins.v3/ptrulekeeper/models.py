@@ -430,6 +430,14 @@ class SiteView(BaseModel):
     # 分享率无穷大」。所以必须把原始上传下载量也带上，由本插件自己判断。
     upload: Optional[float] = None
     download: Optional[float] = None
+    # 魔力值 / 积分。0.0.25 才补：采集器本来就读了宿主数据表的 ``bonus``，
+    # 但这个模型没有对应字段，于是那个值被静默丢弃——从头到尾没人发现，
+    # 因为页面也不展示它。**「读了但没进模型」是最难察觉的数据丢失**：
+    # 不报错、日志干净，只是那份数据从来没存在过。
+    #
+    # 各站对它的叫法不同（魔力值、积分、Bonus），数量级也完全不可比，
+    # 所以只展示不折算，也不参与任何风险判断。
+    bonus: Optional[float] = None
     last_active: str = ""
     credential_error: str = ""
 

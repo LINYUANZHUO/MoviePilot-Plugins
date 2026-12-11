@@ -272,6 +272,28 @@ PAGE_CSS = """
   .ptrk-ov__cell { flex: 1 1 46%; min-width: 0; padding: 5px 7px; }
 }
 
+/* ---- 账号存量块 ----
+   与上面那组 .ptrk-ov 共用同一套格子样式（四格、等宽、左竖线配色），
+   只多一层包裹和一个标题行。共用是刻意的：两块总览在页面上上下相邻，
+   间距或字号只要差一点，看着就像两个不同来源拼起来的。
+
+   为什么需要外层 .ptrk-ov-wrap：没有它，这块和上面的 hero 之间、以及和
+   下面的采集错误之间就没有统一的垂直间距，只能靠每个调用点自己加 margin，
+   迟早不一致。 */
+.ptrk-ov-wrap { margin: 2px 0 12px; }
+.ptrk-ov-head { display: flex; align-items: baseline; flex-wrap: wrap;
+                gap: 2px 8px; margin: 0 0 4px; }
+.ptrk-ov-head__title { font-size: .82rem; font-weight: 700; white-space: nowrap; }
+/* 标题的说明可以换行，但不要挤掉标题本身 */
+.ptrk-ov-head__hint { flex: 1 1 auto; min-width: 0; font-size: .7rem; line-height: 1.4;
+                      color: rgba(var(--v-theme-on-surface), .52); }
+/* 四格的数字比三格的长（「148.31T」），最小宽度要略大一点，
+   否则窄屏下会先被压成一字宽的长条 */
+.ptrk-ov-wrap .ptrk-ov__cell { min-width: 128px; }
+@media (max-width: 600px) {
+  .ptrk-ov-wrap .ptrk-ov__cell { min-width: 0; }
+}
+
 /* 站点清单的每一行就是折叠面板的标题。面板本身已经有一圈边框，行内只做排布。 */
 .ptrk-row { display: flex; align-items: center; flex-wrap: wrap;
             gap: 4px 8px; width: 100%; min-width: 0; }
@@ -364,10 +386,23 @@ PAGE_CSS = """
                       font-size: .72rem; line-height: 1.45;
                       color: rgba(var(--v-theme-on-surface), .5); }
 
-/* ---- 站点详情：账号现状的一行指标 ---- */
-.ptrk-account { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: .76rem;
+/* ---- 站点详情：账号现状的指标格 ----
+   0.0.25 起从「一段空格分隔的文字」改成「标签 + 值」成对分格：七项横排时
+   前者会连成一片（`等级 Power User 分享率 2.34 做种 102 …`），标签和数值
+   同样大小同样颜色，一眼扫过去是一串词，没法快速定位某一项。
+   成对之后每格只有一个数字要看，标签退成小号灰字只做说明。
+   用 flex + min-width 而不是 VCol：VCol 走断点栅格，窄屏会折成七行，
+   正好抵消「一眼看全」的目的。 */
+.ptrk-account { display: flex; flex-wrap: wrap; gap: 6px 16px; font-size: .76rem;
                 color: rgba(var(--v-theme-on-surface), .62); }
+/* min-width:0 是防竖排的：flex 子项默认 min-width:auto，中文的最小内容宽度
+   是「一个字」，容器一窄就把「做种体积」压成四行单字。 */
+.ptrk-account__item { display: inline-flex; align-items: baseline; gap: 4px;
+                      min-width: 0; }
+.ptrk-account__k { white-space: nowrap;
+                   color: rgba(var(--v-theme-on-surface), .48); }
 .ptrk-account b { font-weight: 700; font-variant-numeric: tabular-nums;
+                  white-space: nowrap;
                   color: rgb(var(--v-theme-on-surface)); }
 
 /* ---- 窄屏：清单行改两段式，数字格降成两列 ---- */

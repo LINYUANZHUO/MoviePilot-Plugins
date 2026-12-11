@@ -304,6 +304,29 @@ def _b(text: str) -> dict:
     return _tag("b", text=text)
 
 
+def _metric_pair(label: str, value: str) -> dict:
+    """
+    「标签 + 值」一对，做成一个行内块。
+
+    详情页账号区从三项扩到七项之后，原来那种「一段空格分隔的文字」
+    （``等级 Power User 分享率 2.34 做种 102 …``）就彻底读不了了：
+    标签和数值同样大小、同样颜色，一眼扫过去是一串词，用户没法快速
+    定位自己想看的那一项。成对包成一个块之后，每块里只有**一个**数字
+    要看，标签退成小号灰字只做说明。
+
+    包成一个 span 而不是直接拼字符串，是为了让每对能整体换行——拼成
+    一个长字符串的话，换行会落在「标签」和「值」中间，出现「上传
+    49.8 TB」被拆成两行的读法错误。
+
+    :param label: 字段名，如「上传」
+    :param value: 已格式化好的显示值，如 ``49.82T``
+    """
+    return _span(cls="ptrk-account__item", content=[
+        _span(label, cls="ptrk-account__k"),
+        _b(value),
+    ])
+
+
 def _section(title: str, count: Optional[int] = None,
              spaced: bool = False) -> dict:
     """
@@ -390,6 +413,66 @@ def _chip(text: str, color: str = "grey", size: str = "x-small", **props: Any) -
 def _muted(text: str, cls: str = "text-caption text-medium-emphasis") -> dict:
     """生成弱化文本。"""
     return {"component": "div", "props": {"class": cls}, "text": text}
+
+
+# ---------------------------------------------------------------------- 容量显示
+#
+# 为什么不复用 ``alerts._fmt_size``
+#
+# 两者服务不同场景，硬统一会有一边不合适：
+#
+# - ``alerts._fmt_size`` 写的是通知正文（``当前上传 49.8 TB``），**带空格、带 B**，
+#   因为它在句子里，`49.8TB` 挤在中文里会黏连。
+# - 页面上的数字是**表格列**，几十行竖排对齐。这时 `TB` 比 `TB` 多余，
+#   而固定两位小数能让小数点对齐、数量级一眼可比（截图里的 `49.82T` / `163.41G`）。
+#
+# 两处格式不同不是不一致，是各为其用。但**量级必须相同**——都用 1024 进制，
+# 否则「49T」在页面、通知里指的不是同一个数。
+
+
+_SIZE_UNITS = (
+    ("T", 1024 ** 4),
+    ("G", 1024 ** 3),
+    ("M", 1024 ** 2),
+    ("K", 1024),
+)
+
+
+def _size_compact(size: Optional[float], digits: int = 2) -> str:
+    """
+    把字节数压成表格里能对齐的短格式：``49.82T`` / ``163.41G`` / ``0``。
+
+    :param size: 字节数；None 或非法值返回 ``"—"``（缺数据不能显示成 0）
+    :param digits: 小数位
+    """
+    if size is None:
+        return "—"
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return "—"
+    if value <= 0:
+        return "0"
+    for unit, base in _SIZE_UNITS:
+        if value >= base:
+            return f"{value / base:.{digits}f}{unit}"
+    return f"{value:.0f}B"
+
+
+def _bonus_compact(bonus: Optional[float]) -> str:
+    """
+    魔力值格式化成带千分位的整数。
+
+    魔力值没有单位换算（各站定义不同，有的叫魔力有的叫积分），
+    所以只加千分位让人能读位数，不做任何折算——折算会造出一个
+    站点之间不可比的数字。
+    """
+    if bonus is None:
+        return "—"
+    try:
+        return f"{float(bonus):,.0f}"
+    except (TypeError, ValueError):
+        return "—"
 
 
 def _metric(name: str, value: Any, meta: str = "", tone: str = "") -> dict:
@@ -492,6 +575,145 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
 def _hero_note() -> dict:
     """顶部那句释义。单独成函数是为了让 build_page 里能一眼看出它的位置。"""
     return _node("ptrk-hero-note", _source_note())
+
+
+# ---------------------------------------------------------------------- 账号存量汇总
+
+
+def account_totals(views: List[SiteView]) -> Dict[str, Any]:
+    """
+    汇总所有站点的账号数据。**只统计真正有数据的站点。**
+
+    ## 为什么「没有数据的站」不能按 0 计入
+
+    一个刚加进 MoviePilot、还没跑过采集的站，``upload`` 是 ``None``。如果把它
+    当 0 累加，页面会显示「总上传量 148T」而实际覆盖了 12 个站而不是 19 个——
+    用户会拿这个数字和站点上看到的比对，然后发现对不上，进而怀疑整个插件。
+
+    所以这里返回的每个总量都附带 ``count``：**参与统计的站点数**。
+    页面上要把它写出来（「12 个站有数据」），否则数字看着精确、口径却是谜。
+
+    ## 为什么缺失值跳过而不是中断
+
+    只统计这一项有值的站点，各项的 ``count`` 可以不同——某站可能采集到了上传量
+    但宿主没给做种数。逐项独立计数，比「取交集」更贴近事实：上传量确实能加，
+    做种数确实缺一个。页面上各自标出站点数，比强行统一口径诚实。
+
+    :param views: 站点视图列表
+    :return: ``{"upload": {"value": 字节, "count": n}, "download": {...},
+              "seeding": {"value": 个, "count": n}, "seeding_size": {...},
+              "bonus": {...}, "in_mp": 已配 MP 站数}``
+    """
+    totals: Dict[str, Any] = {
+        key: {"value": 0.0, "count": 0}
+        for key in ("upload", "download", "seeding", "seeding_size", "bonus")
+    }
+    in_mp = 0
+    for view in views:
+        if view.in_mp:
+            in_mp += 1
+        for key in totals:
+            raw = getattr(view, key, None)
+            if raw is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            # 负值不可能出现，真出现说明采集有问题，不要把它加进总量
+            if value < 0:
+                continue
+            totals[key]["value"] += value
+            totals[key]["count"] += 1
+    totals["in_mp"] = in_mp
+    return totals
+
+
+def _account_overview(views: List[SiteView]) -> Optional[dict]:
+    """
+    账号存量四格：总上传 / 总下载 / 总做种数 / 总做种体积。
+
+    ## 为什么单独立一块，不并进顶部那四格
+
+    顶部四格讲的是**规则库健康度**（站点数、待留意、缺档案、规则条数），
+    这一块讲的是**账号存量**（我把多少数据搬了多少）。两类数字性质不同，
+    混在同一排里，用户会以为「总上传量」也是某种健康指标。
+
+    ## 一格都没有数据时整块不出
+
+    四格里全是「—」只是把「插件没采到数据」这件事排成四个方块，
+    用户还得自己推出结论。这时什么都不显示，比显示四个破折号干净。
+    有任何一个数据项存在，就把四格都画出来（缺的那格显示「—」）——
+    这样「上传有了但做种数没有」能被看见，而不是被藏成一个不存在的问题。
+
+    ## 为什么写「N 个站」而不是「全部站点」
+
+    见 :func:`account_totals` 的说明：分母不同会让用户拿去和站点页面比对，
+    对不上就怀疑插件。宁可数字旁边多个括号。
+    """
+    totals = account_totals(views)
+    if not any(totals[key]["count"] for key in
+               ("upload", "download", "seeding", "seeding_size")):
+        return None
+
+    def _cell_value(key: str, formatter) -> str:
+        """
+        没有站参与统计的项显示「—」，**不是 0**。
+
+        ``totals[key]["value"]`` 在没人参与时是初始值 ``0.0``，直接格式化就成了
+        「0」——用户读到的是「统计过了，总量是零」，而事实是「一个站都没采到」。
+        两句话指向的下一步动作相反：一个去查为什么是零，一个去查为什么没采到。
+        写测试时才看出来（``assert '—' == '0'`` 直接失败），读代码逐项检查
+        每一处都"对"：``_size_compact`` 对 0 确实该返回 0，错的是把「没有」
+        喂成了「零」。
+        """
+        if not totals[key]["count"]:
+            return "—"
+        return formatter(totals[key]["value"])
+
+    # 四格用四个不同颜色的左侧竖线。全是同一色时，「上传」和「做种数」
+    # 在视觉上没有任何区分，用户要逐格读标题才知道哪个是哪个。
+    # 颜色只作为辅助识别，文字仍然是唯一准确的信息来源（不靠颜色区分语义）。
+    cells = [
+        ("上传", _cell_value("upload", _size_compact),
+         _count_note(totals["upload"]["count"]), "info"),
+        ("下载", _cell_value("download", _size_compact),
+         _count_note(totals["download"]["count"]), "warning"),
+        ("做种数", _cell_value("seeding", lambda v: f"{v:,.0f}"),
+         _count_note(totals["seeding"]["count"]), "success"),
+        ("做种体积", _cell_value("seeding_size", _size_compact),
+         _count_note(totals["seeding_size"]["count"]), "grey"),
+    ]
+
+    nodes = []
+    for title, value, note, color in cells:
+        nodes.append(_node(f"ptrk-ov__cell ptrk-ov__cell--{color}", content=[
+            _node("ptrk-ov__num", value),
+            _node("ptrk-ov__title", title),
+            _node("ptrk-ov__hint", note),
+        ]))
+
+    return _node("ptrk-ov-wrap", content=[
+        _node("ptrk-ov-head", content=[
+            _node("ptrk-ov-head__title", "账号存量"),
+            _node("ptrk-ov-head__hint",
+                  f"来自 MoviePilot 已采集的 {totals['in_mp']} 个站，"
+                  "各格括号里是这一项有数据的站数"),
+        ]),
+        _node("ptrk-ov", content=nodes),
+    ])
+
+
+def _count_note(count: int) -> str:
+    """
+    每格下面的口径说明。
+
+    ``0`` 时说「还没有数据」而不是「0 个站有数据」——后者读起来像
+    「统计过了，结果为零」，而事实是压根没采到。
+    """
+    if not count:
+        return "还没有数据"
+    return f"{count} 个站有数据"
 
 
 def _dot_class(tone: str) -> str:
@@ -1269,17 +1491,38 @@ def _site_panel(view: SiteView) -> dict:
             body.append(others)
 
     # ---- 账号现状 ----
+    #
+    # 0.0.25 从三项扩到七项。原因很实在：这些数据**本来就在手上**——
+    # 采集器一直读着宿主的 upload/download/seeding_size/bonus，模型也有字段，
+    # 只是页面没展示。用户问「为什么官方那个站点统计插件能看这么多」，
+    # 答案不是「读不到」，是「读到了没显示」。
+    #
+    # 排布用「标签 + 值」成对放进格子，而不是原来的「一段空格分隔的文字」：
+    # 七项横排时，`等级 Power User 分享率 2.34 做种 102 …` 会连成一片，
+    # 用户没法快速定位某一项。成对分格之后每格只有一个数字要看。
     account: List[dict] = []
     if view.user_level:
-        account.append(_span(content=[_span("等级 "), _b(view.user_level)]))
+        account.append(_metric_pair("等级", view.user_level))
+    # 上传 / 下载：两个都要有才显示（只看一个没有意义，且缺失时显示 0 会误导）
+    if view.upload is not None:
+        account.append(_metric_pair("上传", _size_compact(view.upload)))
+    if view.download is not None:
+        account.append(_metric_pair("下载", _size_compact(view.download)))
     if view.ratio is not None or view.has_no_download:
         # 下载量为 0 显示 ∞，与站点页面一致；照搬 MP 存的 0.00 会误导用户
-        account.append(_span(content=[_span("分享率 "), _b(view.ratio_display())]))
+        account.append(_metric_pair("分享率", view.ratio_display()))
     if view.seeding is not None:
-        account.append(_span(content=[_span("做种 "), _b(f"{view.seeding:g}")]))
+        account.append(_metric_pair("做种数", f"{view.seeding:g}"))
+    if view.seeding_size is not None:
+        account.append(_metric_pair("做种体积", _size_compact(view.seeding_size)))
+    if view.bonus is not None:
+        account.append(_metric_pair("魔力值", _bonus_compact(view.bonus)))
     if account:
         body.append(_section("账号现状"))
         body.append(_node("ptrk-account", content=account))
+    # 数据日期。截图里那一列很显眼是有道理的：**不同站点的数据新旧可能差很多**
+    # （宿主的采集任务按站点轮询，有的站一周没更新过）。不写日期，用户会把
+    # 一个月前的分享率当成现在的。
     if view.last_active:
         body.append(_muted(
             f"数据采集于 {view.last_active}（这是采集时间，不是你的登录时间）",
@@ -1524,6 +1767,17 @@ def build_page(
     # 但它紧跟在本页所有标签的第一次出现处，因果顺序没有颠倒。
     root.append(_stats_row(stats, report))
     root.append(_hero_note())
+
+    # ---- 账号存量四格 ----
+    #
+    # 紧跟在 hero 之后、采集错误之前：它和 hero 一样是「页面一打开就该看到的
+    # 现状」，但性质不同（hero 讲规则库健康度，这里讲账号存量），所以要另起一块、
+    # 不能并进 hero 那四格。
+    #
+    # 没有任何账号数据时函数返回 None，整块不出——见 _account_overview 的说明。
+    overview = _account_overview(all_views)
+    if overview is not None:
+        root.append(overview)
 
     # ---- 采集错误 ----
     if errors:
