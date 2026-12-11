@@ -236,6 +236,42 @@ PAGE_CSS = """
 .ptrk-group__hint { flex: 1 1 auto; min-width: 0; font-size: .72rem; line-height: 1.45;
                     color: rgba(var(--v-theme-on-surface), .5); }
 
+/* ---- 分类总览条：几格等宽并排，把「分类」横着摆出来 ----
+
+   用途有两处：站点清单顶部（无规则 / 已齐 / 未加入 MP），待处理区顶部
+   （账号风险 / 规则待补充 / 可选优化）。两处都是「分类横着看、内容竖着排」。
+
+   为什么不用 VRow/VCol：VCol 走的是断点栅格，窄屏会把三格折成三行，
+   正好抵消「一眼看全」这个目的。这里用 flex + 最小宽度控制换行阈值：
+   宽度够就一行三格，不够才换行，且换行后仍是等宽。
+
+   min-width 是关键：CJK 的最小内容宽度是 1 个汉字，不给下限时窄屏会把
+   每格压成一字宽的长条。 */
+.ptrk-ov { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 10px; }
+.ptrk-ov__cell { flex: 1 1 0; min-width: 116px; display: flex; align-items: baseline;
+                 flex-wrap: wrap; gap: 2px 6px; padding: 6px 9px; border-radius: 6px;
+                 background: rgba(var(--v-theme-on-surface), .035);
+                 border-left: 3px solid rgba(var(--v-theme-on-surface), .18); }
+.ptrk-ov__num { font-size: 1.02rem; font-weight: 800; line-height: 1.1;
+                font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ptrk-ov__title { font-size: .76rem; font-weight: 600; white-space: nowrap; }
+/* 说明吃掉整行并允许换行：它是一句解释，不是标签 */
+.ptrk-ov__hint { flex: 1 1 100%; min-width: 0; font-size: .68rem; line-height: 1.4;
+                 color: rgba(var(--v-theme-on-surface), .52); }
+/* 颜色只上到左侧竖线：整格铺色会让三格抢戏，而它们只是导航 */
+.ptrk-ov__cell--error { border-left-color: rgb(var(--v-theme-error)); }
+.ptrk-ov__cell--warning { border-left-color: rgb(var(--v-theme-warning)); }
+.ptrk-ov__cell--info { border-left-color: rgb(var(--v-theme-info)); }
+.ptrk-ov__cell--success { border-left-color: rgb(var(--v-theme-success)); }
+.ptrk-ov__cell--grey { border-left-color: rgba(var(--v-theme-on-surface), .32); }
+
+/* 窄屏：三格排不下就两格一行，格子内边距收紧。字号不动——
+   这些数字是页面上最该被读到的，缩小等于降级。 */
+@media (max-width: 600px) {
+  .ptrk-ov { gap: 4px; }
+  .ptrk-ov__cell { flex: 1 1 46%; min-width: 0; padding: 5px 7px; }
+}
+
 /* 站点清单的每一行就是折叠面板的标题。面板本身已经有一圈边框，行内只做排布。 */
 .ptrk-row { display: flex; align-items: center; flex-wrap: wrap;
             gap: 4px 8px; width: 100%; min-width: 0; }

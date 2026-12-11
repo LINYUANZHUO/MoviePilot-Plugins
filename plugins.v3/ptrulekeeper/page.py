@@ -452,8 +452,13 @@ def _stats_row(stats: Dict[str, Any], report: Optional[Report]) -> dict:
             _span("需立即处理"),
         ]),
         _node("ptrk-anchor__value", str(action_count)),
+        # 这里原本写「账号风险，点开下面「账号风险」看是哪些站点」——
+        # label 已经说了「需立即处理」，引号里又重复一次同样的分类名，
+        # 拼起来读是「账号风险，…「账号风险」…」。而且 0.0.22 起待处理区
+        # 顶部有三格总览，用户一眼就能看到分了几类、各几条。
+        # 所以这句只留「往下看」这一个动作指引。
         _node("ptrk-anchor__hint",
-              "账号风险，点开下面「账号风险」看是哪些站点"
+              "需要现在动手，下面按紧急程度列出来了"
               if risky else "没有需要马上处理的事，剩余项目都是资料待补"),
     ]
 
@@ -956,19 +961,36 @@ def _site_groups(views: List[SiteView]) -> List[Tuple[str, str, str, List[SiteVi
             for title, color, hint in _SITE_GROUPS if buckets[title]]
 
 
-def _site_group_head(title: str, count: int, color: str, hint: str) -> dict:
+def _site_group_overview(groups: List[Tuple[str, str, str, List[SiteView]]]) -> dict:
     """
-    一组站点的小标题：标题 + 数量 + 一句「这组是什么」。
+    站点清单顶部的三格总览：分类横着看，内容仍竖着排。
 
-    不用 ``_section()``：那是整页级别的分区标题（带竖线和延伸细线），
-    这里只是「站点清单」下面的二级分组，用同一套视觉会把层级拉平，
-    三组标题看起来像是三个互不相干的大区块。
+    ## 为什么不做成三列并排的内容
+
+    三组的数量在真实数据里**极不均衡**：通常「已配 MP 且有规则」十几个，
+    另外两组各一两个。三列并排后高的那列决定整块高度，矮的两列下半截全是空白；
+    而每组内部的站点行会窄到只能放下站名，H&R、分享率、可信度全挤成一团。
+
+    所以这里把「分类」横向摆成三个方块（一眼看到各组规模与优先级），
+    内容仍然纵向一组一组排下去，每个站点行都有完整宽度。
+
+    空组不占格——``groups`` 已经过滤过了，所以这里的格子数等于真实组数，
+    不会出现一个「0」占着位置让人以为还没加载完。
+
+    ## 为什么用自定义 div 而不是 VRow/VCol
+
+    这三格是等宽的，且需要在窄屏保持一行（只是缩字号）。``VCol`` 走的是
+    断点栅格，窄屏会换行变成三行——那正好把「一眼看全」这个目的抵消了。
+    自己用 flex 控制换行阈值更可控，也和页面其它自定义块一套写法。
     """
-    return _node("ptrk-group", content=[
-        _node("ptrk-group__title", title),
-        _chip(str(count), color, size="x-small"),
-        _node("ptrk-group__hint", hint),
-    ])
+    cells: List[dict] = []
+    for title, color, hint, items in groups:
+        cells.append(_node(f"ptrk-ov__cell ptrk-ov__cell--{color}", content=[
+            _node("ptrk-ov__num", str(len(items))),
+            _node("ptrk-ov__title", title),
+            _node("ptrk-ov__hint", hint),
+        ]))
+    return _node("ptrk-ov", content=cells)
 
 
 def _login_missing(rule: SiteRule) -> bool:
@@ -1082,6 +1104,41 @@ def _group_risks(risks: List[Risk]) -> Dict[str, List[Risk]]:
     return groups
 
 
+def _risk_overview(risks: List[Risk]) -> dict:
+    """
+    待处理区的三格总览：分类横着看，风险卡仍竖着排。
+
+    ## 为什么卡片不能并排
+
+    风险卡里是完整句子（「登录将超期：上次登录 82 天前，90 天不登录封号」
+    「→ 建议：打开站点手动登录一次」）。三列并排后每格只有 1/3 宽度，
+    这两句会各折成三行，一张卡从 3 行变成 8 行——总数没少，高度反而涨了。
+    文字类内容并排是纯粹的损失。
+
+    所以横向只摆「分类 + 数量 + 一句这是什么」，卡片纵向铺开。
+
+    ## 三格都显示，包括 0
+
+    与站点清单不同，这里**零条也显示**：三组的语义是「按什么顺序处理」，
+    看的是「该动手的有 2 条、资料待补有 14 条」这个对比。少一格会让人
+    以为这一轮没检查这一类。而且这个区块只在「本次有风险」时出现，
+    三格至少有一个非零（否则上层就不渲染了）。
+
+    :param risks: 本次全部风险
+    :return: 三格总览节点
+    """
+    grouped = _group_risks(risks)
+    cells: List[dict] = []
+    for key, title, hint, color in _RISK_GROUPS:
+        items = grouped.get(key) or []
+        cells.append(_node(f"ptrk-ov__cell ptrk-ov__cell--{color}", content=[
+            _node("ptrk-ov__num", str(len(items))),
+            _node("ptrk-ov__title", title),
+            _node("ptrk-ov__hint", hint),
+        ]))
+    return _node("ptrk-ov", content=cells)
+
+
 def _risk_section(risks: List[Risk]) -> List[dict]:
     """
     待处理：按「要不要现在动手」分组，**不再套折叠外壳**。
@@ -1097,16 +1154,24 @@ def _risk_section(risks: List[Risk]) -> List[dict]:
     十几条风险直排会让页面长得看不到头，而真正需要处理的一般就在前面几条。
     """
     grouped = _group_risks(risks)
-    out: List[dict] = []
+    # 无风险时一个节点都不产出。总览条也不能出：三格全是「0」会被读成
+    # 「这三类都没检查」，而实际上这一轮什么都没问题——上层会给出
+    # 「本次检查未发现需要处理的问题」，那才是正确的话。
+    if not risks:
+        return []
+    out: List[dict] = [_risk_overview(risks)]
     for key, title, hint, color in _RISK_GROUPS:
         items = grouped.get(key) or []
         if not items:
-            # 空的次要分组直接不显示，避免页面被一堆「0」占满
+            # 空的次要分组不铺卡片，避免页面被一堆空标题占满。
+            # 但它在上面那三格里已经以「0」出现过——那是刻意的：
+            # 三格的用途是「按处理顺序看规模」，少一格会被读成「这类没检查」。
             continue
+        # 组标题只做「清单锚点」：说明那句已经在上方总览格里，这里再写一遍
+        # 就是同一句话在 200px 内出现两次。
         out.append(_node("ptrk-risk-group", content=[
             _node("ptrk-risk-group__title", title),
             _chip(str(len(items)), color),
-            _node("ptrk-risk-group__hint", hint),
         ]))
         for risk in items[:MAX_RISK_CARDS]:
             out.append(_risk_card(risk))
@@ -1524,8 +1589,17 @@ def build_page(
                       "text": "规则库为空。先在 MoviePilot 添加站点，"
                               "再到插件设置页的「录入规则」粘贴规则包并保存。"},
         })
+    else:
+        # 三格总览：把「分类」横向摆出来，一眼看到各组规模与优先级。
+        # 内容仍纵向排（理由见 _site_group_overview 的注释）。
+        root.append(_site_group_overview(groups))
     for title, color, hint, items in groups:
-        root.append(_site_group_head(title, len(items), color, hint))
+        # 这里**不再重复那句 hint**：总览条上已经说过了。组标题退化成
+        # 「清单锚点」——只回答「下面这一串属于哪一组」，多一个字的解释都是重复。
+        root.append(_node("ptrk-group", content=[
+            _node("ptrk-group__title", title),
+            _chip(str(len(items)), color, size="x-small"),
+        ]))
         root.append(_expansion_panels(
             [_site_panel(v) for v in items[:MAX_ROWS]], multiple=False))
         if len(items) > MAX_ROWS:
