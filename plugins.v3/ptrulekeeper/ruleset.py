@@ -152,6 +152,109 @@ def merge_rule(
     return merged
 
 
+# ---------------------------------------------------------------------- 导入合并
+
+
+# 置信度的保守程度排序，用于「取更保守的那个」（数字越大越保守）
+_CONFIDENCE_CAUTION = {
+    Confidence.VERIFIED: 0,
+    Confidence.STALE: 1,
+    Confidence.UNVERIFIED: 2,
+}
+
+
+def merge_imported_rule(
+    existing: Optional[SiteRule],
+    incoming: SiteRule,
+) -> Tuple[SiteRule, List[str]]:
+    """
+    把一条导入的规则并入已有规则，**逐字段**合并而不是整条替换。
+
+    ## 为什么不能用 ``existing[domain] = incoming``
+
+    那是最初的写法，代价实测是这样的：用户已经对着站点规则页核对过
+    ``hdhome.org``（保种 72h、90 天封号、可脚本签到、带原文与链接，标为已核对），
+    别人分享一个只写了 ``{"hdhome.org": {"hr_seed_hours": 48}}`` 的片段，
+    导入后整条变成：
+
+        hr_seed_hours=48, login_ban_days=None, checkin=None,
+        rule_text="", source_url="", name="", confidence=unverified
+
+    封号天数没了、签到方式没了、原文与链接没了——**用户自己的核对成果被一个
+    只改一个数字的片段全抹掉**。而且界面上看不出发生过什么：那条规则还在，
+    只是空了。用户下次看页面会以为「这站当初我就没填」。
+
+    导入的本意是「补齐别人知道的」，不是「用别人的覆盖自己核对过的」。
+
+    ## 与 ``merge_rule`` 的关系
+
+    复用同一套字段覆盖语义（导入方写了就覆盖、没写就保留），但有三处不同：
+
+    1. **置信度取更保守的一方**，而不是无条件采用覆盖方。``merge_rule`` 里
+       ``override.confidence`` 是「人在页面上明确选的值」，可以用；这里导入方
+       的 ``unverified`` 只是「他没核对过」的意思，不代表「用户核对过的作废」。
+       无条件覆盖会把用户的已核对打成未核对——那是信息的净损失。
+    2. **``source`` 永远不是导入方单独说了算**：字段级来源记进 ``field_sources``，
+       整体来源仍按字段数投票（见 ``_dominant_source``）。
+    3. **规则的「原文」类字段（``rule_text`` / ``source_url``）只在导入方确实
+       提供了内容时才动**，且两边都有不同内容时都保留（``_merge_text``）。
+
+    :param existing: 已有的用户规则，可能为 None（新增）
+    :param incoming: 导入的规则
+    :return: (合并结果, 冲突说明列表)。冲突说明只用于提示，不影响落库
+    """
+    if existing is None:
+        return incoming, []
+
+    conflicts: List[str] = []
+    merged = merge_rule(existing, incoming)
+
+    # merge_rule 无条件采用 override 的 confidence，这里把「保守优先」补回来。
+    incoming_conf = incoming.confidence
+    existing_conf = existing.confidence
+    if _CONFIDENCE_CAUTION.get(incoming_conf, 2) < _CONFIDENCE_CAUTION.get(existing_conf, 2):
+        # 导入方更「确定」，但那份确定不是针对用户账号核对的，不能往上抬
+        merged.confidence = existing_conf
+        if incoming_conf is Confidence.VERIFIED:
+            conflicts.append(
+                f"{incoming.domain}：导入方标注为已核对，但你原有的状态更保守，已保留原有标记"
+            )
+    else:
+        merged.confidence = incoming_conf
+
+    # 逐字段记下「导入改动了什么」，让用户知道哪些数字被覆盖了
+    changed = _changed_fields(existing, incoming)
+    if changed:
+        conflicts.append(f"{incoming.domain}：被导入覆盖的字段 {', '.join(changed)}")
+
+    return merged, conflicts
+
+
+def _changed_fields(existing: SiteRule, incoming: SiteRule) -> List[str]:
+    """
+    列出导入方实际改动了值的字段。
+
+    只统计「导入方填了值、且与原值不同」的字段——导入方没填的字段按合并语义
+    保留原值，不算改动。``rule_text`` 与 ``source_url`` 也排除在外：它们经常
+    是两边各有一份不同摘录、合并后都保留，列进「覆盖」会让人误以为原文丢了。
+    """
+    skip = _META_FIELDS | {"rule_text", "source_url", "name"}
+    changed: List[str] = []
+    # 用类而不是实例访问 model_fields：pydantic 2.11 起实例访问会发
+    # PydanticDeprecatedSince211，且明确说 3.0 移除。这里传进来的可能是子类实例，
+    # 所以取 type(existing) 而不是写死 SiteRule。
+    for field_name in type(existing).model_fields:
+        if field_name in skip:
+            continue
+        new_value = getattr(incoming, field_name, None)
+        if not _is_filled(new_value):
+            continue
+        old_value = getattr(existing, field_name, None)
+        if old_value != new_value:
+            changed.append(field_name)
+    return changed
+
+
 def _merge_text(base_text: str, override_text: str) -> str:
     """
     合并规则原文。

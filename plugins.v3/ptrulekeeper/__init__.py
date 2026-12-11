@@ -56,7 +56,7 @@ from .models import Report, SiteRule, SiteView
 from .page import DEFAULT_CONFIG, build_dashboard, build_form, build_page
 from .payload import report_payload
 from .render import build_title, render_alerts, render_digest, render_reply_card
-from .ruleset import build_ruleset, ruleset_stats
+from .ruleset import build_ruleset, merge_imported_rule, ruleset_stats
 from .storage import RuleStore, export_bundle, import_bundle
 
 # 定时服务 ID
@@ -255,7 +255,7 @@ class PTRuleKeeper(_PluginBase):
     plugin_name = "PT规则助手"
     plugin_desc = "整理 PT 站点规则（H&R、保种、签到、登录保号），提醒保号风险，不访问站点页面"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/PTRuleKeeper.png"
-    plugin_version = "0.0.22"
+    plugin_version = "0.0.23"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
     plugin_config_prefix = "ptrulekeeper_"
@@ -434,12 +434,18 @@ class PTRuleKeeper(_PluginBase):
 
         existing, warnings = self._user_rules()
         added = updated = 0
+        notes: List[str] = []
         for domain, rule in incoming.items():
             if domain in existing:
                 updated += 1
             else:
                 added += 1
-            existing[domain] = rule
+            # **逐字段合并，不是整条替换。** 详见
+            # ``ruleset.merge_imported_rule`` 的文档：整条替换会让一个
+            # 只写了一个字段的分享片段抹掉用户已核对的其余字段。
+            merged, conflicts = merge_imported_rule(existing.get(domain), rule)
+            existing[domain] = merged
+            notes.extend(conflicts)
 
         try:
             self._rules_store.save_rules(existing)
@@ -450,10 +456,14 @@ class PTRuleKeeper(_PluginBase):
 
         self._pasted_notice = (
             f"已导入 {added} 条新规则"
-            + (f"、覆盖 {updated} 条" if updated else "")
-            + "。导入的规则标为「未核对」，请对照站点原文确认。"
+            + (f"、更新 {updated} 条" if updated else "")
+            + "。导入只补写它明确提供的字段，你原有的其他字段保留；"
+            "导入的规则标为「未核对」，请对照站点原文确认。"
         )
-        logger.info(f"PT 规则助手：粘贴导入成功，新增 {added}，更新 {updated}")
+        logger.info(
+            f"PT 规则助手：粘贴导入成功，新增 {added}，更新 {updated}，"
+            f"冲突说明 {len(notes)} 条"
+        )
 
         # 内容已消费，清空并写回，避免下次加载重复导入
         self._config["import_rules"] = ""
@@ -757,6 +767,7 @@ class PTRuleKeeper(_PluginBase):
 
         existing, warnings = self._user_rules()
         added = updated = skipped = 0
+        notes: List[str] = []
         for domain, rule in incoming.items():
             if domain in existing:
                 if not overwrite:
@@ -765,7 +776,10 @@ class PTRuleKeeper(_PluginBase):
                 updated += 1
             else:
                 added += 1
-            existing[domain] = rule
+            # 同 ``_consume_pasted_rules``：逐字段合并，避免整条替换抹掉用户已核对的数据
+            merged, conflicts = merge_imported_rule(existing.get(domain), rule)
+            existing[domain] = merged
+            notes.extend(conflicts)
 
         try:
             self._rules_store.save_rules(existing)
@@ -779,12 +793,14 @@ class PTRuleKeeper(_PluginBase):
             (
                 f"导入完成：新增 {added}，更新 {updated}"
                 + (f"，跳过 {skipped}" if skipped else "")
-                + "。导入的规则标为「未核对」，请对照站点原文确认。"
+                + "。只补写导入包明确提供的字段，原有其他字段保留；"
+                "导入的规则标为「未核对」，请对照站点原文确认。"
             ),
             {
                 "added": added,
                 "updated": updated,
                 "skipped": skipped,
+                "notes": notes,
                 "problems": problems + warnings,
             },
         )
