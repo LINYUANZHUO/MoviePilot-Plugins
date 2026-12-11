@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import json
 import re
+import threading
+import time
 from typing import Any, Dict, List, Set
 
 import pytest
@@ -708,29 +710,28 @@ class TestActionButtons:
         tail = json.dumps(visual[-1], ensure_ascii=False)
         assert "不修改任何媒体文件" not in tail, "说明文字在底部重复了"
 
-    def test_action_note_matches_api_message(self):
+    def test_action_note_promises_auto_refresh(self):
         """
-        页面说明与 ``api_run`` 返回的 message 必须表达同一件事。
+        页面说明必须承诺「自动刷新」，且不能再说「重新打开本页查看」。
 
-        这两处是同一个承诺的两种载体：页面写给人看，message 是接口层面的
-        同义备份（它到不了宿主的进度弹窗，见上一条用例）。0.0.24 时
-        message 只说「重新打开查看」，把「只读取数据」这半句漏了——用户会
-        自己猜「这个按钮会不会动我的文件」。
+        0.0.26 起 ``api_run`` 会等到巡检出结果再返回，宿主随后重拉页面，
+        结果自己就出现了。这时若页面还写着「十几秒后重新打开本页查看」，
+        用户会白关一次弹窗——照着文案做了一件没必要的事，还以为是必需的。
+        **文案与行为必须同向**，这条守着方向。
+
+        「只读取数据」那半句也不能丢：它回答的是「点这个按钮会不会动我的
+        文件」，用户不问也会自己猜。
         """
-        from plugins.v3.mediabutler import MediaButler
         from plugins.v3.mediabutler.page import _ACTION_NOTE
 
-        plugin = MediaButler()
-        plugin._enabled = True
-        result = plugin.api_run()
-        assert result["success"] is True
-        for keyword in ("重新打开", "只读取数据", "不修改任何媒体文件"):
-            assert keyword in result["message"], (
-                f"api_run 的 message 少了「{keyword}」：{result['message']!r}"
-            )
+        for keyword in ("自动刷新", "只读取数据", "不修改任何媒体文件"):
             assert keyword in _ACTION_NOTE, (
                 f"页面说明少了「{keyword}」：{_ACTION_NOTE!r}"
             )
+        # 旧口径的残留：留着就等于教用户白关一次弹窗。
+        assert "重新打开" not in _ACTION_NOTE, (
+            f"页面说明还在让用户重开弹窗，与「会等并自动刷新」矛盾：{_ACTION_NOTE!r}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1615,16 +1616,25 @@ class TestPageCopy:
 
     def test_run_copy_sets_expectation(self, monkeypatch):
         """
-        点「立即巡检」是异步的，文案要说清要等一会儿再刷新。
+        没等到结果时，文案要说清「还在后台跑」而不是含糊地说完成了。
 
-        这里把 ``inspect`` 换成空实现：``api_run`` 会开后台线程真的跑巡检，
-        在测试环境里会去打数据源，既慢又引入噪声。
+        这里把 ``inspect`` 换成空实现并缩短等待窗口：``api_run`` 会开后台
+        线程真的跑巡检，在测试环境里会去打数据源，既慢又引入噪声。
         """
+        from plugins.v3.mediabutler import __name__ as _pkg  # noqa: F401
+        import plugins.v3.mediabutler as mod
+
+        monkeypatch.setattr(mod, "_MIN_VISIBLE_SECONDS", 0.01)
+        monkeypatch.setattr(mod, "_MAX_WAIT_SECONDS", 0.05)
+        monkeypatch.setattr(mod, "_WAIT_TICK_SECONDS", 0.005)
+
         plugin = _bare_plugin({"enabled": True})
-        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: None)
+        # 永远不结束的巡检：模拟「等满上限还没跑完」。
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: time.sleep(0.5))
         result = plugin.api_run()
         assert result["success"] is True
-        assert "重新打开本页" in result["message"] or "刷新" in result["message"]
+        assert "后台" in result["message"], result["message"]
+        assert "查看" in result["message"], result["message"]
 
     def test_run_rejects_when_disabled(self):
         """未启用时点巡检要给明确原因，不能静默什么都不做。"""
@@ -1632,6 +1642,175 @@ class TestPageCopy:
         result = plugin.api_run()
         assert result["success"] is False
         assert "启用" in result["message"]
+
+
+class TestRunWait:
+    """
+    「立即巡检」的等待行为。
+
+    ## 为什么这几条非写不可
+
+    用户的原话是「不要闪一下、得加载一会儿再关闭」。宿主的进度弹窗存活时间
+    等于请求耗时（``PageRender`` 里 ``openProgressDialog()`` →
+    ``await api.post()`` → ``finally closeProgressDialog()``），所以「弹窗停多久」
+    完全由 ``api_run`` 决定。这个体验无法用断言「代码里写了 sleep」来守：
+    **只有真的量时长才知道会不会闪**。
+
+    第一版实现写的是 ``worker.join(timeout=_MIN_VISIBLE_SECONDS)``，看着像
+    「至少等 5 秒」，实际巡检 0.5 秒跑完时 join 立刻返回，弹窗照样一闪而过。
+    这些用例就是用来抓这种「看着对、量起来不对」的写法。
+
+    等待窗口在这几条里都被压到毫秒级：真实常量是 5 秒下限、12 秒上限，
+    照原值跑会让整个测试套慢上一分钟。
+    """
+
+    @staticmethod
+    def _fast(monkeypatch, min_s=0.05, max_s=0.30, tick=0.005):
+        """把等待窗口压到毫秒级，保住「下限 / 上限」的比例关系。"""
+        import plugins.v3.mediabutler as mod
+
+        monkeypatch.setattr(mod, "_MIN_VISIBLE_SECONDS", min_s)
+        monkeypatch.setattr(mod, "_MAX_WAIT_SECONDS", max_s)
+        monkeypatch.setattr(mod, "_WAIT_TICK_SECONDS", tick)
+        return mod
+
+    def test_popup_does_not_flash_when_inspect_is_fast(self, monkeypatch):
+        """
+        巡检几乎瞬间完成时，请求也必须撑满最短停留。
+
+        这就是「闪一下」的原始 bug：巡检越快，问题越明显。断言落在**实测
+        时长**上，而不是「有没有调用 sleep」。
+        """
+        self._fast(monkeypatch, min_s=0.15, max_s=1.0)
+        plugin = _bare_plugin({"enabled": True})
+        # 必须返回**非 None**：``inspect`` 返回 None 在实现里的语义是
+        # 「没产出结果」（异常或抢锁失败），不能拿它来冒充「跑得很快」。
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: object())
+
+        started = time.monotonic()
+        result = plugin.api_run()
+        elapsed = time.monotonic() - started
+
+        assert result["success"] is True
+        assert elapsed >= 0.15, f"请求只用了 {elapsed:.3f}s，弹窗会一闪而过"
+
+    def test_wait_stops_when_inspect_finishes(self, monkeypatch):
+        """
+        巡检已经跑完且过了下限就该走，不能傻等到上限。
+
+        反过来的错误同样伤体验：每次点都硬等 12 秒，用户会以为卡住了。
+        """
+        self._fast(monkeypatch, min_s=0.05, max_s=5.0)
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: object())
+
+        started = time.monotonic()
+        plugin.api_run()
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"巡检早跑完了却等了 {elapsed:.3f}s"
+
+    def test_wait_has_upper_bound(self, monkeypatch):
+        """巡检一直不结束时，请求必须在上限处返回，不能无限挂着。"""
+        self._fast(monkeypatch, min_s=0.02, max_s=0.20, tick=0.005)
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: time.sleep(3))
+
+        started = time.monotonic()
+        result = plugin.api_run()
+        elapsed = time.monotonic() - started
+
+        assert elapsed < 1.5, f"超过了等待上限还在挂着：{elapsed:.3f}s"
+        # 没等到结果就不能说「完成」：宿主会重拉页面，拉回来还是旧数据。
+        assert "完成" not in result["message"], result["message"]
+        assert "后台" in result["message"], result["message"]
+
+    def test_reports_failure_when_inspect_returns_nothing(self, monkeypatch):
+        """
+        ``inspect`` 没产出报告（内部出错）时要如实说失败。
+
+        不能因为「线程跑完了」就当成功：宿主收到成功响应会重拉页面，
+        用户看到的还是旧分数，却以为刚跑过一轮。
+        """
+        self._fast(monkeypatch, min_s=0.02, max_s=0.5)
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: None)
+
+        result = plugin.api_run()
+        assert result["success"] is False, result
+        assert "未产出结果" in result["message"], result["message"]
+
+    def test_reports_success_with_real_report(self, monkeypatch):
+        """拿到真实报告时才算完成。上一条与这条一起，才说明判据是「有无结果」。"""
+        self._fast(monkeypatch, min_s=0.02, max_s=0.5)
+        plugin = _bare_plugin({"enabled": True})
+        sentinel = object()
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: sentinel)
+
+        result = plugin.api_run()
+        assert result["success"] is True, result
+        assert "完成" in result["message"], result["message"]
+
+    def test_second_click_does_not_wait(self, monkeypatch):
+        """
+        连点第二下要立刻回绝，不能陪着空等一轮。
+
+        ``inspect()`` 自己那把锁拿不到时会立刻返回 None，但请求仍会干等满
+        最短停留——连点十下就是十个空等五秒的请求。
+        """
+        self._fast(monkeypatch, min_s=0.30, max_s=1.0)
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: time.sleep(0.5))
+
+        results = []
+
+        def second():
+            started = time.monotonic()
+            results.append((plugin.api_run(), time.monotonic() - started))
+
+        first = threading.Thread(target=plugin.api_run, daemon=True)
+        first.start()
+        time.sleep(0.05)  # 让第一次先占到锁
+        second()
+        first.join(timeout=3)
+
+        assert results, "第二次点击没有返回"
+        result, elapsed = results[0]
+        assert result["success"] is False, result
+        assert "还在进行" in result["message"], result["message"]
+        assert elapsed < 0.25, f"第二次点击空等了 {elapsed:.3f}s"
+
+    def test_refuses_when_scheduled_run_is_active(self, monkeypatch):
+        """定时巡检正在跑时直接说明，不起线程也不干等。"""
+        self._fast(monkeypatch, min_s=0.30, max_s=1.0)
+        plugin = _bare_plugin({"enabled": True})
+        plugin._running = True
+        called = []
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: called.append(1))
+
+        started = time.monotonic()
+        result = plugin.api_run()
+        elapsed = time.monotonic() - started
+
+        assert result["success"] is False, result
+        assert "已有巡检正在进行" == result["message"], result["message"]
+        assert not called, "既然拒绝了就不该再起一轮巡检"
+        assert elapsed < 0.25, f"拒绝也要立刻回，实际等了 {elapsed:.3f}s"
+
+    def test_manual_lock_released_after_error(self, monkeypatch):
+        """
+        巡检抛异常时锁必须释放，否则按钮从此彻底点不动。
+
+        ``api_run`` 里 ``finally`` 漏掉 ``release()`` 的话，界面上表现为
+        「第一次报错之后，再点就一直是『上一次还在进行』」——只有重启才恢复。
+        """
+        self._fast(monkeypatch, min_s=0.02, max_s=0.5)
+        plugin = _bare_plugin({"enabled": True})
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: None)
+
+        assert plugin.api_run()["success"] is False
+        # 第二次仍能进到「跑巡检」，说明锁没被漏掉。
+        monkeypatch.setattr(plugin, "inspect", lambda **kwargs: object())
+        assert plugin.api_run()["success"] is True
 
 
 class TestAlertHint:

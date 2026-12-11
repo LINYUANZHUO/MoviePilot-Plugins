@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -45,6 +46,32 @@ HISTORY_FILE = "history.json"
 SERVICE_ID = "MediaButler.Inspect"
 # 状态图标
 _STATUS_EMOJI = {"critical": "❌", "warning": "⚠️", "info": "ℹ️"}
+
+# 「立即巡检」这个请求至少停留多久（秒）。
+#
+# 宿主的进度弹窗（``ProgressDialog``）存活时间**等于请求耗时**：``PageRender``
+# 里 ``openProgressDialog()`` → ``await api.post()`` → ``finally closeProgressDialog()``。
+# 0.0.25 之前 ``api_run`` 把巡检丢给后台线程后立刻 return，请求几毫秒就结束，
+# 弹窗一闪而过，用户只看到界面抖了一下，既不像「在跑」也不像「跑完了」。
+#
+# 所以这里给请求加一个下限：短于它就等到它。这个数不是为了「好看」——宿主弹窗
+# 里有 ``VProgressLinear`` 但**没有进度百分比可注入**（文字也是写死的「正在处理...」），
+# 用户唯一能感知「确实在跑」的信号就是这个弹窗还在。太快关掉等于没有反馈。
+_MIN_VISIBLE_SECONDS = 5.0
+
+# 最多等多久（秒）。巡检通常十几秒内结束，超过这个时间就不让请求继续挂着——
+# 请求挂太久的风险是代理层先超时（``docker/nginx.common.conf`` 里
+# ``proxy_read_timeout 600s``），那时前端只会在 ``catch`` 里 ``console.error``，
+# **界面上一个字都不显示**，用户会以为按钮没反应。
+#
+# 为什么不直接同步等到巡检跑完：一次巡检里最慢的环节是 AI 解读
+# （``ai.py`` 的 ``TIMEOUT = 90``），普通网络下也可能几秒到几十秒。等满 90 秒的
+# 请求对「点个按钮看看」来说太久了；等不到就把话说明白，让用户自己决定要不要
+# 再点一次，比让他盯着一个不知道会不会停的转圈更可控。
+_MAX_WAIT_SECONDS = 12.0
+
+# 轮询间隔（秒）：等待期间隔多久看一眼巡检跑完没有。
+_WAIT_TICK_SECONDS = 0.2
 
 
 def _as_int(value: Any, default: int, minimum: int = 0) -> int:
@@ -108,7 +135,7 @@ class MediaButler(_PluginBase):
     plugin_name = "影库体检"
     plugin_desc = "定时巡检订阅进度、整理失败、服务连通性与磁盘余量，按异常程度推送日报，并支持智能助手自然语言查询。"
     plugin_icon = "https://raw.githubusercontent.com/linyz1130/MoviePilot-Plugins/main/icons/MediaButler.png"
-    plugin_version = "0.0.25"
+    plugin_version = "0.0.26"
     plugin_label = "工具,通知,智能助手"
     plugin_author = "linyz1130"
     author_url = "https://github.com/linyz1130/MoviePilot-Plugins"
@@ -122,12 +149,16 @@ class MediaButler(_PluginBase):
     _history: Optional[History] = None
     _running = False
     _lock: Optional[threading.Lock] = None
+    # 「立即巡检」按钮的等待互斥：只挡连点，与巡检本身的 ``_lock`` 分工不同，
+    # 详见 ``api_run`` 里的注释。
+    _manual_lock: Optional[threading.Lock] = None
 
     def __init__(self) -> None:
         """初始化基类能力，并为每个实例准备独立的配置与锁。"""
         super().__init__()
         self._config = normalize_config(None)
         self._lock = threading.Lock()
+        self._manual_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -574,27 +605,104 @@ class MediaButler(_PluginBase):
     # ------------------------------------------------------------------
 
     # JSON 模式下详情页由宿主渲染，页面内容在 get_page() 被调用时算好。
-    # 所以「立即巡检」是一个异步动作：接口立刻返回，页面需要用户自己刷新
-    # （或者重新打开详情弹窗）才能看到新结果。这里不能假装同步完成。
+    # 「立即巡检」曾经是「接口立刻返回、用户自己重开弹窗」，0.0.26 起改成有界
+    # 等待（见 api_run）：跑完的那一次请求会让宿主重拉页面，结果自动出现。
 
     def api_run(self) -> Dict[str, Any]:
-        """详情页按钮：异步执行一次巡检，立即返回避免请求超时。"""
+        """
+        详情页按钮：跑一次巡检，并**等到有结果或等够时间**再返回。
+
+        ## 为什么要等，而不是点完就返回
+
+        0.0.25 的实现是把巡检丢进后台线程后立刻 return，本意是「避免请求超时」。
+        但那让宿主的进度弹窗（``PageRender`` 里 ``openProgressDialog()`` →
+        ``await api.post()`` → ``finally closeProgressDialog()``）只活了几个毫秒，
+        用户点一下只看到界面抖了一下，观感很差，也判断不出到底跑没跑。
+
+        现在改成有界等待：请求会一直撑到巡检出结果，或撑满
+        ``_MAX_WAIT_SECONDS``。弹窗因此至少停留 ``_MIN_VISIBLE_SECONDS``，
+        而且在巡检**跑完**的情况下，请求一返回宿主就会 ``emit('action')``
+        重拉 ``plugin/page/{id}``——此时 ``self._report`` 已经是新值，页面直接
+        显示本次结果，用户不必再手动关掉重开。
+
+        这样做安全的前提是本节点的签名必须是同步 ``def``：宿主的
+        ``wrap_for_plugin_instance``（``app/runtime/log.py``）对同步回调返回普通
+        函数，FastAPI 会把同步端点放进线程池执行，所以**阻塞等待不会卡事件循环**。
+        万一将来改成 ``async def``，这里的 ``time.sleep`` 就会把整个事件循环按住，
+        所有请求一起卡死。
+
+        :return: 统一响应结构；``success`` 为 False 时 ``message`` 说明原因
+        """
         if not self._enabled:
             return {"success": False, "message": "请先启用插件", "data": None}
+
+        # 有巡检在跑（定时任务或远程命令）就直接说清楚，不必起线程再干等。
+        #
+        # 读 ``_running`` 而不是去抢 ``self._lock``：``inspect()`` 在拿到锁之后
+        # 才把它置 True，所以读到 True 一定是真有巡检在执行。反过来若在这里
+        # 试抢一下锁再放开，会让恰好此刻到点的定时巡检误判「有人在做」而跳过
+        # 整轮——为了一次点击丢掉一次定时巡检，不划算。
         if self._running:
             return {"success": False, "message": "已有巡检正在进行", "data": None}
-        # 巡检包含抓取与可能的模型调用，放在后台线程执行
-        threading.Thread(target=self.inspect, kwargs={"notify": False}, daemon=True).start()
-        # 这条 message 进不了宿主的进度弹窗（``PageRender.vue`` 把弹窗文字写死在
-        # 组件内部，插件无法注入），也不含「是否只读」这层信息，所以只作为
-        # 页面文案的**同义备份**：真正给用户看的是详情页顶部那句说明。
-        # 措辞与 ``page._ACTION_NOTE`` 保持一致，两边不一致时以页面为准。
-        return {
-            "success": True,
-            "message": "已在后台开始巡检，约十几秒后重新打开本页查看；"
-                       "只读取数据，不修改任何媒体文件",
-            "data": None,
-        }
+
+        # 这道锁只认「按钮正在被等待」，用来挡连点。
+        # 不能靠 ``inspect()`` 自己那把锁：第二下点击会因拿不到锁而立刻返回
+        # None，但请求仍要干等满最短停留——连点十下就是十个空等五秒的请求。
+        manual_lock = self._manual_lock
+        if manual_lock is None:
+            # 测试会用 ``__new__`` 绕过 ``__init__`` 造实例，这里补一次。
+            manual_lock = self._manual_lock = threading.Lock()
+        if not manual_lock.acquire(blocking=False):
+            return {
+                "success": False,
+                "message": "上一次手动巡检还在进行，请等它结束",
+                "data": None,
+            }
+
+        try:
+            # 巡检包含抓取与可能的模型调用，可能跑很久，放后台线程；
+            # 本请求随后只是有界地等它，不占用调度线程。
+            outcome: Dict[str, Any] = {"report": None}
+            worker = threading.Thread(
+                target=lambda: outcome.update(report=self.inspect(notify=False)),
+                daemon=True,
+            )
+            worker.start()
+
+            # 最短停留与最长等待必须在同一个循环里判：单靠
+            # ``worker.join(timeout=_MIN_VISIBLE_SECONDS)`` 做不到「至少停 5 秒」——
+            # 巡检 0.5 秒跑完时 join 立刻返回，弹窗照样一闪而过（这是第一版写错的
+            # 地方，靠肉眼看弹窗才发现）。这里改成轮询：两个条件都满足才退出。
+            started = time.monotonic()
+            while True:
+                elapsed = time.monotonic() - started
+                if elapsed >= _MAX_WAIT_SECONDS:
+                    break
+                if not worker.is_alive() and elapsed >= _MIN_VISIBLE_SECONDS:
+                    break
+                time.sleep(_WAIT_TICK_SECONDS)
+
+            if outcome["report"] is not None:
+                # 巡检真的跑完了。宿主收到响应后会重拉 plugin/page/{id}，
+                # 那时 self._report 已是本次结果，页面直接显示新数据。
+                return {"success": True, "message": "巡检完成", "data": None}
+            if worker.is_alive():
+                # 没等到结果，巡检仍在后台跑。**不报「完成」**：宿主照样会重拉
+                # 页面，但拉回来的是旧数据，用户会以为「跑完了还是这样」。
+                return {
+                    "success": True,
+                    "message": "巡检仍在后台进行，稍后重新打开本页查看",
+                    "data": None,
+                }
+            # 线程结束了却没有报告：``inspect()`` 内部出错会返回 None（异常已记日志），
+            # 也可能恰好在启动瞬间被定时巡检抢走锁。两种都意味着本次没产出新结果。
+            return {
+                "success": False,
+                "message": "本次巡检未产出结果，详见日志",
+                "data": None,
+            }
+        finally:
+            manual_lock.release()
 
     def api_report(self) -> Dict[str, Any]:
         """返回最近一次巡检结果。"""
