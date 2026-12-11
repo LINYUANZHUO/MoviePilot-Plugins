@@ -718,3 +718,98 @@ def test_both_exposes_inline_their_own_style() -> None:
         assert re.search(r"\[data-v-[0-9a-f]+\]", text), (
             f"{with_style[0]} 里的内联 CSS 没有 scoped 选择器，会泄漏到宿主主文档"
         )
+
+
+def test_lockfile_declares_every_dev_dependency() -> None:
+    """
+    ``package-lock.json`` 必须与 ``package.json`` 自洽，且**没有漏掉任何
+    非可选 peer 依赖**——两者都会让 ``npm ci`` 直接 EUSAGE 退出。
+
+    ## 为什么这条必须存在
+
+    0.0.30 加 ``vite-plugin-css-injected-by-js`` 时用了
+    ``npm i --legacy-peer-deps``（因为 5.x 要 vite>=8，得退到 3.x）。这个参数
+    装是装上了，但**顺手把 ``@module-federation/dts-plugin`` 那棵非可选
+    ``typescript`` peer 树从 lock 里摘掉了**——lock 从 113 个包掉到 93 个。
+
+    后果不是报错，而是 ``npm ci`` 直接 EUSAGE 退出：
+
+        Missing: typescript@7.0.2 from lock file
+
+    也就是说**干净检出装不上依赖**。而本地 ``node_modules`` 是好的，构建、
+    测试、产物全部正常——问题只会在别人 clone 或 CI 首次构建时出现。
+
+    ## 为什么不能只查「直接依赖在不在」
+
+    这是本条守卫第一版的形态，而它**抓不住上面那个真实事故**：
+
+    ``typescript`` 不是 ``package.json`` 的直接依赖，它是
+    ``@module-federation/dts-plugin`` 声明的 **peer**。所以「逐个查
+    devDependencies 是否存在」在坏 lock 上照样全绿（实测：把坏 lock 换回去，
+    第一版没有任何失败）。
+
+    ## 真正的判据：每个非可选 peer 都必须被解析出来
+
+    ``npm ci`` 的报错就是这个意思——它要求 lock 能满足所有非可选 peer。
+    所以这里遍历 lock 里**所有**包的 ``peerDependencies``，跳过
+    ``peerDependenciesMeta[x].optional === true`` 的那些，剩下的每个都必须
+    在 ``packages`` 里有对应的 ``node_modules/<peer>`` 记录。
+
+    实测：坏 lock 上这条精确地定义了 1 个缺口
+    （``@module-federation/dts-plugin`` → ``typescript``），正是 npm 报的那个；
+    正常 lock 上缺口为 0。
+
+    另加两条较轻的：直接依赖的声明与实际解析记录。它们抓的是另一类
+    「lock 过期」（改了 package.json 没重装）。
+    """
+    import json
+
+    frontend = _frontend_dir()
+    pkg = json.loads((frontend / "package.json").read_text(encoding="utf-8"))
+    lock_path = frontend / "package-lock.json"
+    assert lock_path.is_file(), "前端没有 package-lock.json，依赖不可复现"
+
+    lock = json.loads(lock_path.read_text(encoding="utf-8"))
+    packages = lock.get("packages") or {}
+    root = packages.get("") or {}
+
+    declared = {}
+    declared.update(pkg.get("dependencies") or {})
+    declared.update(pkg.get("devDependencies") or {})
+    assert declared, "package.json 里没有任何依赖，检查文件是否被清空"
+
+    # --- 一、直接依赖：声明与解析记录都要在 ---
+    for name in declared:
+        assert name in (root.get("dependencies") or {}) or name in (
+            root.get("devDependencies") or {}
+        ), (
+            f"package-lock.json 的根记录里没有 {name}。"
+            "lock 与 package.json 不同步时 npm ci 会直接 EUSAGE 退出"
+        )
+        assert f"node_modules/{name}" in packages, (
+            f"package-lock.json 里没有 node_modules/{name} 的解析记录。"
+            "这份 lock 无法复现 package.json——干净检出时 npm ci 会报 "
+            f"'Missing: {name} from lock file'"
+        )
+
+    # --- 二、非可选 peer：一个都不能缺（真实事故就死在这一条）---
+    dangling: list[str] = []
+    for location, meta in packages.items():
+        if not location:
+            continue
+        peers = meta.get("peerDependencies") or {}
+        metas = meta.get("peerDependenciesMeta") or {}
+        for peer, wanted in peers.items():
+            if (metas.get(peer) or {}).get("optional"):
+                continue
+            if f"node_modules/{peer}" not in packages:
+                dangling.append(f"{location} → {peer}@{wanted}")
+
+    assert not dangling, (
+        "package-lock.json 缺少这些**非可选 peer** 的解析记录：\n  "
+        + "\n  ".join(sorted(dangling))
+        + "\n\n`npm ci` 会因此直接 EUSAGE 退出（'Missing: ... from lock file'），"
+        "干净检出装不上依赖。常见成因是用 `npm i --legacy-peer-deps` 装新包——"
+        "它会跳过 peer 解析，把别人依赖的 peer 从 lock 里筛掉。"
+        "修法是先 checkout 上一版 lock，再 `npm install <包>`（不加那个参数）"
+    )

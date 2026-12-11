@@ -304,11 +304,20 @@ data-v-cc84afdb（更旧）padding=0px  width=720px
 
 `vite-plugin-css-injected-by-js` 5.x 的 peer 是 `vite >8.0.0-0`，本项目是
 vite 5，直接装会 ERESOLVE。要用 **3.x**（3.5.2 的 peer 是
-`vite >2.0.0-0`）：
+`vite >2.0.0-0`）。
+
+**但别用 `--legacy-peer-deps` 装**——它会跳过 peer 解析，顺手把
+`@module-federation/dts-plugin` 那条**非可选** `typescript` peer 从
+`package-lock.json` 里筛掉（113 个包 → 93 个）。后果不是报错，而是
+`npm ci` 直接 EUSAGE 退出：
 
 ```
-npm i -D vite-plugin-css-injected-by-js@3 --legacy-peer-deps
+Missing: typescript@7.0.2 from lock file
 ```
+
+本地 `node_modules` 是好的，构建、测试、产物全都正常，**只有别人 clone 或
+CI 首次构建时才会撞上**。正确做法是先 checkout 上一版 lock，再
+`npm install vite-plugin-css-injected-by-js@^3.5.2`（不加那个参数）。
 
 #### 守卫
 
@@ -324,6 +333,10 @@ npm i -D vite-plugin-css-injected-by-js@3 --legacy-peer-deps
 - `test_vite_inlines_css_via_plugin`：配置里插件被**实际调用**且带
   `relativeCSSInjection: true`。这条的价值在改动瞬间——产物要下次构建
   才变，中间那段时间产物守卫全绿而配置已经错了。
+- `test_lockfile_declares_every_dev_dependency`：lock 必须满足所有
+  **非可选 peer**。第一版只查「直接依赖在不在」，而上面那个真实事故里
+  缺的 `typescript` 是 peer 不是直接依赖 → **第一版在坏 lock 上照样全绿**，
+  实测抓不到。改成遍历所有包的非可选 peer 后才命中。
 
 #### 变异验证 5/5
 
@@ -336,6 +349,8 @@ npm i -D vite-plugin-css-injected-by-js@3 --legacy-peer-deps
 | 配置里删掉 `relativeCSSInjection: true` | `test_vite_inlines_css_via_plugin` |
 | 样式挪到 `remoteEntry.js` 不跟 Page 分块 | 前两条 |
 | 内联 CSS 里删掉所有 `[data-v-*]` 选择器 | `test_artifact_scope_hash_matches_its_own_css` |
+| `Config` 分块丢内联样式 / 丢 scoped 选择器 | `test_both_exposes_inline_their_own_style` |
+| 换回 `--legacy-peer-deps` 产生的坏 lock | `test_lockfile_declares_every_dev_dependency` |
 
 基线（无变异）必须零失败——只跑变异不跑基线，无法排除「守卫本来就红」。
 
