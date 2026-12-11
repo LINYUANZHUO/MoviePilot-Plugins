@@ -484,3 +484,237 @@ def test_runtime_deps_are_declared(dep: str) -> None:
     assert dep in pkg.get("dependencies", {}), (
         f"{dep} 必须在 dependencies 里，不能只放 devDependencies"
     )
+
+
+# ---------------------------------------------------------------- 样式内联
+
+
+def _style_injected_chunks() -> dict[str, str]:
+    """
+    找出「把 CSS 内联进自己」的那些产物分块，按文件名返回原文。
+
+    判据是 ``styleId``，它在 ``vite.config.js`` 里是固定值
+    （``ptrulekeeper-style``），内联进去的注入代码一定带着它。
+    """
+    dist_assets = _plugin_dir() / "dist" / "assets"
+    found: dict[str, str] = {}
+    for path in sorted(dist_assets.glob("*.js")):
+        text = path.read_text(encoding="utf-8")
+        if "ptrulekeeper-style" in text:
+            found[path.name] = text
+    return found
+
+
+def test_artifact_inlines_css_into_js() -> None:
+    """
+    **CSS 必须内联在 JS 里，不能有独立的 ``Page-*.css`` 文件。**
+
+    ## 为什么这是一条必须钉死的结构约束
+
+    0.0.29 上线后用户看到的是「组件渲染出来了，但插件自己的样式一条都没生效，
+    控制台一片干净」。产物的 CSS 文件在、内容对、括号平衡、GitHub 上完整，
+    **读代码怎么读都正常**。
+
+    真正的原因是样式与代码是**两条独立的加载路径**：
+
+    - 宿主给 ``remoteEntry.js`` 的 URL 带 ``?v=<plugin_version>``，命中
+      ``max-age=31536000, immutable`` 的一年强缓存；
+    - ``remoteEntry.js`` 引用的 ``Page-*.css`` 是运行时用
+      ``new URL(u, import.meta.url).href`` 拼出来的，**不带版本号**。
+
+    两者可以各自缓存成不同版本，于是浏览器拿着新的 JS 配旧的 CSS。
+    而 scoped CSS 的选择器里带构建期哈希（``[data-v-da7b9194]``），
+    **哈希不匹配时一条规则都不生效，且不报任何错**（实测：喂旧哈希的同一份
+    CSS，``padding`` 从 10px 变 0px，控制台零输出）。
+
+    内联之后样式跟着 JS 走，JS 与样式同一次请求、同一次缓存，
+    「一半到了另一半没到」这个状态从结构上不存在。
+
+    ## 判据为什么是「没有 Page-*.css」而不是「里面有没有 style 标签」
+
+    两者都查会得到两条各自都可能假绿的守卫：只查有 ``<style>`` 的话，
+    某天插件既有内联又残留一份外链 CSS，两条路径又回来了，仍然绿。
+    **判据落在「这条路径还在不在」上**。
+    """
+    dist_assets = _plugin_dir() / "dist" / "assets"
+
+    stale = sorted(path.name for path in dist_assets.glob("*.css"))
+    assert not stale, (
+        f"产物里还有独立的 CSS 文件：{stale}。"
+        "只要 CSS 是独立文件，它就与 JS 走两条加载路径——宿主给 remoteEntry 带 "
+        "?v= 强缓存、给 CSS 不带，两者可能各自缓存成不同版本，"
+        "结果是「组件在、样式全丢、不报错」。"
+        "用 vite-plugin-css-injected-by-js（relativeCSSInjection: true）内联进 JS"
+    )
+
+    entries = _style_injected_chunks()
+    assert entries, (
+        "没有任何产物分块包含 ptrulekeeper-style 的内联样式注入代码。"
+        "CSS 既没内联也没独立文件，等于样式整个丢了"
+    )
+
+    # 页面组件的样式必须在 Page 那个分块里（不是塞进 entry）
+    page_chunks = [name for name in entries if name.startswith("Page-")]
+    assert page_chunks, (
+        f"内联样式只在 {list(entries)} 里，没有跟着 Page 分块走。"
+        "说明 relativeCSSInjection 没开——样式会注入到 entry 的 JS 里，"
+        "而联邦场景下宿主加载的是 Page 分块，entry 可能根本不执行"
+    )
+
+
+def test_artifact_scope_hash_matches_its_own_css() -> None:
+    """
+    **同一个分块里，CSS 选择器的哈希必须等于组件声明的 ``__scopeId``。**
+
+    ## 这是 0.0.30 故障的判据本身
+
+    Vue 的 scoped CSS 是两份东西拼起来的：JS 里给元素加 ``data-v-xxx``
+    属性（来自 ``__scopeId``），CSS 里写的选择器是 ``.ptrk-root[data-v-xxx]``。
+    **两份哈希不一致时，属性加上了、选择器对不上 → 一条规则都不生效**。
+    而且：不报错、不警告、控制台干净，只有「样式像是没写」这一个症状。
+
+    实测（同一份 CSS，只换哈希）：
+
+        data-v-da7b9194（匹配）  → padding=10px 18px 22px
+        data-v-29874356（旧）    → padding=0px
+        data-v-cc84afdb（更旧）  → padding=0px
+
+    ## 判据为什么是「同一个文件内部自洽」
+
+    不能只断言「产物里有 ``data-v-``」——任何一份 scoped CSS 都有。
+    也不能跨文件比对哈希是否等于某个固定值——哈希是构建产物，每次改模板
+    都会变，钉死它会让每次正常改动都红。
+
+    唯一稳定且真的能抓住错配的判据是：**同文件内**，CSS 里出现的选择器
+    哈希集合，必须是 JS 里声明的 ``__scopeId`` 的非空子集。内联之后两者
+    必然在同一个文件里，所以这条判据在内联结构下才成立——它同时也是
+    :func:`test_artifact_inlines_css_into_js` 的配套：那一条保证「在同一个
+    文件里」，这一条保证「同一个文件里对得上」。
+    """
+    entries = _style_injected_chunks()
+    assert entries, "找不到内联样式的分块，无从校验 scope 哈希"
+
+    for name, text in entries.items():
+        declared = set(re.findall(r'__scopeId",\s*"(data-v-[0-9a-f]+)"', text))
+        assert declared, (
+            f"{name} 里有内联样式，却没有 __scopeId。"
+            "内联的是 scoped CSS，必须能找到组件声明的哈希"
+        )
+
+        # CSS 文本里的选择器哈希。只看 [data-v-...] 形式，避免撞上 __scopeId 本身
+        used = set(re.findall(r"\[(data-v-[0-9a-f]+)\]", text))
+        assert used, (
+            f"{name} 里有 __scopeId={declared}，但内联的 CSS 里"
+            "没有任何 [data-v-...] 选择器——样式已不再是 scoped 形态，"
+            "会泄漏到宿主主文档"
+        )
+
+        unmatched = used - declared
+        assert not unmatched, (
+            f"{name} 的 CSS 用了 {sorted(unmatched)} 的选择器，"
+            f"而组件声明的是 {sorted(declared)}。"
+            "哈希不一致时元素照样带上属性、选择器却对不上，"
+            "**一条规则都不生效且不报错**——表现就是「插件样式全没了」。"
+            "这正是 0.0.29 的事故形态"
+        )
+
+
+def test_vite_inlines_css_via_plugin() -> None:
+    """
+    ``vite.config.js`` 必须装 :func:`cssInjectedByJsPlugin` 且开 ``relativeCSSInjection``。
+
+    ## 为什么这条是「配置」而不是「产物」
+
+    产物那两条（没有 ``*.css`` / 哈希自洽）已经能抓住问题了。这一条的价值在
+    **改动瞬间**：删掉插件之后，产物要下次构建才会变，中间那段时间测试
+    全绿而配置已经错了。而 ``relativeCSSInjection`` 单独漏掉更隐蔽——
+    内联还是内联的，但样式全塞进 entry，联邦下那个 entry 可能从不执行，
+    表现同样是「样式全丢」。
+
+    ## 判据为什么不用「有没有 import 这个包」
+
+    ``import`` 一行被注释掉也能匹配到（虽然这里先剥了注释）。真正的判据是
+    **插件被放进了 ``plugins`` 数组且带了那个必需参数**——只 import 不
+    使用是另一类静默失败。
+    """
+    config = _strip_js_comments(_vite_config())
+
+    assert "cssInjectedByJsPlugin" in config, (
+        "vite.config.js 里没有 cssInjectedByJsPlugin。"
+        "样式会产出独立的 .css 文件，与 JS 成为两条可各自失配的加载路径"
+    )
+
+    # 插件必须实际被调用（带参数的括号）
+    call = re.search(r"cssInjectedByJsPlugin\s*\(\s*\{", config)
+    assert call, (
+        "cssInjectedByJsPlugin 被 import 了但没有在 plugins 数组里以带参形式调用"
+    )
+
+    # 直接取调用处的参数块（从 cssInjectedByJsPlugin({ 起数括号）
+    start = call.end() - 1
+    depth = 0
+    args = ""
+    for index in range(start, len(config)):
+        char = config[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                args = config[start + 1:index]
+                break
+    assert args, "cssInjectedByJsPlugin 的参数块没有闭合"
+
+    assert re.search(r"relativeCSSInjection\s*:\s*true", args), (
+        "cssInjectedByJsPlugin 必须开 relativeCSSInjection: true。"
+        "默认（false）是把所有 CSS 注入到一个 entry 的 JS 里——联邦场景下 "
+        "remoteEntry 只是运行时清单，真正的组件在各自分块里，"
+        "样式会跟着一个宿主可能从不执行的模块走"
+    )
+
+
+def test_both_exposes_inline_their_own_style() -> None:
+    """
+    ``Page`` 与 ``Config`` 两个分块**各自**要带上自己的内联样式。
+
+    ## 为什么两个都要查，而不是「有一个就行」
+
+    ``relativeCSSInjection`` 是按 ``chunk.viteMetadata.importedCss`` 逐块注入的。
+    Page 的样式进了 Page、Config 的进了 Config，两者互相独立。如果只守一个：
+
+    - 只守 Page：Config 页的样式哪天悄悄退回独立文件，测试照样绿——
+      而设置页正是另一个用户天天打开的页面。
+    - 只守「总得有一个」：等同于没守，因为任何一个都能满足。
+
+    ## 两个 styleId 相同是有意的
+
+    两页共用 ``styleId: 'ptrulekeeper-style'``，同时加载时页面上会出现**两个
+    同 id 的 ``<style>``**（实测 Page 11082B + Config 750B，两份都生效）。
+    重复 id 是无效 HTML，但功能无影响；为它自写注入函数等于为「用户看不见的
+    问题」加一份长期维护成本，不做。这里记录这个已知事实，免得将来有人
+    拿 ``getElementById`` 只数到一份、误判成「样式丢了一半」。
+
+    判据是**每个分块自己带 scoped 规则**，不是「数量等于 2」——将来加第三个
+    页面时数量会变，而「每个都自带」这条不会失效。
+    """
+    dist_assets = _plugin_dir() / "dist" / "assets"
+
+    for prefix in ("Page-", "Config-"):
+        chunks = sorted(dist_assets.glob(f"{prefix}*.js"))
+        assert chunks, f"找不到 {prefix}*.js 产物分块"
+
+        with_style = [
+            path.name
+            for path in chunks
+            if "ptrulekeeper-style" in path.read_text(encoding="utf-8")
+        ]
+        assert with_style, (
+            f"{prefix}*.js 里没有内联样式注入代码。"
+            "relativeCSSInjection 是按分块注入的，这个分块没被覆盖到——"
+            "该页面会以「无样式」状态渲染，且不报错"
+        )
+
+        text = (dist_assets / with_style[0]).read_text(encoding="utf-8")
+        assert re.search(r"\[data-v-[0-9a-f]+\]", text), (
+            f"{with_style[0]} 里的内联 CSS 没有 scoped 选择器，会泄漏到宿主主文档"
+        )

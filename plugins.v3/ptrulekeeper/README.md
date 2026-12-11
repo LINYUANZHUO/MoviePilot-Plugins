@@ -227,6 +227,136 @@ cd ../MoviePilot && python -m pytest tests/integration/plugin/test_host_contract
 
 ## 更新记录
 
+### 0.0.30 样式整片失效：样式与代码是两条独立缓存路径
+
+0.0.29 上线后用户回了一张图，一句话：
+
+> 你改了什么？样式没有了
+
+截图里情况很特别：**组件渲染出来了**——三个 tab 的文字都在、数字条在、
+账号存量在——但**插件自己的样式一条都没生效**：没有轨道底色、没有圆角、
+选中项没有填色、数字条退化成竖排裸文字。等于退回 0.0.27 之前那种「没有
+自建样式」的裸状态。
+
+这不是「样式写错了」，因为同一份 CSS 在本地一切正常。
+
+#### 排查：先排除产物本身
+
+逐个假设、逐个实测，全部否掉：
+
+| 假设 | 实测 | 结论 |
+|---|---|---|
+| CSS 文件缺失 | GitHub 上 `Page-*.css` 11083 字节完整；dist 内 12 个引用资源齐全 | 否 |
+| CSS 内容有语法错 | Chrome 里 `cssRules.length = 104`，`padding: 10px 18px 22px` 生效 | 否 |
+| 括号/注释不平衡 | `{` 108 / `}` 108、`/*` 0 / `*/` 0 | 否 |
+| scope 哈希不匹配 | 两文件都是 `data-v-da7b9194` | 否 |
+| 宿主 URL 形状（深路径 + `?v=`）导致注入失败 | 复刻后 `<link>` 正常插入、104 条规则 | 否 |
+| 返回 404 | **实测 CSS 404 会抛 `Unable to preload CSS`，组件根本不渲染**（`ptrk` 元素数 0） | 否 |
+
+最后一条很关键：**如果 CSS 真拿不到，组件是渲染不出来的**。所以「组件在、
+样式丢」只能是「CSS 拿到了，但一条规则都匹配不上」。
+
+#### 真正的原因：scope 哈希对不上
+
+做一个对照实验，同一份 CSS 喂不同的 scoped 哈希（`hash-match.html`）：
+
+```
+无 scoped            padding=0px  width=720px
+data-v-da7b9194（新） padding=10px 18px 22px  width=720px   ← 只有匹配才生效
+data-v-29874356（旧） padding=0px  width=720px
+data-v-cc84afdb（更旧）padding=0px  width=720px
+```
+
+**哈希不匹配时：组件正常渲染、一条规则都不生效、控制台完全干净。**
+和截图的状态一模一样。
+
+为什么哈希会错配？因为样式和代码走了**两条独立的加载路径**：
+
+- 宿主给 `remoteEntry.js` 的 URL 带 `?v=<plugin_version>`，命中
+  `max-age=31536000, immutable` 的**一年强缓存**；
+- 而 `remoteEntry.js` 里引用的 `Page-*.css` 是运行时用
+  `new URL(u, import.meta.url).href` 拼出来的，**不带版本号**
+  （`__vite__mapDeps` 里就是裸的 `"assets/Page-XXXX.css"`）。
+
+两者可以各自被缓存成不同版本，于是浏览器拿新的 JS 配旧的 CSS。改一次
+模板，scope 哈希就变一次（0.0.27 → `cc84afdb`、0.0.28 → `29874356`、
+0.0.29 → `da7b9194`），所以每次发版都可能撞上。
+
+#### 改法：把样式内联进 JS
+
+用 `vite-plugin-css-injected-by-js`，并且必须开
+**`relativeCSSInjection: true`**：
+
+- 默认（false）是把所有 CSS 塞进一个 entry 的 JS。联邦场景下
+  `remoteEntry.js` 只是运行时清单，真正的组件在各自的 chunk 里，
+  塞进 entry 等于塞进一个宿主可能从不执行的模块。
+- 开了之后按 `chunk.viteMetadata.importedCss` 把每份 CSS 注入到**引用它的
+  那个 chunk**，Page 的样式跟着 `Page-*.js` 走。
+
+内联后样式与代码**同一次请求、同一次缓存**，「一半到了另一半没到」这个
+状态从结构上不存在。产物里不再有 `Page-*.css`，注入的 `<style>` 带固定
+`id="ptrulekeeper-style"`。
+
+**仍然保持 scoped**：内联的是 vue 插件处理后的 scoped CSS（选择器带
+`[data-v-xxx]`），不会泄漏到宿主主文档。
+
+#### 依赖版本有个坑
+
+`vite-plugin-css-injected-by-js` 5.x 的 peer 是 `vite >8.0.0-0`，本项目是
+vite 5，直接装会 ERESOLVE。要用 **3.x**（3.5.2 的 peer 是
+`vite >2.0.0-0`）：
+
+```
+npm i -D vite-plugin-css-injected-by-js@3 --legacy-peer-deps
+```
+
+#### 守卫
+
+两条产物守卫，一条配置守卫，都落在**结构**上而不是「有没有某个字符串」：
+
+- `test_artifact_inlines_css_into_js`：产物里**不能有独立 `.css` 文件**
+  （判据是「这条路径还在不在」，不是「有没有 `<style>`——后者在某天两套
+  并存时仍会绿）；且内联的样式必须在 `Page-*` 分块里，不能在 entry。
+- `test_artifact_scope_hash_matches_its_own_css`：**同一个文件内部**，
+  CSS 选择器里的哈希必须是 JS 里 `__scopeId` 的非空子集。这是 0.0.30
+  故障的判据本身。不能跨文件比某个固定哈希——那是构建产物，每次改模板
+  都会变，钉死会让正常改动都红。
+- `test_vite_inlines_css_via_plugin`：配置里插件被**实际调用**且带
+  `relativeCSSInjection: true`。这条的价值在改动瞬间——产物要下次构建
+  才变，中间那段时间产物守卫全绿而配置已经错了。
+
+#### 变异验证 5/5
+
+每条变异都确认「红在预期的那一条」，而不是「红了就算」：
+
+| 变异 | 命中的守卫 |
+|---|---|
+| 把内联样式拆回独立 `.css` | `test_artifact_inlines_css_into_js` |
+| 篡改内联 CSS 里的 scope 哈希 | `test_artifact_scope_hash_matches_its_own_css` |
+| 配置里删掉 `relativeCSSInjection: true` | `test_vite_inlines_css_via_plugin` |
+| 样式挪到 `remoteEntry.js` 不跟 Page 分块 | 前两条 |
+| 内联 CSS 里删掉所有 `[data-v-*]` 选择器 | `test_artifact_scope_hash_matches_its_own_css` |
+
+基线（无变异）必须零失败——只跑变异不跑基线，无法排除「守卫本来就红」。
+
+#### 产物验收台
+
+源码验收台回答不了「构建出来的东西对不对」，0.0.30 的故障**只在产物里
+出现**。新增 `.shots/api.html` + `api.js`，直接按宿主的方式加载
+`dist/assets/remoteEntry.js`（`init()` → `get('./Page')`）再量几何。
+
+两个只有预览台才会踩的坑，写在这里免得下次再试：
+
+- **必须先 `init()`**：不 init 时 `get()` 返回的不是工厂函数，`await` 之后
+  是 `{}`、组件 `undefined`、渲染静默空白。
+- **`import: false` 的共享 vue 要手动塞**：预览台得往
+  `__mf_module_cache__.share` 里注册一份，否则 Page chunk 抛
+  「Shared module vue was imported before federation bootstrap finished」。
+
+产物实测（1280px / 暗色 / 620px 三态一致）：轨道 `h=40`、slide container
+`h=32`、胶囊 `h=32` 圆角 `7px`、选中文字上下 `8.0 : 8.0`、左右 `14.0 : 14.0`、
+`Page-*.css` 引用 **0 个**。
+
 ### 0.0.29 选中项底边被裁：轨道高度装不下胶囊
 
 0.0.28 做完分段控件，用户回了一张图说「选项样式有重叠」。放大看是「概览」

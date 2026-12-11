@@ -1,7 +1,7 @@
 {
   "name": "ptrulekeeper-frontend",
   "private": true,
-  "version": "0.0.29",
+  "version": "0.0.30",
   "type": "module",
   "scripts": {
     "build": "vite build",
@@ -14,6 +14,7 @@
   "devDependencies": {
     "@module-federation/vite": "^1.4.1",
     "@vitejs/plugin-vue": "^5.0.4",
-    "vite": "^5.4.11"
+    "vite": "^5.4.11",
+    "vite-plugin-css-injected-by-js": "^3.5.2"
   }
 }
